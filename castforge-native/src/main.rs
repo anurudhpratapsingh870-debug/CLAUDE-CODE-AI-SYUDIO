@@ -1,10 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod engine;
-mod platform;
-mod ui;
-
-use crate::ui::ide_app::CastforgeNativeApp;
+use castforge_native::ui::ide_app::CastforgeNativeApp;
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -18,7 +14,7 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Castforge Native v2 — Pure Rust Autonomous IDE")
+            .with_title("Castforge v3 — Pure Rust Autonomous Agent Command Center")
             .with_inner_size([1480.0, 920.0])
             .with_min_inner_size([1080.0, 700.0])
             .with_decorations(false)
@@ -28,7 +24,7 @@ fn main() -> eframe::Result<()> {
 
     let tokio_handle = runtime.handle().clone();
     eframe::run_native(
-        "Castforge Native v2",
+        "Castforge v3",
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(CastforgeNativeApp::new(

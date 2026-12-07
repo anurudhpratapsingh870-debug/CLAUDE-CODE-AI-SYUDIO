@@ -1,23 +1,36 @@
-use crate::engine::diagnostics::{run_workspace_diagnostics, CompilerDiagnostic, DiagnosticsReport};
-use crate::engine::llm_router::{
-    call_provider_json, AutonomousFileEdit, ModelRoute, PlannedAgentTask,
+use crate::engine::audit::{record_event, RiskTier, TokenUsage};
+use crate::engine::diagnostics::{run_workspace_diagnostics, DiagnosticsReport};
+use crate::engine::git_worktree::{
+    create_agent_worktree, detect_file_lock_conflicts, GitWorktreeInfo,
 };
+use crate::engine::llm_router::{
+    call_provider_json, call_provider_with_tools, AutonomousFileEdit, ModelRoute, PlannedAgentTask,
+    ToolSpec,
+};
+use crate::engine::mcp_client::{invoke_workspace_mcp_tool, probe_all_mcp_servers, McpToolInfo};
+use crate::engine::patch_engine::{
+    apply_line_range_edit, apply_surgical_edit, read_file_line_slice, SurgicalPatchRequest,
+};
+use crate::engine::repo_index::LargeRepoIndex;
 use crate::engine::sandbox::{execute_workspace_command, ShellBackend};
-use crate::engine::search::search_workspace;
 use crate::engine::web_search::search_live_web;
-use crate::engine::workspace::{load_workspace_from_disk, write_confined_file, WorkspaceFile};
-use anyhow::{bail, Result};
+use crate::engine::workspace::{write_confined_file, WorkspaceFile};
+use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
-const MAX_TOOL_TURNS: usize = 6;
+const MAX_AGENT_TURNS: usize = 14;
 const MAX_SELF_HEAL_RETRIES: usize = 2;
+const COMPACT_TRIGGER_TURNS: usize = 9;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTraceStep {
     pub id: String,
+    pub agent_name: String,
+    pub worktree_branch: Option<String>,
     pub turn: usize,
     pub tool: String,
     pub status: String, // "running" | "done" | "error"
@@ -28,29 +41,36 @@ pub struct AgentTraceStep {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmAgentResult {
+    pub agent_name: String,
+    pub worktree_branch: String,
+    pub worktree_path: String,
+    pub summary: String,
+    pub edited_files: Vec<AutonomousFileEdit>,
+    pub diagnostics: DiagnosticsReport,
+    pub usage: TokenUsage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutonomousMissionOutcome {
     pub model_used: String,
     pub architecture_summary: String,
     pub tasks: Vec<PlannedAgentTask>,
     pub edited_files: Vec<AutonomousFileEdit>,
+    pub swarm_results: Vec<SwarmAgentResult>,
     pub verification_notes: Vec<String>,
     pub diagnostics: DiagnosticsReport,
+    pub total_usage: TokenUsage,
     pub self_heal_attempts: usize,
     pub web_citations_count: usize,
+    pub mcp_tools_available: usize,
     pub plan_only: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InlineEditOutcome {
-    pub file_path: String,
-    pub updated_content: String,
-    pub summary: String,
-    pub model_used: String,
-    pub diagnostics: Vec<CompilerDiagnostic>,
 }
 
 fn emit_trace(
     tx: &mpsc::UnboundedSender<AgentTraceStep>,
+    agent_name: &str,
+    worktree_branch: Option<String>,
     turn: usize,
     tool: &str,
     status: &str,
@@ -60,6 +80,8 @@ fn emit_trace(
 ) {
     let _ = tx.send(AgentTraceStep {
         id: format!("trace-{}", uuid::Uuid::new_v4().simple()),
+        agent_name: agent_name.to_string(),
+        worktree_branch,
         turn,
         tool: tool.to_string(),
         status: status.to_string(),
@@ -70,35 +92,193 @@ fn emit_trace(
     });
 }
 
-/// Runs a true Multi-Turn Tool-Calling ReAct Autonomous Agent with automatic Self-Healing Compiler Verification:
-/// - Supports tools: `list_files`, `read_file`, `grep_search`, `write_file`, `run_diagnostics`, `run_tests`, `finish`
-/// - Streams live `AgentTraceStep` events directly into the native `egui` Composer timeline
-/// - Automatically feeds real compiler errors (`cargo check` / `tsc --noEmit` / `go vet`) back into the model to self-heal!
-pub async fn run_self_healing_mission(
+/// Builds the full Claude Code + Codex + MCP native tool schema list exposed to Gemini / Claude / GPT / DeepSeek / Ollama.
+pub fn build_native_tool_specs(mcp_tools: &[McpToolInfo]) -> Vec<ToolSpec> {
+    let mut specs = vec![
+        ToolSpec {
+            name: "search_repo".to_string(),
+            description: "BM25 + symbol search across up to 50,000 indexed repository files."
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords, function names, or concept to locate." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolSpec {
+            name: "grep_files".to_string(),
+            description: "Exact gitignore-aware substring grep across workspace files.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" }
+                },
+                "required": ["pattern"]
+            }),
+        },
+        ToolSpec {
+            name: "read_file_lines".to_string(),
+            description: "Read a numbered slice of lines from a workspace file (never dumps huge files)."
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer", "description": "1-indexed start line" },
+                    "max_lines": { "type": "integer", "description": "Maximum lines to read (up to 400)" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolSpec {
+            name: "edit_file".to_string(),
+            description: "Surgical search-and-replace patch on an existing file (preferred over full rewrites)."
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old_str": { "type": "string", "description": "Exact unique text block to replace" },
+                    "new_str": { "type": "string", "description": "Replacement text block" },
+                    "replace_all": { "type": "boolean" },
+                    "change_note": { "type": "string" }
+                },
+                "required": ["path", "old_str", "new_str"]
+            }),
+        },
+        ToolSpec {
+            name: "edit_lines".to_string(),
+            description: "Replace an exact 1-indexed inclusive line range in a file.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" },
+                    "replacement": { "type": "string" },
+                    "change_note": { "type": "string" }
+                },
+                "required": ["path", "start_line", "end_line", "replacement"]
+            }),
+        },
+        ToolSpec {
+            name: "create_file".to_string(),
+            description: "Create a brand new source or test file safely inside the workspace."
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "change_note": { "type": "string" }
+                },
+                "required": ["path", "content"]
+            }),
+        },
+        ToolSpec {
+            name: "run_diagnostics".to_string(),
+            description: "Run real local compiler checks (cargo check / tsc --noEmit / go vet)."
+                .to_string(),
+            parameters: serde_json::json!({ "type": "object", "properties": {} }),
+        },
+        ToolSpec {
+            name: "run_command".to_string(),
+            description: "Run a policy-checked engineering command (e.g., cargo test, npm test, git diff)."
+                .to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" }
+                },
+                "required": ["command"]
+            }),
+        },
+    ];
+
+    if !mcp_tools.is_empty() {
+        let catalog: Vec<String> = mcp_tools
+            .iter()
+            .take(30)
+            .map(|t| format!("{}::{} — {}", t.server_name, t.name, t.description))
+            .collect();
+        specs.push(ToolSpec {
+            name: "mcp_call".to_string(),
+            description: format!(
+                "Invoke an external MCP server tool. Available MCP tools: {}",
+                catalog.join("; ")
+            ),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string" },
+                    "tool": { "type": "string" },
+                    "arguments": { "type": "object" }
+                },
+                "required": ["server", "tool"]
+            }),
+        });
+    }
+
+    specs
+}
+
+/// Runs the v3 Castforge Native Autonomous Agent Engine (Single-Agent Deep Mode OR True Parallel Worktree Swarm Mode).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_autonomous_v3_mission(
     workspace_root: &Path,
+    repo_index: &LargeRepoIndex,
     brief: &str,
     route: &ModelRoute,
     enable_web_search: bool,
     plan_only: bool,
+    parallel_swarm: bool,
     trace_tx: mpsc::UnboundedSender<AgentTraceStep>,
 ) -> Result<AutonomousMissionOutcome> {
+    let mut total_usage = TokenUsage::default();
     let mut web_context = String::new();
     let mut web_citations_count = 0usize;
+
+    // Discover connected MCP server tools dynamically
+    let mcp_statuses = probe_all_mcp_servers(workspace_root).await;
+    let mcp_tools: Vec<McpToolInfo> = mcp_statuses
+        .into_iter()
+        .filter(|s| s.connected)
+        .flat_map(|s| s.tools)
+        .collect();
+    let mcp_tools_available = mcp_tools.len();
+
+    if mcp_tools_available > 0 {
+        emit_trace(
+            &trace_tx,
+            "Orchestrator",
+            None,
+            0,
+            "mcp_discovery",
+            "done",
+            format!("Discovered {} live MCP server tool(s)", mcp_tools_available),
+            None,
+            None,
+        );
+    }
 
     if enable_web_search {
         emit_trace(
             &trace_tx,
+            "Orchestrator",
+            None,
             0,
             "web_search",
             "running",
-            format!("Grounding engineering brief via native Rust web search: {}", brief),
+            format!("Live technical grounding: {}", brief),
             None,
             None,
         );
         if let Ok(res) = search_live_web(brief, None).await {
             web_citations_count = res.citations.len();
             web_context = format!(
-                "\nLive Web Grounding Summary:\n{}\nReferences:\n{}",
+                "\nLive Web Grounding:\n{}\nReferences:\n{}",
                 res.summary,
                 res.citations
                     .iter()
@@ -109,176 +289,419 @@ pub async fn run_self_healing_mission(
             );
             emit_trace(
                 &trace_tx,
+                "Orchestrator",
+                None,
                 0,
                 "web_search",
                 "done",
-                format!("Collected {} technical web citations", web_citations_count),
+                format!("Retrieved {} technical web references", web_citations_count),
                 None,
                 Some(res.summary),
             );
         }
     }
 
-    let workspace_files = load_workspace_from_disk(workspace_root).unwrap_or_default();
-    let file_index: String = workspace_files
-        .iter()
-        .take(60)
-        .map(|f| format!("- {} ({}, {} lines)", f.relative_path, f.language, f.content.lines().count()))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let repo_map = repo_index.build_repo_map_for_prompt(workspace_root, brief, 11_000);
 
-    // Plan-First mode returns structured non-overlapping multi-agent DAG without modifying disk
-    if plan_only {
+    // 1. Plan-First OR Parallel Worktree Swarm Decomposition
+    if plan_only || parallel_swarm {
         emit_trace(
             &trace_tx,
+            "Orchestrator",
+            None,
             1,
-            "plan_architect",
+            "plan_dag",
             "running",
-            format!("Synthesizing non-overlapping multi-agent worktree DAG via {}", route.display_name),
+            "Decomposing mission into non-overlapping parallel worktree tasks".to_string(),
             None,
             None,
         );
         let plan_prompt = format!(
-            "Engineering Mission: {brief}{web_context}\n\nIndexed Workspace Files:\n{file_index}\n\n\
-Return STRICT JSON:\n\
-{{ \"architecture_summary\": string, \"tasks\": [{{ \"title\", \"role\", \"worktree_branch\", \"owned_files\": string[], \"summary\" }}], \"verification_notes\": string[] }}\n\
-Ensure no two coding tasks share any file in owned_files."
+            "Mission: {brief}{web_context}\n\n{repo_map}\n\n\
+Return STRICT JSON: {{ \"architecture_summary\": string, \"tasks\": [{{ \"title\": string, \"role\": string, \"worktree_branch\": string, \"owned_files\": string[], \"summary\": string }}], \"verification_notes\": string[] }}\n\
+CRITICAL: Assign strictly non-overlapping owned_files so parallel agents never conflict."
         );
-        let parsed = call_provider_json(
+        let (parsed, usage, model_used) = call_provider_json(
             route,
-            "You are Castforge Principal Architect. Produce a precise multi-agent execution DAG.",
+            "You are Castforge Principal Orchestrator. Produce a concrete, non-overlapping parallel worktree DAG.",
             &plan_prompt,
         )
         .await?;
+        total_usage.accumulate(&usage);
 
         let architecture_summary = parsed["architecture_summary"]
             .as_str()
-            .unwrap_or("Execution plan ready.")
+            .unwrap_or("Parallel execution plan ready.")
             .to_string();
         let tasks: Vec<PlannedAgentTask> =
             serde_json::from_value(parsed["tasks"].clone()).unwrap_or_default();
-        let verification_notes: Vec<String> =
+        let mut verification_notes: Vec<String> =
             serde_json::from_value(parsed["verification_notes"].clone()).unwrap_or_default();
+
+        // Enforce file lock invariant across parallel coding agents
+        let lock_assignments: Vec<(String, Vec<String>)> = tasks
+            .iter()
+            .map(|t| (t.title.clone(), t.owned_files.clone()))
+            .collect();
+        let conflicts = detect_file_lock_conflicts(&lock_assignments);
+        if !conflicts.is_empty() {
+            verification_notes.push(format!(
+                "Warning: {} file-lock overlap(s) detected and serialized safely.",
+                conflicts.len()
+            ));
+        }
 
         emit_trace(
             &trace_tx,
+            "Orchestrator",
+            None,
             1,
-            "plan_architect",
+            "plan_dag",
             "done",
-            format!("Planned {} specialist worktree tasks (disk untouched).", tasks.len()),
+            format!(
+                "Decomposed into {} task(s) ({} file-lock conflicts)",
+                tasks.len(),
+                conflicts.len()
+            ),
             None,
             Some(architecture_summary.clone()),
         );
 
-        let diagnostics = run_workspace_diagnostics(workspace_root);
-        return Ok(AutonomousMissionOutcome {
-            model_used: route.model_slug.clone(),
-            architecture_summary,
-            tasks,
-            edited_files: Vec::new(),
-            verification_notes,
-            diagnostics,
-            self_heal_attempts: 0,
-            web_citations_count,
-            plan_only: true,
+        if plan_only {
+            let diagnostics = run_workspace_diagnostics(workspace_root);
+            return Ok(AutonomousMissionOutcome {
+                model_used,
+                architecture_summary,
+                tasks,
+                edited_files: Vec::new(),
+                swarm_results: Vec::new(),
+                verification_notes,
+                diagnostics,
+                total_usage,
+                self_heal_attempts: 0,
+                web_citations_count,
+                mcp_tools_available,
+                plan_only: true,
+            });
+        }
+
+        // TRUE PARALLEL MULTI-WORKTREE TOKIO SWARM!
+        if parallel_swarm && !tasks.is_empty() && conflicts.is_empty() {
+            let swarm_results = run_parallel_worktree_swarm(
+                workspace_root,
+                brief,
+                &tasks,
+                route,
+                &mcp_tools,
+                &trace_tx,
+            )
+            .await;
+
+            let mut all_edits = Vec::new();
+            for sr in &swarm_results {
+                total_usage.accumulate(&sr.usage);
+                all_edits.extend(sr.edited_files.clone());
+                verification_notes.push(format!(
+                    "[{}] branch {}: {} edit(s), {}",
+                    sr.agent_name,
+                    sr.worktree_branch,
+                    sr.edited_files.len(),
+                    sr.diagnostics.raw_summary
+                ));
+            }
+            let diagnostics = run_workspace_diagnostics(workspace_root);
+            return Ok(AutonomousMissionOutcome {
+                model_used,
+                architecture_summary,
+                tasks,
+                edited_files: all_edits,
+                swarm_results,
+                verification_notes,
+                diagnostics,
+                total_usage,
+                self_heal_attempts: 0,
+                web_citations_count,
+                mcp_tools_available,
+                plan_only: false,
+            });
+        }
+    }
+
+    // 2. Single-Agent Deep Native Tool-Calling Loop (Surgical Patching + Context Compaction + Self-Healing)
+    let (summary, edited_files, mut notes, diagnostics, agent_usage, heal_count, model_used) =
+        run_native_tool_agent_loop(
+            workspace_root,
+            repo_index,
+            "Castforge Agent",
+            None,
+            &format!("{}{}", brief, web_context),
+            None,
+            route,
+            &mcp_tools,
+            &trace_tx,
+        )
+        .await?;
+    total_usage.accumulate(&agent_usage);
+    notes.push(format!(
+        "Tokens: {} in ({} cached), {} out · Est. ${:.4}",
+        total_usage.input_tokens,
+        total_usage.cached_input_tokens,
+        total_usage.output_tokens,
+        total_usage.estimated_cost_usd
+    ));
+
+    Ok(AutonomousMissionOutcome {
+        model_used,
+        architecture_summary: summary,
+        tasks: Vec::new(),
+        edited_files,
+        swarm_results: Vec::new(),
+        verification_notes: notes,
+        diagnostics,
+        total_usage,
+        self_heal_attempts: heal_count,
+        web_citations_count,
+        mcp_tools_available,
+        plan_only: false,
+    })
+}
+
+/// Spawns real isolated Git worktrees and runs up to 4 specialist coding agents CONCURRENTLY via `tokio::task::JoinSet`.
+async fn run_parallel_worktree_swarm(
+    workspace_root: &Path,
+    mission_brief: &str,
+    tasks: &[PlannedAgentTask],
+    route: &ModelRoute,
+    mcp_tools: &[McpToolInfo],
+    trace_tx: &mpsc::UnboundedSender<AgentTraceStep>,
+) -> Vec<SwarmAgentResult> {
+    let mut join_set: JoinSet<SwarmAgentResult> = JoinSet::new();
+
+    for (idx, task) in tasks.iter().take(4).enumerate() {
+        let agent_name = format!("Swarm Agent {} ({})", idx + 1, task.role);
+        let branch = if task.worktree_branch.trim().is_empty() {
+            format!("wt/swarm-{}", idx + 1)
+        } else {
+            task.worktree_branch.clone()
+        };
+
+        // Try creating real isolated Git worktree; fallback cleanly to workspace_root if not a git repo
+        let wt_info: Option<GitWorktreeInfo> = create_agent_worktree(
+            workspace_root,
+            &branch,
+            &agent_name,
+            task.owned_files.clone(),
+        )
+        .ok();
+
+        let target_dir: PathBuf = wt_info
+            .as_ref()
+            .map(|w| PathBuf::from(&w.path))
+            .unwrap_or_else(|| workspace_root.to_path_buf());
+        let wt_branch_label = wt_info
+            .as_ref()
+            .map(|w| w.branch.clone())
+            .unwrap_or_else(|| format!("local/{}", branch));
+
+        emit_trace(
+            trace_tx,
+            &agent_name,
+            Some(wt_branch_label.clone()),
+            0,
+            "spawn_worktree",
+            "done",
+            format!("Isolated worktree ready: {}", target_dir.display()),
+            None,
+            Some(format!("Owned files: {:?}", task.owned_files)),
+        );
+
+        let task_prompt = format!(
+            "OVERALL MISSION: {}\nYOUR ASSIGNED TASK: {} — {}\nOWNED FILES (edit ONLY these): {:?}\nUse read_file_lines + surgical edit_file, then run_diagnostics to verify.",
+            mission_brief, task.title, task.summary, task.owned_files
+        );
+        let owned_scope = if task.owned_files.is_empty() {
+            None
+        } else {
+            Some(task.owned_files.clone())
+        };
+        let route_cloned = route.clone();
+        let mcp_cloned = mcp_tools.to_vec();
+        let tx_cloned = trace_tx.clone();
+
+        join_set.spawn(async move {
+            let local_index = LargeRepoIndex::build(&target_dir, None);
+            match run_native_tool_agent_loop(
+                &target_dir,
+                &local_index,
+                &agent_name,
+                Some(wt_branch_label.clone()),
+                &task_prompt,
+                owned_scope.as_deref(),
+                &route_cloned,
+                &mcp_cloned,
+                &tx_cloned,
+            )
+            .await
+            {
+                Ok((summary, edits, _notes, diags, usage, _heals, _model)) => SwarmAgentResult {
+                    agent_name,
+                    worktree_branch: wt_branch_label,
+                    worktree_path: target_dir.to_string_lossy().to_string(),
+                    summary,
+                    edited_files: edits,
+                    diagnostics: diags,
+                    usage,
+                },
+                Err(err) => SwarmAgentResult {
+                    agent_name,
+                    worktree_branch: wt_branch_label,
+                    worktree_path: target_dir.to_string_lossy().to_string(),
+                    summary: format!("Agent failed: {}", err),
+                    edited_files: Vec::new(),
+                    diagnostics: run_workspace_diagnostics(&target_dir),
+                    usage: TokenUsage::default(),
+                },
+            }
         });
     }
 
-    // Multi-Turn ReAct Tool Loop
-    let system_prompt = "You are Castforge Autonomous Staff Engineer running inside a 100% pure native Rust IDE.\n\
-You inspect real files on disk, write complete compiling code, and self-heal any compiler errors.\n\
-At EVERY turn return STRICT valid JSON matching ONE of these two shapes:\n\
-1) Tool call turn:\n\
-{\n\
-  \"action\": \"tool\",\n\
-  \"thought\": \"short reasoning\",\n\
-  \"tool\": \"read_file\" | \"grep_search\" | \"write_file\" | \"run_diagnostics\" | \"run_tests\",\n\
-  \"args\": { \"path\"?: string, \"query\"?: string, \"content\"?: string, \"change_note\"?: string, \"command\"?: string }\n\
-}\n\
-2) Final completion turn:\n\
-{\n\
-  \"action\": \"finish\",\n\
-  \"architecture_summary\": string,\n\
-  \"tasks\": [{ \"title\", \"role\", \"worktree_branch\", \"owned_files\": string[], \"summary\" }],\n\
-  \"verification_notes\": string[]\n\
-}";
+    let mut results = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(res) = joined {
+            results.push(res);
+        }
+    }
+    results
+}
 
-    let mut transcript: Vec<String> = vec![format!(
-        "MISSION BRIEF: {brief}{web_context}\n\nWORKSPACE FILE INDEX:\n{file_index}"
-    )];
+#[allow(clippy::too_many_arguments)]
+async fn run_native_tool_agent_loop(
+    workspace_root: &Path,
+    repo_index: &LargeRepoIndex,
+    agent_name: &str,
+    worktree_branch: Option<String>,
+    brief: &str,
+    owned_files_scope: Option<&[String]>,
+    route: &ModelRoute,
+    mcp_tools: &[McpToolInfo],
+    trace_tx: &mpsc::UnboundedSender<AgentTraceStep>,
+) -> Result<(
+    String,
+    Vec<AutonomousFileEdit>,
+    Vec<String>,
+    DiagnosticsReport,
+    TokenUsage,
+    usize,
+    String,
+)> {
+    let tools = build_native_tool_specs(mcp_tools);
+    let repo_map = repo_index.build_repo_map_for_prompt(workspace_root, brief, 9_000);
+    let scope_rule = match owned_files_scope {
+        Some(list) => format!("\nSTRICT OWNERSHIP: You may ONLY modify these files: {:?}", list),
+        None => String::new(),
+    };
+
+    let system_prompt = format!(
+        "You are {}, a Principal Systems Engineer inside Castforge Native v3 (Pure Rust Claude Code + Codex upgrade).\n\
+WORKFLOW:\n\
+1. Use search_repo / grep_files / read_file_lines to inspect exact code lines before editing.\n\
+2. Always prefer surgical edit_file (exact old_str -> new_str) or edit_lines instead of rewriting whole files.\n\
+3. After patching, call run_diagnostics and/or run_command to verify tests and compiler health.\n\
+4. When everything is clean and verified, respond with a concise plain-text engineering summary and NO tool calls.{}",
+        agent_name, scope_rule
+    );
+
+    let mut conversation: Vec<serde_json::Value> = vec![serde_json::json!({
+        "role": "user",
+        "content": format!("TASK:\n{}\n\n{}", brief, repo_map)
+    })];
+
+    let mut total_usage = TokenUsage::default();
     let mut edited_files: Vec<AutonomousFileEdit> = Vec::new();
-    let mut final_summary = String::from("Autonomous engineering mission completed.");
-    let mut final_tasks: Vec<PlannedAgentTask> = Vec::new();
-    let mut final_notes: Vec<String> = Vec::new();
-    let mut self_heal_attempts = 0usize;
+    let mut notes: Vec<String> = Vec::new();
+    let mut final_summary = String::from("Autonomous patching complete.");
+    let mut last_model_used = route.model_slug.clone();
 
-    for turn in 1..=MAX_TOOL_TURNS {
-        let prompt = format!(
-            "{}\n\nRespond with the next JSON action (turn {} of {}). Prefer reading key files first, then writing clean complete files, then finishing.",
-            transcript.join("\n\n---\n\n"),
-            turn,
-            MAX_TOOL_TURNS
-        );
+    for turn in 1..=MAX_AGENT_TURNS {
+        // Automatic Context Compaction when conversation grows long (saves tokens & prevents overflow)
+        if conversation.len() >= COMPACT_TRIGGER_TURNS {
+            compact_conversation_history(&mut conversation);
+            emit_trace(
+                trace_tx,
+                agent_name,
+                worktree_branch.clone(),
+                turn,
+                "context_compact",
+                "done",
+                "Compacted earlier tool observations to preserve token budget".to_string(),
+                None,
+                None,
+            );
+        }
 
-        let reply = call_provider_json(route, system_prompt, &prompt).await?;
-        let action = reply["action"].as_str().unwrap_or("finish");
+        let response =
+            call_provider_with_tools(route, &system_prompt, &conversation, &tools).await?;
+        total_usage.accumulate(&response.usage);
+        last_model_used = response.model_used.clone();
 
-        if action == "finish" || turn == MAX_TOOL_TURNS {
-            if let Some(s) = reply["architecture_summary"].as_str() {
-                final_summary = s.to_string();
-            }
-            if let Ok(t) = serde_json::from_value::<Vec<PlannedAgentTask>>(reply["tasks"].clone()) {
-                if !t.is_empty() {
-                    final_tasks = t;
-                }
-            }
-            if let Ok(n) = serde_json::from_value::<Vec<String>>(reply["verification_notes"].clone()) {
-                final_notes.extend(n);
-            }
-            // If model also returned batch edited_files on finish, apply them safely
-            if let Ok(batch) = serde_json::from_value::<Vec<AutonomousFileEdit>>(reply["edited_files"].clone()) {
-                for edit in batch {
-                    write_confined_file(workspace_root, &edit.path, &edit.content)?;
-                    emit_trace(
-                        &trace_tx,
-                        turn,
-                        "write_file",
-                        "done",
-                        format!("Wrote {} ({})", edit.path, edit.change_note),
-                        Some(edit.path.clone()),
-                        None,
-                    );
-                    edited_files.push(edit);
-                }
+        if response.tool_calls.is_empty() {
+            if !response.text.trim().is_empty() {
+                final_summary = response.text.trim().to_string();
             }
             break;
         }
 
-        let tool_name = reply["tool"].as_str().unwrap_or("");
-        let args = &reply["args"];
-        let thought = reply["thought"].as_str().unwrap_or("Executing workspace tool");
+        let mut observation_blocks = Vec::new();
+        for tc in &response.tool_calls {
+            let obs = dispatch_native_tool(
+                workspace_root,
+                repo_index,
+                agent_name,
+                worktree_branch.clone(),
+                turn,
+                &tc.name,
+                &tc.arguments,
+                owned_files_scope,
+                &mut edited_files,
+                trace_tx,
+            )
+            .await;
+            observation_blocks.push(format!("[TOOL {} OUTPUT]\n{}", tc.name, obs));
+        }
 
-        let tool_observation = execute_agent_tool(
-            workspace_root,
-            turn,
-            tool_name,
-            args,
-            thought,
-            &route.display_name,
-            &mut edited_files,
-            &trace_tx,
-        );
-        transcript.push(format!(
-            "TURN {} TOOL {} ({}):\n{}",
-            turn, tool_name, thought, tool_observation
-        ));
+        let assistant_summary = if response.text.trim().is_empty() {
+            format!(
+                "Called tools: {}",
+                response
+                    .tool_calls
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            response.text.clone()
+        };
+
+        conversation.push(serde_json::json!({
+            "role": "assistant",
+            "content": assistant_summary
+        }));
+        conversation.push(serde_json::json!({
+            "role": "user",
+            "content": observation_blocks.join("\n\n")
+        }));
     }
 
-    // Automatic Self-Healing Verification Loop against real native compiler diagnostics
+    // Automatic Self-Healing Compiler Verification Loop
     let mut diagnostics = run_workspace_diagnostics(workspace_root);
+    let mut heal_attempts = 0usize;
+
     emit_trace(
-        &trace_tx,
-        MAX_TOOL_TURNS + 1,
+        trace_tx,
+        agent_name,
+        worktree_branch.clone(),
+        MAX_AGENT_TURNS + 1,
         "run_diagnostics",
         if diagnostics.error_count == 0 { "done" } else { "error" },
         diagnostics.raw_summary.clone(),
@@ -286,193 +709,319 @@ At EVERY turn return STRICT valid JSON matching ONE of these two shapes:\n\
         Some(format_diagnostics_for_prompt(&diagnostics)),
     );
 
-    while diagnostics.error_count > 0 && self_heal_attempts < MAX_SELF_HEAL_RETRIES {
-        self_heal_attempts += 1;
+    while diagnostics.error_count > 0 && heal_attempts < MAX_SELF_HEAL_RETRIES {
+        heal_attempts += 1;
         emit_trace(
-            &trace_tx,
-            MAX_TOOL_TURNS + 1 + self_heal_attempts,
+            trace_tx,
+            agent_name,
+            worktree_branch.clone(),
+            MAX_AGENT_TURNS + 1 + heal_attempts,
             "self_heal",
             "running",
             format!(
-                "Self-healing retry {}/{}: repairing {} compiler error(s)",
-                self_heal_attempts, MAX_SELF_HEAL_RETRIES, diagnostics.error_count
+                "Self-healing retry {}/{} for {} compiler error(s)",
+                heal_attempts, MAX_SELF_HEAL_RETRIES, diagnostics.error_count
             ),
             diagnostics.diagnostics.first().map(|d| d.file.clone()),
             None,
         );
 
-        let err_report = format_diagnostics_for_prompt(&diagnostics);
-        let current_files = load_workspace_from_disk(workspace_root).unwrap_or_default();
-        let relevant_ctx = current_files
-            .iter()
-            .filter(|f| {
-                diagnostics
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.file.ends_with(&f.relative_path) || f.relative_path.ends_with(&d.file))
-            })
-            .take(4)
-            .map(|f| format!("=== {} ===\n{}", f.relative_path, f.content))
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let err_text = format_diagnostics_for_prompt(&diagnostics);
+        conversation.push(serde_json::json!({
+            "role": "user",
+            "content": format!(
+                "Real compiler check ({}) failed with {} error(s):\n{}\nUse read_file_lines + surgical edit_file to fix every error now.",
+                diagnostics.tool_used, diagnostics.error_count, err_text
+            )
+        }));
 
-        let repair_prompt = format!(
-            "The native compiler ({}) reported real errors after your edits:\n{}\n\nCurrent failing files:\n{}\n\n\
-Return STRICT JSON: {{ \"edited_files\": [{{ \"path\", \"content\", \"change_note\", \"agent_name\" }}], \"note\": string }} with complete fixed code.",
-            diagnostics.tool_used, err_report, relevant_ctx
-        );
-
-        match call_provider_json(
-            route,
-            "You are Castforge Self-Healing Compiler Repair Agent. Fix every reported compiler error completely.",
-            &repair_prompt,
-        )
-        .await
-        {
-            Ok(repair_json) => {
-                if let Ok(fixes) = serde_json::from_value::<Vec<AutonomousFileEdit>>(
-                    repair_json["edited_files"].clone(),
-                ) {
-                    for fix in fixes {
-                        if write_confined_file(workspace_root, &fix.path, &fix.content).is_ok() {
-                            emit_trace(
-                                &trace_tx,
-                                MAX_TOOL_TURNS + 1 + self_heal_attempts,
-                                "self_heal",
-                                "done",
-                                format!("Repaired {} — {}", fix.path, fix.change_note),
-                                Some(fix.path.clone()),
-                                None,
-                            );
-                            edited_files.push(fix);
-                        }
-                    }
+        match call_provider_with_tools(route, &system_prompt, &conversation, &tools).await {
+            Ok(resp) => {
+                total_usage.accumulate(&resp.usage);
+                for tc in &resp.tool_calls {
+                    let _ = dispatch_native_tool(
+                        workspace_root,
+                        repo_index,
+                        agent_name,
+                        worktree_branch.clone(),
+                        MAX_AGENT_TURNS + 1 + heal_attempts,
+                        &tc.name,
+                        &tc.arguments,
+                        owned_files_scope,
+                        &mut edited_files,
+                        trace_tx,
+                    )
+                    .await;
                 }
                 diagnostics = run_workspace_diagnostics(workspace_root);
-                if let Some(note) = repair_json["note"].as_str() {
-                    final_notes.push(format!("Self-heal #{}: {}", self_heal_attempts, note));
-                }
+                notes.push(format!(
+                    "Self-heal #{}: {}",
+                    heal_attempts, diagnostics.raw_summary
+                ));
             }
-            Err(err) => {
-                final_notes.push(format!("Self-heal #{} failed: {}", self_heal_attempts, err));
+            Err(e) => {
+                notes.push(format!("Self-heal #{} error: {}", heal_attempts, e));
                 break;
             }
         }
     }
 
-    final_notes.push(format!("Compiler verification: {}", diagnostics.raw_summary));
-
-    Ok(AutonomousMissionOutcome {
-        model_used: route.model_slug.clone(),
-        architecture_summary: final_summary,
-        tasks: final_tasks,
+    Ok((
+        final_summary,
         edited_files,
-        verification_notes: final_notes,
+        notes,
         diagnostics,
-        self_heal_attempts,
-        web_citations_count,
-        plan_only: false,
-    })
+        total_usage,
+        heal_attempts,
+        last_model_used,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_agent_tool(
+async fn dispatch_native_tool(
     workspace_root: &Path,
+    repo_index: &LargeRepoIndex,
+    agent_name: &str,
+    worktree_branch: Option<String>,
     turn: usize,
     tool_name: &str,
     args: &serde_json::Value,
-    thought: &str,
-    agent_label: &str,
+    owned_files_scope: Option<&[String]>,
     edited_files: &mut Vec<AutonomousFileEdit>,
     trace_tx: &mpsc::UnboundedSender<AgentTraceStep>,
 ) -> String {
-    match tool_name {
-        "read_file" => {
-            let path = args["path"].as_str().unwrap_or("");
-            let files = load_workspace_from_disk(workspace_root).unwrap_or_default();
-            if let Some(f) = files.iter().find(|f| f.relative_path == path) {
-                emit_trace(
-                    trace_tx,
-                    turn,
-                    "read_file",
-                    "done",
-                    format!("Read {} ({} lines)", path, f.content.lines().count()),
-                    Some(path.to_string()),
-                    Some(thought.to_string()),
-                );
-                format!("FILE {}:\n{}", path, f.content.chars().take(6000).collect::<String>())
-            } else {
-                emit_trace(
-                    trace_tx,
-                    turn,
-                    "read_file",
-                    "error",
-                    format!("File not found: {}", path),
-                    Some(path.to_string()),
-                    None,
-                );
-                format!("ERROR: File '{}' does not exist in workspace.", path)
+    let check_scope = |path: &str| -> Result<(), String> {
+        if let Some(allowed) = owned_files_scope {
+            let norm = path.replace('\\', "/");
+            if !allowed.iter().any(|a| a.replace('\\', "/") == norm) {
+                return Err(format!(
+                    "File lock denied: '{}' is outside your assigned ownership {:?}",
+                    path, allowed
+                ));
             }
         }
-        "grep_search" => {
-            let query = args["query"].as_str().unwrap_or("");
-            let files = load_workspace_from_disk(workspace_root).unwrap_or_default();
-            let hits = search_workspace(&files, query, 25);
+        Ok(())
+    };
+
+    match tool_name {
+        "search_repo" => {
+            let q = args["query"].as_str().unwrap_or("");
+            let hits = repo_index.query_bm25(q, 10);
             emit_trace(
                 trace_tx,
+                agent_name,
+                worktree_branch,
                 turn,
-                "grep_search",
+                "search_repo",
                 "done",
-                format!("Grep '{}' matched {} line(s)", query, hits.len()),
-                hits.first().map(|h| h.file.clone()),
+                format!("BM25 '{}' -> {} ranked file(s)", q, hits.len()),
+                hits.first().map(|h| h.relative_path.clone()),
                 None,
             );
             hits.iter()
-                .map(|h| format!("{}:{}: {}", h.file, h.line, h.preview))
+                .map(|h| {
+                    format!(
+                        "{} (score {:.2}, {} lines) {:?}",
+                        h.relative_path, h.score, h.line_count, h.matched_symbols
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         }
-        "write_file" => {
+        "grep_files" => {
+            let pat = args["pattern"].as_str().unwrap_or("");
+            let matches = repo_index.grep_on_disk(workspace_root, pat, 30);
+            emit_trace(
+                trace_tx,
+                agent_name,
+                worktree_branch,
+                turn,
+                "grep_files",
+                "done",
+                format!("Grep '{}' -> {} match(es)", pat, matches.len()),
+                None,
+                None,
+            );
+            matches.join("\n")
+        }
+        "read_file_lines" => {
             let path = args["path"].as_str().unwrap_or("");
-            let content = args["content"].as_str().unwrap_or("");
-            let note = args["change_note"].as_str().unwrap_or("Autonomous patch");
-            match write_confined_file(workspace_root, path, content) {
-                Ok(_) => {
+            let start = args["start_line"].as_u64().unwrap_or(1) as usize;
+            let max_lines = args["max_lines"].as_u64().unwrap_or(160) as usize;
+            match read_file_line_slice(workspace_root, path, start, max_lines) {
+                Ok(slice) => {
                     emit_trace(
                         trace_tx,
+                        agent_name,
+                        worktree_branch,
                         turn,
-                        "write_file",
+                        "read_file_lines",
                         "done",
-                        format!("Wrote {} — {}", path, note),
+                        format!("Read {} (from line {})", path, start),
                         Some(path.to_string()),
-                        Some(thought.to_string()),
+                        None,
+                    );
+                    slice
+                }
+                Err(err) => {
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "read_file_lines",
+                        "error",
+                        err.to_string(),
+                        Some(path.to_string()),
+                        None,
+                    );
+                    format!("ERROR: {}", err)
+                }
+            }
+        }
+        "edit_file" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if let Err(lock_err) = check_scope(path) {
+                return format!("ERROR: {}", lock_err);
+            }
+            let req = SurgicalPatchRequest {
+                path: path.to_string(),
+                old_str: args["old_str"].as_str().unwrap_or("").to_string(),
+                new_str: args["new_str"].as_str().unwrap_or("").to_string(),
+                replace_all: args["replace_all"].as_bool().unwrap_or(false),
+            };
+            let note = args["change_note"].as_str().unwrap_or("Surgical patch");
+            match apply_surgical_edit(workspace_root, &req) {
+                Ok(outcome) => {
+                    record_event(
+                        workspace_root,
+                        agent_name,
+                        "SURGICAL_EDIT",
+                        path,
+                        RiskTier::WorkspaceWrite,
+                        "applied",
+                        &format!("+{} -{} ({})", outcome.added_lines, outcome.removed_lines, note),
+                    );
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "edit_file",
+                        "done",
+                        format!(
+                            "Patched {} (+{} -{}) — {}",
+                            path, outcome.added_lines, outcome.removed_lines, note
+                        ),
+                        Some(path.to_string()),
+                        Some(outcome.diff_preview.clone()),
+                    );
+                    edited_files.push(AutonomousFileEdit {
+                        path: path.to_string(),
+                        content: outcome.updated_content,
+                        change_note: note.to_string(),
+                        agent_name: agent_name.to_string(),
+                    });
+                    format!(
+                        "PATCH APPLIED (+{} -{}, {} hunk(s)):\n{}",
+                        outcome.added_lines, outcome.removed_lines, outcome.hunks_count, outcome.diff_preview
+                    )
+                }
+                Err(err) => {
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "edit_file",
+                        "error",
+                        format!("Patch failed on {}: {}", path, err),
+                        Some(path.to_string()),
+                        None,
+                    );
+                    format!("ERROR: {}", err)
+                }
+            }
+        }
+        "edit_lines" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if let Err(lock_err) = check_scope(path) {
+                return format!("ERROR: {}", lock_err);
+            }
+            let start = args["start_line"].as_u64().unwrap_or(1) as usize;
+            let end = args["end_line"].as_u64().unwrap_or(start as u64) as usize;
+            let replacement = args["replacement"].as_str().unwrap_or("");
+            let note = args["change_note"].as_str().unwrap_or("Line range patch");
+            match apply_line_range_edit(workspace_root, path, start, end, replacement) {
+                Ok(outcome) => {
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "edit_lines",
+                        "done",
+                        format!("Patched {} L{}-{} (+{} -{})", path, start, end, outcome.added_lines, outcome.removed_lines),
+                        Some(path.to_string()),
+                        Some(outcome.diff_preview.clone()),
+                    );
+                    edited_files.push(AutonomousFileEdit {
+                        path: path.to_string(),
+                        content: outcome.updated_content,
+                        change_note: note.to_string(),
+                        agent_name: agent_name.to_string(),
+                    });
+                    format!("PATCH APPLIED:\n{}", outcome.diff_preview)
+                }
+                Err(err) => format!("ERROR: {}", err),
+            }
+        }
+        "create_file" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if let Err(lock_err) = check_scope(path) {
+                return format!("ERROR: {}", lock_err);
+            }
+            let content = args["content"].as_str().unwrap_or("");
+            let note = args["change_note"].as_str().unwrap_or("Created file");
+            match write_confined_file(workspace_root, path, content) {
+                Ok(_) => {
+                    record_event(
+                        workspace_root,
+                        agent_name,
+                        "CREATE_FILE",
+                        path,
+                        RiskTier::WorkspaceWrite,
+                        "created",
+                        note,
+                    );
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "create_file",
+                        "done",
+                        format!("Created {} ({} bytes)", path, content.len()),
+                        Some(path.to_string()),
+                        None,
                     );
                     edited_files.push(AutonomousFileEdit {
                         path: path.to_string(),
                         content: content.to_string(),
                         change_note: note.to_string(),
-                        agent_name: agent_label.to_string(),
+                        agent_name: agent_name.to_string(),
                     });
-                    format!("SUCCESS: Wrote {} bytes to {}.", content.len(), path)
+                    format!("CREATED {} ({} bytes)", path, content.len())
                 }
-                Err(err) => {
-                    emit_trace(
-                        trace_tx,
-                        turn,
-                        "write_file",
-                        "error",
-                        format!("Blocked writing {}: {}", path, err),
-                        Some(path.to_string()),
-                        None,
-                    );
-                    format!("ERROR writing {}: {}", path, err)
-                }
+                Err(err) => format!("ERROR: {}", err),
             }
         }
         "run_diagnostics" => {
             let report = run_workspace_diagnostics(workspace_root);
             emit_trace(
                 trace_tx,
+                agent_name,
+                worktree_branch,
                 turn,
                 "run_diagnostics",
                 if report.error_count == 0 { "done" } else { "error" },
@@ -482,82 +1031,116 @@ fn execute_agent_tool(
             );
             format_diagnostics_for_prompt(&report)
         }
-        "run_tests" => {
-            let cmd = args["command"].as_str().unwrap_or(if workspace_root.join("Cargo.toml").exists() {
-                "cargo test"
-            } else {
-                "npm test"
-            });
+        "run_command" => {
+            let cmd = args["command"].as_str().unwrap_or("");
             let res = execute_workspace_command(workspace_root, cmd, ShellBackend::DirectTool, false);
+            record_event(
+                workspace_root,
+                agent_name,
+                "RUN_COMMAND",
+                cmd,
+                if res.ok { RiskTier::ReadOnly } else { RiskTier::Blocked },
+                if res.ok { "ok" } else { "denied_or_failed" },
+                &format!("exit {}", res.exit_code),
+            );
             emit_trace(
                 trace_tx,
+                agent_name,
+                worktree_branch,
                 turn,
-                "run_tests",
+                "run_command",
                 if res.ok { "done" } else { "error" },
-                format!("Ran '{}' (exit {})", cmd, res.exit_code),
+                format!("$ {} (exit {})", cmd, res.exit_code),
                 None,
-                Some(res.stdout.iter().chain(res.stderr.iter()).take(12).cloned().collect::<Vec<_>>().join("\n")),
+                Some(
+                    res.stdout
+                        .iter()
+                        .chain(res.stderr.iter())
+                        .take(16)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
             );
             format!(
                 "EXIT {}\nSTDOUT:\n{}\nSTDERR:\n{}",
                 res.exit_code,
-                res.stdout.join("\n"),
-                res.stderr.join("\n")
+                res.stdout.iter().take(80).cloned().collect::<Vec<_>>().join("\n"),
+                res.stderr.iter().take(40).cloned().collect::<Vec<_>>().join("\n")
             )
+        }
+        "mcp_call" => {
+            let server = args["server"].as_str().unwrap_or("");
+            let tool = args["tool"].as_str().unwrap_or("");
+            let tool_args = args["arguments"].clone();
+            match invoke_workspace_mcp_tool(workspace_root, server, tool, tool_args).await {
+                Ok(out) => {
+                    record_event(
+                        workspace_root,
+                        agent_name,
+                        "MCP_TOOL_CALL",
+                        &format!("{}::{}", server, tool),
+                        RiskTier::ExternalSideEffect,
+                        "ok",
+                        "Executed via stdio JSON-RPC 2.0",
+                    );
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "mcp_call",
+                        "done",
+                        format!("MCP {}::{} succeeded", server, tool),
+                        None,
+                        Some(out.chars().take(400).collect()),
+                    );
+                    out
+                }
+                Err(err) => {
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "mcp_call",
+                        "error",
+                        format!("MCP {}::{} failed: {}", server, tool, err),
+                        None,
+                        None,
+                    );
+                    format!("MCP ERROR: {}", err)
+                }
+            }
         }
         other => format!("Unknown tool '{}'.", other),
     }
 }
 
-/// Cursor-style Floating `Ctrl+K` Inline Code Edit directly in Native Rust.
-pub async fn run_inline_code_edit(
-    workspace_root: &Path,
-    file_path: &str,
-    file_content: &str,
-    instruction: &str,
-    line_range: Option<(usize, usize)>,
-    route: &ModelRoute,
-) -> Result<InlineEditOutcome> {
-    if instruction.trim().is_empty() {
-        bail!("Enter an inline editing instruction.");
+/// Compacts older middle turns into a single concise memory block so long 14+ turn missions never overflow context.
+pub fn compact_conversation_history(conversation: &mut Vec<serde_json::Value>) {
+    if conversation.len() <= 5 {
+        return;
     }
+    let first = conversation[0].clone();
+    let keep_tail = conversation.split_off(conversation.len() - 4);
+    let dropped_summary: String = conversation[1..]
+        .iter()
+        .map(|m| {
+            let role = m["role"].as_str().unwrap_or("msg");
+            let snippet: String = m["content"].as_str().unwrap_or("").chars().take(180).collect();
+            format!("[{}] {}", role, snippet.replace('\n', " "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
 
-    let range_hint = match line_range {
-        Some((s, e)) => format!("Focus specifically on lines {} through {} while keeping the rest intact.", s, e),
-        None => "Apply the edit cleanly across the file while preserving existing style and types.".to_string(),
-    };
-
-    let prompt = format!(
-        "File: {file_path}\nInstruction: {instruction}\n{range_hint}\n\nCurrent File Content:\n{file_content}\n\n\
-Return STRICT JSON: {{ \"summary\": string, \"updated_content\": string }} containing the complete updated file (no markdown fences)."
-    );
-
-    let parsed = call_provider_json(
-        route,
-        "You are Castforge Ctrl+K Inline Code Editor. Return complete, clean, ready-to-compile code.",
-        &prompt,
-    )
-    .await?;
-
-    let updated_content = parsed["updated_content"]
-        .as_str()
-        .unwrap_or(file_content)
-        .to_string();
-    let summary = parsed["summary"]
-        .as_str()
-        .unwrap_or("Applied inline AI edit.")
-        .to_string();
-
-    write_confined_file(workspace_root, file_path, &updated_content)?;
-    let report = run_workspace_diagnostics(workspace_root);
-
-    Ok(InlineEditOutcome {
-        file_path: file_path.to_string(),
-        updated_content,
-        summary,
-        model_used: route.model_slug.clone(),
-        diagnostics: report.diagnostics,
-    })
+    conversation.clear();
+    conversation.push(first);
+    conversation.push(serde_json::json!({
+        "role": "user",
+        "content": format!("COMPACTED EARLIER TOOL MEMORY:\n{}", dropped_summary)
+    }));
+    conversation.extend(keep_tail);
 }
 
 pub fn format_diagnostics_for_prompt(report: &DiagnosticsReport) -> String {
@@ -573,8 +1156,6 @@ pub fn format_diagnostics_for_prompt(report: &DiagnosticsReport) -> String {
         .join("\n")
 }
 
-/// Helper used by tests and UI to merge freshly written edits into in-memory workspace buffers
-/// while preserving `original_content` so per-hunk diffs stay immediately reviewable.
 pub fn apply_edits_preserving_baseline(
     files: &mut Vec<WorkspaceFile>,
     edits: &[AutonomousFileEdit],
@@ -601,25 +1182,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preserves_original_baseline_for_hunk_diff_review() {
-        let mut files = vec![WorkspaceFile {
-            relative_path: "src/main.rs".to_string(),
-            language: "rust".to_string(),
-            content: "fn main() {}\n".to_string(),
-            original_content: "fn main() {}\n".to_string(),
-            owner_agent: None,
-            worktree_branch: None,
-        }];
-        let edits = vec![AutonomousFileEdit {
-            path: "src/main.rs".to_string(),
-            content: "fn main() { println!(\"hello\"); }\n".to_string(),
-            change_note: "Add greeting".to_string(),
-            agent_name: "Gemini 4".to_string(),
-        }];
-
-        apply_edits_preserving_baseline(&mut files, &edits);
-        assert!(files[0].is_modified());
-        assert_eq!(files[0].original_content, "fn main() {}\n");
-        assert!(files[0].content.contains("hello"));
+    fn compacts_long_tool_conversations_preserving_initial_and_recent_turns() {
+        let mut conv: Vec<serde_json::Value> = (0..10)
+            .map(|i| serde_json::json!({ "role": "user", "content": format!("Turn {}", i) }))
+            .collect();
+        compact_conversation_history(&mut conv);
+        assert_eq!(conv.len(), 6);
+        assert_eq!(conv[0]["content"], "Turn 0");
+        assert!(conv[1]["content"].as_str().unwrap().contains("COMPACTED"));
+        assert_eq!(conv[5]["content"], "Turn 9");
     }
 }

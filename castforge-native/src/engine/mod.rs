@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod autonomous_agent;
 pub mod checkpoints;
 pub mod credentials;
@@ -5,6 +6,10 @@ pub mod diagnostics;
 pub mod diff_hunks;
 pub mod git_worktree;
 pub mod llm_router;
+pub mod mcp_client;
+pub mod patch_engine;
+pub mod pty_terminal;
+pub mod repo_index;
 pub mod sandbox;
 pub mod search;
 pub mod web_search;

@@ -183,6 +183,10 @@ fn configure_hidden_window(cmd: &mut Command) {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
 }
 
 fn configure_async_hidden_window(cmd: &mut AsyncCommand) {
@@ -190,6 +194,10 @@ fn configure_async_hidden_window(cmd: &mut AsyncCommand) {
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
     }
 }
 

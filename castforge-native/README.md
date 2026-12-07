@@ -1,22 +1,22 @@
-# Castforge Native v2 (100% Pure Standalone Rust IDE — Zero Web)
+# Castforge v3 — Pure Native Rust Autonomous Coding Agent (Claude Code & Codex Upgrade)
 
-A standalone, GPU-accelerated **100% Pure Rust** (`eframe` / `egui` / DirectX 12) autonomous software engineering IDE with **zero Electron, zero WebView2, zero Chromium, zero Node.js, and zero embedded web server**.
+A **100% Pure Native Rust** autonomous engineering engine and Windows 11 Command Center — **not a bloated IDE clone**, and containing **zero Electron, zero WebView2, zero Chromium, and zero Node.js**.
 
-## Pure Native Capabilities (Cursor + Antigravity + Claude Code in Rust)
+Ships **two native binaries** from one Rust crate:
+1. **`castforge.exe`** — Instant headless CLI & interactive REPL (`castforge run`, `castforge swarm`, `castforge plan`, `castforge index`, `castforge mcp`, `castforge check`, `castforge restore`).
+2. **`castforge-native.exe`** — 60fps GPU-accelerated Windows 11 Mica Mission Control for Parallel Worktree Swarms, Surgical Per-Hunk Patch Review, Real Persistent ConPTY Terminal, 50k-File BM25 Indexer, MCP Hub, Checkpoints, and DPAPI Vault.
 
-- **Multi-Turn Self-Healing Autonomous Agent (`autonomous_agent.rs`)**: Real ReAct tool loop (`read_file`, `grep_search`, `write_file`, `run_diagnostics`, `run_tests`) with live collapsible tool-call timeline, Plan-First DAG mode, and automatic compiler-error self-healing retries.
-- **Floating `Ctrl+K` Inline AI Code Edit**: Targeted file & line-range editing across Google Gemini, Anthropic Claude, OpenAI GPT, DeepSeek, Alibaba Qwen, and 100% offline Local Ollama.
-- **Pure Rust LCS Per-Hunk Diff Engine (`diff_hunks.rs`)**: Selective `Accept Hunk`, `Reject Hunk`, `Accept All`, and `Revert File` directly on disk.
-- **Workspace Checkpoint Timeline (`checkpoints.rs`)**: Automatic pre-mission, pre-inline-edit, and pre-merge snapshots persisted atomically under `.castforge-checkpoints/` with 1-click full workspace rollback.
-- **Real Multi-Language Compiler Diagnostics (`diagnostics.rs`)**: Runs real `cargo check --message-format=short`, `tsc --noEmit`, or `go vet ./...` with clickable **Problems** rows jumping straight to exact `file:line`.
-- **Async Streaming Terminal & Policy Gate (`sandbox.rs`)**: Live PowerShell, WSL, or DirectTool stdout/stderr streaming with red **Stop Process** kill support, Up/Down command history, hard-locked `.env`/secret denial, and human approval queue for installs/deletes/pushes.
-- **Real Git Worktrees & Public HTTPS Clone (`git_worktree.rs`)**: Isolated `--no-ff` agent worktree branches with non-overlapping file lock verification plus SSRF-validated shallow `git clone --depth 1`.
-- **Windows 11 Mica, System Tray & DPAPI Credential Vault (`windows_shell.rs`, `credentials.rs`)**: Frameless DWM Mica titlebar, native folder picker (`rfd`), full VS Code keyboard shortcuts (`Ctrl+K`, `Ctrl+P`, `Ctrl+B`, `Ctrl+J`, `Ctrl+S`), and encrypted Windows Credential Manager storage.
+## Core v3 Architecture
+
+- **Native Tool-Calling & Surgical Patching (`patch_engine.rs`, `autonomous_agent.rs`)**: Exact unique `edit_file` search/replace + `edit_lines` patching (never rewrites whole files), Anthropic ephemeral prompt caching, automatic long-session context compaction, and automatic compiler self-healing loops.
+- **True Parallel Multi-Worktree Agent Swarm (`autonomous_agent.rs`, `git_worktree.rs`)**: Decomposes complex tasks into non-overlapping file-locked assignments, spawns isolated Git worktrees, executes specialist agents concurrently via `tokio::task::JoinSet`, and merges verified branches with `--no-ff`.
+- **Real Persistent Windows ConPTY / Unix PTY (`pty_terminal.rs`)**: Built on `portable-pty` + `vt100` with persistent `cd`/env state, true ANSI RGB colors, interactive stdin, `Ctrl+C` interrupt, secret env scrubbing, and deterministic policy gating.
+- **50,000-File BM25 + Merkle Repo Index (`repo_index.rs`)**: Uses ripgrep's `.gitignore`-aware `ignore` walker, incremental FNV-1a Merkle hashing, Okapi BM25 + symbol ranking, and on-demand disk reads (no massive RAM bloat).
+- **Native MCP Client (`mcp_client.rs`)**: Speaks `stdio` JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`) reading Claude Code-compatible `.castforge/mcp.json` or `.mcp.json` and dynamically exposing external MCP tools to agents.
+- **Security Audit & Multi-Provider Freedom (`audit.rs`, `credentials.rs`, `llm_router.rs`)**: Windows Credential Manager DPAPI storage, JSONL security audit trail (`.castforge/audit.jsonl`), real token/prompt-cache USD tracking, and zero lock-in across Gemini, Claude, OpenAI GPT, DeepSeek, Qwen, and offline Local Ollama.
 
 ## Build on Windows 11
 
 ```powershell
 .\build-windows-native.ps1
 ```
-
-Or trigger `.github/workflows/build-windows-native.yml` on GitHub Actions (`windows-latest`) to run `cargo test`, build `CastforgeNative.exe`, and package both the portable ZIP and `.msi` installer automatically.

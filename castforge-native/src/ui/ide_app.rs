@@ -1,6 +1,7 @@
+use crate::engine::audit::{load_recent_audit_events, AuditEvent, RiskTier, TokenUsage};
 use crate::engine::autonomous_agent::{
-    apply_edits_preserving_baseline, run_inline_code_edit, run_self_healing_mission,
-    AgentTraceStep, AutonomousMissionOutcome, InlineEditOutcome,
+    apply_edits_preserving_baseline, run_autonomous_v3_mission, AgentTraceStep,
+    AutonomousMissionOutcome,
 };
 use crate::engine::checkpoints::{
     create_checkpoint, load_checkpoints, restore_checkpoint, CheckpointTrigger,
@@ -9,9 +10,7 @@ use crate::engine::checkpoints::{
 use crate::engine::credentials::{
     clear_secret, inspect_vault_status, store_secret, ProviderId, VaultStatus,
 };
-use crate::engine::diagnostics::{
-    run_workspace_diagnostics, CompilerDiagnostic, DiagnosticSeverity, DiagnosticsReport,
-};
+use crate::engine::diagnostics::{run_workspace_diagnostics, DiagnosticsReport};
 use crate::engine::diff_hunks::{
     accept_diff_hunk, compute_diff_hunks, reject_diff_hunk, HunkLineKind,
 };
@@ -20,12 +19,13 @@ use crate::engine::git_worktree::{
     list_worktrees, merge_agent_worktree, GitWorktreeInfo,
 };
 use crate::engine::llm_router::{default_model_routes, ModelRoute, PlannedAgentTask};
-use crate::engine::sandbox::{
-    evaluate_command_policy, spawn_streaming_workspace_command, ApprovalItem, PolicyVerdict,
-    RunningProcessHandle, ShellBackend, TerminalStreamEvent,
+use crate::engine::mcp_client::{
+    invoke_workspace_mcp_tool, load_mcp_config, probe_all_mcp_servers, save_mcp_config,
+    McpServerConfig, McpServerStatus,
 };
-use crate::engine::search::{extract_symbols, fuzzy_filter_files, search_workspace};
-use crate::engine::web_search::{search_live_web, WebSearchResponse};
+use crate::engine::pty_terminal::PersistentPtySession;
+use crate::engine::repo_index::LargeRepoIndex;
+use crate::engine::sandbox::{ApprovalItem, PolicyVerdict, ShellBackend};
 use crate::engine::workspace::{
     load_workspace_from_disk, pick_local_folder, write_confined_file, WorkspaceFile,
 };
@@ -37,43 +37,31 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActivePanel {
-    Explorer,
-    SearchSymbols,
+enum NavView {
+    MissionSwarm,
+    PatchReview,
+    PtyTerminal,
+    RepoIndex,
+    McpServers,
     Worktrees,
-    WebSearch,
-    ModelsVault,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditorViewMode {
-    Code,
-    Diff,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BottomTab {
-    Terminal,
-    Problems,
-    Approvals,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RightTab {
-    Composer,
     Checkpoints,
+    ModelsVault,
+    AuditLog,
 }
 
 enum BgEvent {
     MissionTrace(AgentTraceStep),
     MissionDone(Result<AutonomousMissionOutcome, String>),
-    InlineEditDone(Result<InlineEditOutcome, String>),
     DiagnosticsDone(DiagnosticsReport),
-    WebSearchDone(Result<WebSearchResponse, String>),
+    IndexBuilt(LargeRepoIndex),
+    McpProbed(Vec<McpServerStatus>),
+    McpToolOutput(Result<String, String>),
     CloneDone(Result<PathBuf, String>),
-    TerminalEvent(TerminalStreamEvent),
 }
 
+/// Castforge v3 — 100% Pure Native Rust Autonomous Agent Command Center (Claude Code + Codex Upgrade).
+/// Focused on autonomous parallel swarms, surgical per-hunk patch review, persistent ConPTY terminal,
+/// 50,000-file BM25 indexing, native MCP client, checkpoints, and DPAPI security — NOT a bloated IDE clone.
 pub struct CastforgeNativeApp {
     tokio_handle: Handle,
     tray: WindowsTrayHandle,
@@ -83,81 +71,72 @@ pub struct CastforgeNativeApp {
     branch: String,
     files: Vec<WorkspaceFile>,
     worktrees: Vec<GitWorktreeInfo>,
-    active_file_idx: Option<usize>,
-    highlighted_line: Option<usize>,
-
-    // Layout toggles (VS Code shortcuts Ctrl+B, Ctrl+J)
-    active_panel: ActivePanel,
-    show_sidebar: bool,
-    show_bottom_panel: bool,
-    bottom_tab: BottomTab,
-    right_tab: RightTab,
-    editor_mode: EditorViewMode,
+    active_diff_file_idx: Option<usize>,
     selected_hunk_idx: usize,
+
+    active_view: NavView,
     is_maximized: bool,
 
-    // Floating Ctrl+K Inline AI Edit
-    inline_edit_open: bool,
-    inline_prompt: String,
-    inline_start_line: String,
-    inline_end_line: String,
-    is_running_inline: bool,
-    inline_status: Option<String>,
+    // 50,000-file BM25 + Merkle Repository Index
+    repo_index: LargeRepoIndex,
+    is_indexing: bool,
+    index_query: String,
 
-    // Global Ctrl+P Command Palette
-    palette_open: bool,
-    palette_query: String,
+    // Real Persistent Windows ConPTY / Unix PTY Terminal
+    pty_session: Option<PersistentPtySession>,
+    pty_use_wsl: bool,
+    pty_command_input: String,
+    pty_history: Vec<String>,
+    pty_history_idx: Option<usize>,
+    pty_status_notice: Option<String>,
+    pending_approvals: Vec<ApprovalItem>,
 
-    // Clone Public HTTPS Git Repo Modal
-    clone_modal_open: bool,
-    clone_url_input: String,
-    is_cloning_repo: bool,
-    clone_error: Option<String>,
-
-    // Search & Symbols
-    search_query: String,
-
-    // Real Multi-Language Diagnostics
+    // Real Multi-Language Compiler Diagnostics
     diagnostics_report: DiagnosticsReport,
     is_running_diagnostics: bool,
 
-    // Streaming Terminal, Command History & Policy Approval Queue
-    shell_backend: ShellBackend,
-    terminal_input: String,
-    terminal_history: Vec<String>,
-    history_cursor: Option<usize>,
-    terminal_lines: Vec<(bool, String)>,
-    running_process: Option<RunningProcessHandle>,
-    pending_approvals: Vec<ApprovalItem>,
-
-    // Autonomous Composer, Live Tool Timeline & Checkpoints
-    composer_prompt: String,
-    enable_web_grounding: bool,
+    // Autonomous Swarm Mission Engine
+    mission_prompt: String,
+    parallel_swarm_mode: bool,
     plan_first_mode: bool,
+    enable_web_grounding: bool,
     is_running_mission: bool,
     mission_error: Option<String>,
     live_trace: Vec<AgentTraceStep>,
     last_mission: Option<AutonomousMissionOutcome>,
     tasks: Vec<PlannedAgentTask>,
+    session_usage: TokenUsage,
+
+    // MCP Client State (stdio JSON-RPC 2.0)
+    mcp_statuses: Vec<McpServerStatus>,
+    is_probing_mcp: bool,
+    new_mcp_name: String,
+    new_mcp_cmd: String,
+    new_mcp_args: String,
+    mcp_test_server: String,
+    mcp_test_tool: String,
+    mcp_test_args_json: String,
+    mcp_test_output: Option<String>,
+
+    // Git Worktrees & Clone Repo
     new_worktree_branch: String,
+    clone_modal_open: bool,
+    clone_url_input: String,
+    is_cloning_repo: bool,
+    clone_error: Option<String>,
+
+    // Checkpoints Time-Machine & Audit Trail
     checkpoints: Vec<WorkspaceCheckpoint>,
     checkpoint_label_input: String,
+    audit_events: Vec<AuditEvent>,
 
-    // Model Router & Windows Credential Manager (DPAPI)
+    // Multi-Provider Router & Windows Credential Manager (DPAPI)
     routes: Vec<ModelRoute>,
     selected_route_idx: usize,
     vault_statuses: Vec<VaultStatus>,
     vault_inputs: HashMap<ProviderId, String>,
     vault_notice: Option<String>,
 
-    // Live Web Search
-    web_query: String,
-    web_url: String,
-    is_searching_web: bool,
-    web_results: Vec<WebSearchResponse>,
-    web_error: Option<String>,
-
-    // Async non-blocking channel from Tokio workers
     bg_tx: mpsc::UnboundedSender<BgEvent>,
     bg_rx: mpsc::UnboundedReceiver<BgEvent>,
 }
@@ -176,7 +155,8 @@ impl CastforgeNativeApp {
         let branch = current_branch(&workspace_root);
         let worktrees = list_worktrees(&workspace_root).unwrap_or_default();
         let checkpoints = load_checkpoints(&workspace_root);
-        let active_file_idx = if files.is_empty() { None } else { Some(0) };
+        let audit_events = load_recent_audit_events(&workspace_root, 80);
+        let pty_session = PersistentPtySession::spawn(&workspace_root, 28, 120, false).ok();
 
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
 
@@ -188,74 +168,68 @@ impl CastforgeNativeApp {
             branch,
             files,
             worktrees,
-            active_file_idx,
-            highlighted_line: None,
-            active_panel: ActivePanel::Explorer,
-            show_sidebar: true,
-            show_bottom_panel: true,
-            bottom_tab: BottomTab::Terminal,
-            right_tab: RightTab::Composer,
-            editor_mode: EditorViewMode::Code,
+            active_diff_file_idx: None,
             selected_hunk_idx: 0,
+            active_view: NavView::MissionSwarm,
             is_maximized: false,
-            inline_edit_open: false,
-            inline_prompt: String::new(),
-            inline_start_line: String::new(),
-            inline_end_line: String::new(),
-            is_running_inline: false,
-            inline_status: None,
-            palette_open: false,
-            palette_query: String::new(),
-            clone_modal_open: false,
-            clone_url_input: String::new(),
-            is_cloning_repo: false,
-            clone_error: None,
-            search_query: String::new(),
+            repo_index: LargeRepoIndex::default(),
+            is_indexing: false,
+            index_query: String::new(),
+            pty_session,
+            pty_use_wsl: false,
+            pty_command_input: String::new(),
+            pty_history: Vec::new(),
+            pty_history_idx: None,
+            pty_status_notice: None,
+            pending_approvals: Vec::new(),
             diagnostics_report: DiagnosticsReport {
                 tool_used: "auto".to_string(),
                 error_count: 0,
                 warning_count: 0,
                 diagnostics: Vec::new(),
-                raw_summary: "Press Ctrl+S or click Check Compiler to run real diagnostics.".to_string(),
+                raw_summary: "Ready. Click Check Compiler to run cargo check / tsc / go vet."
+                    .to_string(),
             },
             is_running_diagnostics: false,
-            shell_backend: ShellBackend::PowerShell,
-            terminal_input: String::new(),
-            terminal_history: Vec::new(),
-            history_cursor: None,
-            terminal_lines: vec![(
-                false,
-                "Castforge Native v2 (100% Pure Rust GPU IDE · Zero Web). Shortcuts: Ctrl+K Inline AI · Ctrl+P Palette · Ctrl+B Sidebar · Ctrl+J Terminal · Ctrl+S Save+Check."
-                    .to_string(),
-            )],
-            running_process: None,
-            pending_approvals: Vec::new(),
-            composer_prompt: String::new(),
-            enable_web_grounding: true,
+            mission_prompt: String::new(),
+            parallel_swarm_mode: true,
             plan_first_mode: false,
+            enable_web_grounding: false,
             is_running_mission: false,
             mission_error: None,
             live_trace: Vec::new(),
             last_mission: None,
             tasks: Vec::new(),
-            new_worktree_branch: "wt/agent-feature".to_string(),
+            session_usage: TokenUsage::default(),
+            mcp_statuses: Vec::new(),
+            is_probing_mcp: false,
+            new_mcp_name: "github".to_string(),
+            new_mcp_cmd: "npx".to_string(),
+            new_mcp_args: "-y @modelcontextprotocol/server-github".to_string(),
+            mcp_test_server: String::new(),
+            mcp_test_tool: String::new(),
+            mcp_test_args_json: "{}".to_string(),
+            mcp_test_output: None,
+            new_worktree_branch: "wt/swarm-feature".to_string(),
+            clone_modal_open: false,
+            clone_url_input: String::new(),
+            is_cloning_repo: false,
+            clone_error: None,
             checkpoints,
             checkpoint_label_input: String::new(),
+            audit_events,
             routes: default_model_routes(),
             selected_route_idx: 0,
             vault_statuses: inspect_vault_status(),
             vault_inputs: HashMap::new(),
             vault_notice: None,
-            web_query: String::new(),
-            web_url: String::new(),
-            is_searching_web: false,
-            web_results: Vec::new(),
-            web_error: None,
             bg_tx,
             bg_rx,
         };
 
+        app.trigger_repo_index();
         app.trigger_diagnostics();
+        app.trigger_mcp_probe();
         app
     }
 
@@ -265,75 +239,43 @@ impl CastforgeNativeApp {
         self.files = load_workspace_from_disk(&self.workspace_root).unwrap_or_default();
         self.worktrees = list_worktrees(&self.workspace_root).unwrap_or_default();
         self.checkpoints = load_checkpoints(&self.workspace_root);
-        self.active_file_idx = if self.files.is_empty() { None } else { Some(0) };
-        self.highlighted_line = None;
-        self.selected_hunk_idx = 0;
-        self.terminal_lines.push((
-            false,
-            format!(
-                "Opened local workspace: {} ({} files indexed)",
-                self.workspace_root.display(),
-                self.files.len()
-            ),
-        ));
+        self.audit_events = load_recent_audit_events(&self.workspace_root, 80);
+        self.active_diff_file_idx = None;
+        self.restart_pty();
+        self.trigger_repo_index();
         self.trigger_diagnostics();
+        self.trigger_mcp_probe();
     }
 
-    fn open_file_by_path(&mut self, path: &str, line: Option<usize>, prefer_diff: bool) {
-        let normalized = path.replace('\\', "/");
-        if let Some(idx) = self.files.iter().position(|f| {
-            f.relative_path == normalized
-                || f.relative_path.ends_with(&normalized)
-                || normalized.ends_with(&f.relative_path)
-        }) {
-            self.active_file_idx = Some(idx);
-            self.highlighted_line = line;
-            self.selected_hunk_idx = 0;
-            if prefer_diff && self.files[idx].is_modified() {
-                self.editor_mode = EditorViewMode::Diff;
-            } else if line.is_some() {
-                self.editor_mode = EditorViewMode::Code;
-            }
+    fn restart_pty(&mut self) {
+        if let Some(mut old) = self.pty_session.take() {
+            old.terminate();
         }
+        self.pty_session =
+            PersistentPtySession::spawn(&self.workspace_root, 28, 120, self.pty_use_wsl).ok();
+        self.pty_status_notice = Some(if self.pty_session.is_some() {
+            "Started fresh persistent ConPTY shell.".to_string()
+        } else {
+            "OS PTY initialization unavailable on this host.".to_string()
+        });
     }
 
-    fn save_active_file_and_check(&mut self) {
-        if let Some(idx) = self.active_file_idx {
-            if let Some(f) = self.files.get(idx) {
-                match write_confined_file(&self.workspace_root, &f.relative_path, &f.content) {
-                    Ok(_) => {
-                        self.terminal_lines
-                            .push((false, format!("[SAVED] {}", f.relative_path)));
-                        self.trigger_diagnostics();
-                    }
-                    Err(e) => {
-                        self.terminal_lines
-                            .push((true, format!("[SAVE BLOCKED] {}", e)));
-                    }
-                }
-            }
+    fn trigger_repo_index(&mut self) {
+        if self.is_indexing {
+            return;
         }
-    }
-
-    fn create_manual_checkpoint(&mut self, trigger: CheckpointTrigger, custom_label: Option<&str>) {
-        let label = custom_label.unwrap_or(&self.checkpoint_label_input);
-        match create_checkpoint(&self.workspace_root, label, trigger, &self.files) {
-            Ok((cp, timeline)) => {
-                self.checkpoints = timeline;
-                self.checkpoint_label_input.clear();
-                self.terminal_lines.push((
-                    false,
-                    format!(
-                        "[CHECKPOINT] Saved '{}' ({} files) at {}",
-                        cp.label, cp.file_count, cp.created_at
-                    ),
-                ));
-            }
-            Err(err) => {
-                self.terminal_lines
-                    .push((true, format!("[CHECKPOINT ERROR] {}", err)));
-            }
-        }
+        self.is_indexing = true;
+        let root = self.workspace_root.clone();
+        let prev = if self.repo_index.files.is_empty() {
+            None
+        } else {
+            Some(self.repo_index.clone())
+        };
+        let tx = self.bg_tx.clone();
+        self.tokio_handle.spawn_blocking(move || {
+            let idx = LargeRepoIndex::build(&root, prev.as_ref());
+            let _ = tx.send(BgEvent::IndexBuilt(idx));
+        });
     }
 
     fn trigger_diagnostics(&mut self) {
@@ -344,93 +286,52 @@ impl CastforgeNativeApp {
         let root = self.workspace_root.clone();
         let tx = self.bg_tx.clone();
         self.tokio_handle.spawn_blocking(move || {
-            let report = run_workspace_diagnostics(&root);
-            let _ = tx.send(BgEvent::DiagnosticsDone(report));
+            let rep = run_workspace_diagnostics(&root);
+            let _ = tx.send(BgEvent::DiagnosticsDone(rep));
         });
     }
 
-    fn run_terminal_command(&mut self, command: String, approved_override: bool) {
-        let trimmed = command.trim().to_string();
-        if trimmed.is_empty() {
+    fn trigger_mcp_probe(&mut self) {
+        if self.is_probing_mcp {
             return;
         }
-
-        if self.terminal_history.last().map(|s| s.as_str()) != Some(trimmed.as_str()) {
-            self.terminal_history.push(trimmed.clone());
-        }
-        self.history_cursor = None;
-        self.terminal_lines.push((false, format!("$ {}", trimmed)));
-
-        let verdict = evaluate_command_policy(&trimmed);
-        match verdict {
-            PolicyVerdict::Deny { reason } => {
-                self.terminal_lines
-                    .push((true, format!("[POLICY BLOCKED] {}", reason)));
-                return;
-            }
-            PolicyVerdict::RequireApproval { operation, reason } if !approved_override => {
-                self.pending_approvals.push(ApprovalItem {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    command: trimmed,
-                    backend: self.shell_backend,
-                    operation,
-                    reason: reason.clone(),
-                    status: "pending".to_string(),
-                });
-                self.terminal_lines
-                    .push((true, format!("[APPROVAL REQUIRED] {}", reason)));
-                self.bottom_tab = BottomTab::Approvals;
-                return;
-            }
-            _ => {}
-        }
-
-        if let Some(mut prev) = self.running_process.take() {
-            prev.stop();
-        }
-
-        let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
-        let bg_tx = self.bg_tx.clone();
+        self.is_probing_mcp = true;
+        let root = self.workspace_root.clone();
+        let tx = self.bg_tx.clone();
         self.tokio_handle.spawn(async move {
-            while let Some(ev) = stream_rx.recv().await {
-                let _ = bg_tx.send(BgEvent::TerminalEvent(ev));
-            }
+            let statuses = probe_all_mcp_servers(&root).await;
+            let _ = tx.send(BgEvent::McpProbed(statuses));
         });
-
-        let handle = spawn_streaming_workspace_command(
-            &self.tokio_handle,
-            self.workspace_root.clone(),
-            trimmed,
-            self.shell_backend,
-            stream_tx,
-        );
-        self.running_process = Some(handle);
-        self.bottom_tab = BottomTab::Terminal;
     }
 
-    fn trigger_autonomous_mission(&mut self) {
-        let brief = self.composer_prompt.trim().to_string();
+    fn trigger_mission(&mut self) {
+        let brief = self.mission_prompt.trim().to_string();
         if brief.len() < 4 || self.is_running_mission {
             return;
         }
 
-        // Automatically snapshot workspace before any agent edits disk
         if !self.plan_first_mode {
-            self.create_manual_checkpoint(
+            if let Ok((_, timeline)) = create_checkpoint(
+                &self.workspace_root,
+                &format!("Before: {}", brief.chars().take(36).collect::<String>()),
                 CheckpointTrigger::PreMission,
-                Some(&format!("Before: {}", brief.chars().take(36).collect::<String>())),
-            );
+                &self.files,
+            ) {
+                self.checkpoints = timeline;
+            }
         }
 
-        self.composer_prompt.clear();
+        self.mission_prompt.clear();
         self.mission_error = None;
         self.live_trace.clear();
         self.is_running_mission = true;
 
         let root = self.workspace_root.clone();
+        let idx_clone = self.repo_index.clone();
         let route = self.routes[self.selected_route_idx].clone();
         let web = self.enable_web_grounding;
         let plan_only = self.plan_first_mode;
+        let swarm = self.parallel_swarm_mode;
         let bg_tx = self.bg_tx.clone();
 
         let (trace_tx, mut trace_rx) = mpsc::unbounded_channel();
@@ -442,92 +343,53 @@ impl CastforgeNativeApp {
         });
 
         self.tokio_handle.spawn(async move {
-            let result =
-                run_self_healing_mission(&root, &brief, &route, web, plan_only, trace_tx)
-                    .await
-                    .map_err(|e| e.to_string());
-            let _ = bg_tx.send(BgEvent::MissionDone(result));
+            let res = run_autonomous_v3_mission(
+                &root, &idx_clone, &brief, &route, web, plan_only, swarm, trace_tx,
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let _ = bg_tx.send(BgEvent::MissionDone(res));
         });
     }
 
-    fn trigger_inline_edit(&mut self) {
-        let Some(idx) = self.active_file_idx else {
-            self.inline_status = Some("Open a file first to run Ctrl+K inline edit.".to_string());
-            return;
-        };
-        let prompt = self.inline_prompt.trim().to_string();
-        if prompt.is_empty() || self.is_running_inline {
+    fn send_pty_command(&mut self, cmd: String, approved_override: bool) {
+        let trimmed = cmd.trim().to_string();
+        if trimmed.is_empty() {
             return;
         }
+        if self.pty_history.last().map(|s| s.as_str()) != Some(trimmed.as_str()) {
+            self.pty_history.push(trimmed.clone());
+        }
+        self.pty_history_idx = None;
 
-        let file_path = self.files[idx].relative_path.clone();
-        let file_content = self.files[idx].content.clone();
-        let start = self.inline_start_line.trim().parse::<usize>().ok();
-        let end = self.inline_end_line.trim().parse::<usize>().ok();
-        let range = match (start, end) {
-            (Some(s), Some(e)) if s > 0 && e >= s => Some((s, e)),
-            _ => None,
+        let Some(pty) = &self.pty_session else {
+            self.pty_status_notice = Some("ConPTY shell not active; click Restart Shell.".to_string());
+            return;
         };
 
-        self.create_manual_checkpoint(
-            CheckpointTrigger::PreInlineEdit,
-            Some(&format!("Ctrl+K {}", file_path)),
-        );
-
-        self.is_running_inline = true;
-        self.inline_status = Some("Synthesizing inline edit...".to_string());
-        let root = self.workspace_root.clone();
-        let route = self.routes[self.selected_route_idx].clone();
-        let tx = self.bg_tx.clone();
-
-        self.tokio_handle.spawn(async move {
-            let res =
-                run_inline_code_edit(&root, &file_path, &file_content, &prompt, range, &route)
-                    .await
-                    .map_err(|e| e.to_string());
-            let _ = tx.send(BgEvent::InlineEditDone(res));
-        });
-    }
-
-    fn trigger_clone_repo(&mut self) {
-        let url = self.clone_url_input.trim().to_string();
-        if url.is_empty() || self.is_cloning_repo {
-            return;
+        match pty.send_command_checked(&trimmed, approved_override) {
+            Ok(PolicyVerdict::RequireApproval { operation, reason }) if !approved_override => {
+                self.pending_approvals.push(ApprovalItem {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    command: trimmed,
+                    backend: if self.pty_use_wsl {
+                        ShellBackend::Wsl
+                    } else {
+                        ShellBackend::PowerShell
+                    },
+                    operation,
+                    reason: reason.clone(),
+                    status: "pending".to_string(),
+                });
+                self.pty_status_notice = Some(format!("[APPROVAL REQUIRED] {}", reason));
+            }
+            Ok(_) => {
+                self.pty_status_notice = None;
+            }
+            Err(err) => {
+                self.pty_status_notice = Some(format!("[POLICY BLOCKED] {}", err));
+            }
         }
-        self.is_cloning_repo = true;
-        self.clone_error = None;
-        let dest_parent = self
-            .workspace_root
-            .parent()
-            .unwrap_or(&self.workspace_root)
-            .to_path_buf();
-        let tx = self.bg_tx.clone();
-        self.tokio_handle.spawn_blocking(move || {
-            let res = clone_public_repo(&url, &dest_parent).map_err(|e| e.to_string());
-            let _ = tx.send(BgEvent::CloneDone(res));
-        });
-    }
-
-    fn trigger_web_search(&mut self) {
-        let q = self.web_query.trim().to_string();
-        if q.len() < 2 || self.is_searching_web {
-            return;
-        }
-        let opt_url = if self.web_url.trim().is_empty() {
-            None
-        } else {
-            Some(self.web_url.trim().to_string())
-        };
-        self.is_searching_web = true;
-        self.web_error = None;
-        let tx = self.bg_tx.clone();
-
-        self.tokio_handle.spawn(async move {
-            let res = search_live_web(&q, opt_url.as_deref())
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BgEvent::WebSearchDone(res));
-        });
     }
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
@@ -543,211 +405,123 @@ impl CastforgeNativeApp {
                     }
                 }
                 TrayAction::RunTests => {
+                    self.active_view = NavView::PtyTerminal;
                     let cmd = if self.workspace_root.join("Cargo.toml").exists() {
                         "cargo test"
                     } else {
                         "npm test"
                     };
-                    self.run_terminal_command(cmd.to_string(), false);
+                    self.send_pty_command(cmd.to_string(), false);
                 }
-                TrayAction::Quit => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                TrayAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             }
         }
 
-        while let Ok(event) = self.bg_rx.try_recv() {
-            match event {
-                BgEvent::MissionTrace(step) => {
-                    self.live_trace.push(step);
-                }
-                BgEvent::MissionDone(result) => {
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            match ev {
+                BgEvent::MissionTrace(step) => self.live_trace.push(step),
+                BgEvent::MissionDone(res) => {
                     self.is_running_mission = false;
-                    match result {
+                    self.audit_events = load_recent_audit_events(&self.workspace_root, 80);
+                    match res {
                         Ok(outcome) => {
+                            self.session_usage.accumulate(&outcome.total_usage);
                             if !outcome.edited_files.is_empty() {
                                 apply_edits_preserving_baseline(&mut self.files, &outcome.edited_files);
                                 if let Some(first) = outcome.edited_files.first() {
-                                    self.open_file_by_path(&first.path, None, true);
+                                    self.active_diff_file_idx = self
+                                        .files
+                                        .iter()
+                                        .position(|f| f.relative_path == first.path);
                                 }
                             }
                             self.diagnostics_report = outcome.diagnostics.clone();
                             self.tasks = outcome.tasks.clone();
-                            self.terminal_lines.push((
-                                false,
-                                format!(
-                                    "[AGENT COMPLETE] {} — {} file(s) modified, {} self-heal attempt(s), {}",
-                                    outcome.model_used,
-                                    outcome.edited_files.len(),
-                                    outcome.self_heal_attempts,
-                                    outcome.diagnostics.raw_summary
-                                ),
-                            ));
+                            self.worktrees = list_worktrees(&self.workspace_root).unwrap_or_default();
                             self.last_mission = Some(outcome);
+                            self.trigger_repo_index();
                         }
-                        Err(err) => {
-                            self.mission_error = Some(err.clone());
-                            self.terminal_lines
-                                .push((true, format!("[AGENT ERROR] {}", err)));
-                        }
+                        Err(e) => self.mission_error = Some(e),
                     }
                 }
-                BgEvent::InlineEditDone(result) => {
-                    self.is_running_inline = false;
-                    match result {
-                        Ok(edit) => {
-                            if let Some(f) = self
-                                .files
-                                .iter_mut()
-                                .find(|f| f.relative_path == edit.file_path)
-                            {
-                                f.content = edit.updated_content;
-                                f.owner_agent = Some(format!("Ctrl+K ({})", edit.model_used));
-                            }
-                            self.diagnostics_report.diagnostics = edit.diagnostics.clone();
-                            self.diagnostics_report.error_count = edit
-                                .diagnostics
-                                .iter()
-                                .filter(|d| d.severity == DiagnosticSeverity::Error)
-                                .count();
-                            self.inline_status = Some(format!("Done: {}", edit.summary));
-                            self.inline_prompt.clear();
-                            self.inline_edit_open = false;
-                            self.editor_mode = EditorViewMode::Diff;
-                            self.selected_hunk_idx = 0;
-                            self.terminal_lines.push((
-                                false,
-                                format!("[CTRL+K INLINE] {} — {}", edit.file_path, edit.summary),
-                            ));
-                        }
-                        Err(err) => {
-                            self.inline_status = Some(format!("Error: {}", err));
-                        }
-                    }
-                }
-                BgEvent::DiagnosticsDone(report) => {
+                BgEvent::DiagnosticsDone(rep) => {
                     self.is_running_diagnostics = false;
-                    self.diagnostics_report = report;
+                    self.diagnostics_report = rep;
                 }
-                BgEvent::WebSearchDone(result) => {
-                    self.is_searching_web = false;
-                    match result {
-                        Ok(res) => self.web_results.insert(0, res),
-                        Err(err) => self.web_error = Some(err),
-                    }
+                BgEvent::IndexBuilt(idx) => {
+                    self.is_indexing = false;
+                    self.repo_index = idx;
                 }
-                BgEvent::CloneDone(result) => {
+                BgEvent::McpProbed(list) => {
+                    self.is_probing_mcp = false;
+                    self.mcp_statuses = list;
+                }
+                BgEvent::McpToolOutput(res) => {
+                    self.mcp_test_output = Some(match res {
+                        Ok(s) => s,
+                        Err(e) => format!("ERROR: {}", e),
+                    });
+                }
+                BgEvent::CloneDone(res) => {
                     self.is_cloning_repo = false;
-                    match result {
-                        Ok(cloned_dir) => {
+                    match res {
+                        Ok(dir) => {
                             self.clone_modal_open = false;
                             self.clone_url_input.clear();
-                            self.reload_workspace(cloned_dir);
+                            self.reload_workspace(dir);
                         }
-                        Err(err) => {
-                            self.clone_error = Some(err);
-                        }
+                        Err(e) => self.clone_error = Some(e),
                     }
                 }
-                BgEvent::TerminalEvent(ev) => match ev {
-                    TerminalStreamEvent::Line { is_stderr, text } => {
-                        self.terminal_lines.push((is_stderr, text));
-                    }
-                    TerminalStreamEvent::Exit { exit_code, killed } => {
-                        self.running_process = None;
-                        if !killed {
-                            self.terminal_lines
-                                .push((exit_code != 0, format!("[exit {}]", exit_code)));
-                        }
-                    }
-                },
             }
-        }
-    }
-
-    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        let mut save_triggered = false;
-        ctx.input(|i| {
-            let cmd = i.modifiers.command;
-            if cmd && i.key_pressed(egui::Key::K) {
-                self.inline_edit_open = !self.inline_edit_open;
-                self.palette_open = false;
-            }
-            if cmd && i.key_pressed(egui::Key::P) {
-                self.palette_open = !self.palette_open;
-                self.inline_edit_open = false;
-            }
-            if cmd && i.key_pressed(egui::Key::B) {
-                self.show_sidebar = !self.show_sidebar;
-            }
-            if cmd && i.key_pressed(egui::Key::J) {
-                self.show_bottom_panel = !self.show_bottom_panel;
-            }
-            if cmd && i.key_pressed(egui::Key::S) {
-                save_triggered = true;
-            }
-            if i.key_pressed(egui::Key::Escape) {
-                self.inline_edit_open = false;
-                self.palette_open = false;
-                self.clone_modal_open = false;
-            }
-        });
-
-        if save_triggered {
-            self.save_active_file_and_check();
         }
     }
 
     fn render_titlebar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("castforge_titlebar")
-            .exact_height(38.0)
+        egui::TopBottomPanel::top("cf_v3_titlebar")
+            .exact_height(40.0)
             .frame(
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(11, 14, 20))
+                    .fill(egui::Color32::from_rgb(10, 13, 19))
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.colored_label(
                         egui::Color32::from_rgb(96, 165, 250),
-                        egui::RichText::new("CASTFORGE NATIVE v2").strong(),
+                        egui::RichText::new("CASTFORGE v3").strong(),
+                    );
+                    ui.label(
+                        egui::RichText::new("Autonomous Agent Engine (Claude Code + Codex Upgrade)")
+                            .small()
+                            .color(egui::Color32::from_rgb(140, 149, 166)),
                     );
                     ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}  |  {}",
-                            self.workspace_root
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "workspace".to_string()),
-                            self.branch
-                        ))
-                        .color(egui::Color32::from_rgb(200, 207, 217)),
-                    );
+                    ui.monospace(format!(
+                        "{} · {}",
+                        self.workspace_root
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "repo".to_string()),
+                        self.branch
+                    ));
 
-                    if ui.button("Open Folder...").clicked() {
+                    if ui.button("Open Repo...").clicked() {
                         if let Some(dir) = pick_local_folder() {
                             self.reload_workspace(dir);
                         }
                     }
-                    if ui.button("Clone Git Repo...").clicked() {
+                    if ui.button("Clone HTTPS...").clicked() {
                         self.clone_modal_open = true;
                         self.clone_error = None;
                     }
-                    if ui.button("Ctrl+P Palette").clicked() {
-                        self.palette_open = !self.palette_open;
-                    }
-                    if ui.button("Ctrl+K Inline AI").clicked() {
-                        self.inline_edit_open = !self.inline_edit_open;
-                    }
 
-                    // Drag blank area to move frameless Windows 11 window
-                    let drag_space = ui.available_width() - 250.0;
-                    if drag_space > 24.0 {
+                    let drag_space = ui.available_width() - 260.0;
+                    if drag_space > 20.0 {
                         let rect = ui.allocate_space(egui::vec2(drag_space, 24.0)).1;
                         let resp = ui.interact(
                             rect,
-                            ui.id().with("titlebar_drag"),
+                            ui.id().with("v3_drag"),
                             egui::Sense::click_and_drag(),
                         );
                         if resp.drag_started() {
@@ -762,1249 +536,1007 @@ impl CastforgeNativeApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("X").on_hover_text("Close").clicked() {
+                        if ui.button("X").clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        if ui
-                            .button(if self.is_maximized { "[]" } else { "[ ]" })
-                            .on_hover_text("Maximize / Restore")
-                            .clicked()
-                        {
+                        if ui.button(if self.is_maximized { "[]" } else { "[ ]" }).clicked() {
                             self.is_maximized = !self.is_maximized;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
                                 self.is_maximized,
                             ));
                         }
-                        if ui.button("_").on_hover_text("Minimize").clicked() {
+                        if ui.button("_").clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                         ui.label(
-                            egui::RichText::new(format!("Pure Rust · {}", self.backdrop_label))
-                                .small()
-                                .color(egui::Color32::from_rgb(126, 138, 158)),
+                            egui::RichText::new(format!(
+                                "${:.4} · {} files · {}",
+                                self.session_usage.estimated_cost_usd,
+                                self.repo_index.files.len(),
+                                self.backdrop_label
+                            ))
+                            .small()
+                            .color(egui::Color32::from_rgb(130, 145, 168)),
                         );
                     });
                 });
             });
     }
 
-    fn render_activity_rail(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("castforge_rail")
-            .exact_width(142.0)
+    fn render_left_nav(&mut self, ctx: &egui::Context) {
+        let modified_count = self.files.iter().filter(|f| f.is_modified()).count();
+        let mcp_tool_count: usize = self.mcp_statuses.iter().map(|s| s.tools.len()).sum();
+
+        egui::SidePanel::left("cf_v3_nav")
+            .exact_width(188.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgb(13, 17, 24))
-                    .inner_margin(egui::Margin::same(8)),
+                    .inner_margin(egui::Margin::same(10)),
             )
             .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    let nav_items = [
-                        (ActivePanel::Explorer, "Explorer"),
-                        (ActivePanel::SearchSymbols, "Search & Symbols"),
-                        (ActivePanel::Worktrees, "Git Worktrees"),
-                        (ActivePanel::WebSearch, "Web Research"),
-                        (ActivePanel::ModelsVault, "Models & Vault"),
-                    ];
-                    for (panel, label) in nav_items {
-                        let active = self.active_panel == panel;
-                        let btn = egui::Button::new(egui::RichText::new(label).color(if active {
-                            egui::Color32::WHITE
-                        } else {
-                            egui::Color32::from_rgb(148, 160, 178)
-                        }))
-                        .fill(if active {
-                            egui::Color32::from_rgb(30, 48, 82)
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        })
-                        .min_size(egui::vec2(126.0, 30.0));
+                let items = [
+                    (NavView::MissionSwarm, "Mission Swarm".to_string()),
+                    (NavView::PatchReview, format!("Patch Review ({})", modified_count)),
+                    (NavView::PtyTerminal, "ConPTY Terminal".to_string()),
+                    (
+                        NavView::RepoIndex,
+                        format!("Repo Index ({})", self.repo_index.files.len()),
+                    ),
+                    (NavView::McpServers, format!("MCP Tools ({})", mcp_tool_count)),
+                    (NavView::Worktrees, format!("Worktrees ({})", self.worktrees.len())),
+                    (
+                        NavView::Checkpoints,
+                        format!("Checkpoints ({})", self.checkpoints.len()),
+                    ),
+                    (NavView::ModelsVault, "Models & DPAPI Vault".to_string()),
+                    (NavView::AuditLog, format!("Security Audit ({})", self.audit_events.len())),
+                ];
 
-                        if ui.add(btn).clicked() {
-                            self.active_panel = panel;
-                            self.show_sidebar = true;
-                        }
-                        ui.add_space(4.0);
+                for (view, label) in items {
+                    let active = self.active_view == view;
+                    let btn = egui::Button::new(egui::RichText::new(label).color(if active {
+                        egui::Color32::WHITE
+                    } else {
+                        egui::Color32::from_rgb(154, 166, 184)
+                    }))
+                    .fill(if active {
+                        egui::Color32::from_rgb(30, 48, 82)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .min_size(egui::vec2(168.0, 32.0));
+
+                    if ui.add(btn).clicked() {
+                        self.active_view = view;
                     }
-
-                    ui.separator();
                     ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(format!("Files: {}", self.files.len()))
-                            .small()
-                            .color(egui::Color32::from_rgb(140, 149, 166)),
-                    );
-                    let err_color = if self.diagnostics_report.error_count > 0 {
-                        egui::Color32::from_rgb(248, 113, 113)
-                    } else {
-                        egui::Color32::from_rgb(74, 222, 128)
-                    };
-                    ui.colored_label(
-                        err_color,
-                        egui::RichText::new(format!(
-                            "Errors: {} · Warn: {}",
-                            self.diagnostics_report.error_count,
-                            self.diagnostics_report.warning_count
-                        ))
-                        .small(),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("Checkpoints: {}", self.checkpoints.len()))
-                            .small()
-                            .color(egui::Color32::from_rgb(140, 149, 166)),
-                    );
-                });
-            });
-    }
-
-    fn render_left_sidebar(&mut self, ctx: &egui::Context) {
-        if !self.show_sidebar {
-            return;
-        }
-        egui::SidePanel::left("castforge_sidebar")
-            .default_width(250.0)
-            .min_width(190.0)
-            .max_width(420.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(16, 20, 29))
-                    .inner_margin(egui::Margin::same(10)),
-            )
-            .show(ctx, |ui| match self.active_panel {
-                ActivePanel::Explorer => {
-                    ui.horizontal(|ui| {
-                        ui.strong("WORKSPACE FILES");
-                        if ui.small_button("Refresh").clicked() {
-                            let root = self.workspace_root.clone();
-                            self.reload_workspace(root);
-                        }
-                    });
-                    ui.separator();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for (idx, file) in self.files.iter().enumerate() {
-                            let selected = self.active_file_idx == Some(idx);
-                            let mut label = file.relative_path.clone();
-                            if file.is_modified() {
-                                label = format!("M  {}", label);
-                            }
-                            if ui.selectable_label(selected, label).clicked() {
-                                self.active_file_idx = Some(idx);
-                                self.highlighted_line = None;
-                                self.selected_hunk_idx = 0;
-                            }
-                        }
-                    });
                 }
-                ActivePanel::SearchSymbols => {
-                    ui.strong("RIPGREP & SYMBOLS");
-                    ui.separator();
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.search_query)
-                            .hint_text("Search code or symbols..."),
-                    );
-                    ui.add_space(6.0);
 
-                    let mut jump_target: Option<(String, usize)> = None;
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        if !self.search_query.trim().is_empty() {
-                            let hits = search_workspace(&self.files, &self.search_query, 40);
-                            ui.label(
-                                egui::RichText::new(format!("{} text match(es)", hits.len()))
-                                    .small()
-                                    .color(egui::Color32::from_rgb(147, 197, 253)),
-                            );
-                            for hit in hits {
-                                let label =
-                                    format!("{}:{}  {}", hit.file, hit.line, hit.preview);
-                                if ui.selectable_label(false, label).clicked() {
-                                    jump_target = Some((hit.file, hit.line));
-                                }
-                            }
-                            ui.separator();
-                        }
-
-                        let symbols = extract_symbols(&self.files);
-                        let q = self.search_query.trim().to_lowercase();
-                        ui.label(
-                            egui::RichText::new("Workspace Symbols")
-                                .small()
-                                .color(egui::Color32::from_rgb(148, 160, 178)),
-                        );
-                        for sym in symbols
-                            .into_iter()
-                            .filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q))
-                            .take(60)
-                        {
-                            let txt = format!("[{}] {}  ({}:{})", sym.kind, sym.name, sym.file, sym.line);
-                            if ui.selectable_label(false, txt).clicked() {
-                                jump_target = Some((sym.file, sym.line));
-                            }
-                        }
-                    });
-
-                    if let Some((file, line)) = jump_target {
-                        self.open_file_by_path(&file, Some(line), false);
-                    }
-                }
-                ActivePanel::Worktrees => {
-                    ui.strong("GIT WORKTREE ISOLATION");
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.new_worktree_branch)
-                                .desired_width(140.0),
-                        );
-                        if ui.button("Spawn").clicked() {
-                            let b = self.new_worktree_branch.clone();
-                            match create_agent_worktree(
-                                &self.workspace_root,
-                                &b,
-                                "Specialist Agent",
-                                Vec::new(),
-                            ) {
-                                Ok(wt) => {
-                                    self.terminal_lines.push((
-                                        false,
-                                        format!("[WORKTREE] Created {} at {}", wt.branch, wt.path),
-                                    ));
-                                    self.worktrees =
-                                        list_worktrees(&self.workspace_root).unwrap_or_default();
-                                }
-                                Err(err) => {
-                                    self.terminal_lines
-                                        .push((true, format!("[WORKTREE ERROR] {}", err)));
-                                }
-                            }
-                        }
-                    });
-
-                    let assignments: Vec<(String, Vec<String>)> = self
-                        .tasks
-                        .iter()
-                        .map(|t| (t.title.clone(), t.owned_files.clone()))
-                        .collect();
-                    let conflicts = detect_file_lock_conflicts(&assignments);
-                    if conflicts.is_empty() {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(74, 222, 128),
-                            "File ownership locks: 0 conflicts",
-                        );
-                    } else {
-                        for c in conflicts {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(248, 113, 113),
-                                format!("Conflict: {} ({:?})", c.file_path, c.agents),
-                            );
-                        }
-                    }
-
-                    ui.separator();
-                    let mut merge_branch: Option<String> = None;
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for wt in &self.worktrees {
-                            ui.group(|ui| {
-                                ui.strong(&wt.branch);
-                                ui.label(
-                                    egui::RichText::new(&wt.path)
-                                        .small()
-                                        .color(egui::Color32::from_rgb(140, 149, 166)),
-                                );
-                                if wt.branch != self.branch && wt.branch != "detached" {
-                                    if ui.small_button("Merge (--no-ff)").clicked() {
-                                        merge_branch = Some(wt.branch.clone());
-                                    }
-                                }
-                            });
-                        }
-                    });
-                    if let Some(branch) = merge_branch {
-                        self.create_manual_checkpoint(
-                            CheckpointTrigger::PreMerge,
-                            Some(&format!("Before merge {}", branch)),
-                        );
-                        match merge_agent_worktree(&self.workspace_root, &branch) {
-                            Ok(msg) => {
-                                self.terminal_lines
-                                    .push((false, format!("[MERGED {}] {}", branch, msg)));
-                                let root = self.workspace_root.clone();
-                                self.reload_workspace(root);
-                            }
-                            Err(err) => {
-                                self.terminal_lines
-                                    .push((true, format!("[MERGE FAILED] {}", err)));
-                            }
-                        }
-                    }
-                }
-                ActivePanel::WebSearch => {
-                    ui.strong("LIVE TECHNICAL SEARCH");
-                    ui.separator();
-                    ui.label("Query (crates.io, npm, docs):");
-                    ui.text_edit_singleline(&mut self.web_query);
-                    ui.label("Optional Public URL:");
-                    ui.text_edit_singleline(&mut self.web_url);
-                    if ui
-                        .add_enabled(!self.is_searching_web, egui::Button::new("Search Live Web"))
-                        .clicked()
-                    {
-                        self.trigger_web_search();
-                    }
-                    if let Some(err) = &self.web_error {
-                        ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
-                    }
-                    ui.separator();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for r in &self.web_results {
-                            ui.group(|ui| {
-                                ui.strong(&r.query);
-                                ui.label(egui::RichText::new(&r.summary).small());
-                                for c in r.citations.iter().take(4) {
-                                    ui.label(
-                                        egui::RichText::new(format!("• {}", c.title))
-                                            .small()
-                                            .color(egui::Color32::from_rgb(96, 165, 250)),
-                                    );
-                                }
-                            });
-                        }
-                    });
-                }
-                ActivePanel::ModelsVault => {
-                    ui.strong("WINDOWS DPAPI VAULT");
-                    ui.label(
-                        egui::RichText::new(
-                            "Keys are stored in OS Credential Manager, never written to disk.",
-                        )
-                        .small()
-                        .color(egui::Color32::from_rgb(140, 149, 166)),
-                    );
-                    ui.separator();
-                    if let Some(note) = &self.vault_notice {
-                        ui.colored_label(egui::Color32::from_rgb(74, 222, 128), note);
-                    }
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for status in self.vault_statuses.clone() {
-                            ui.group(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.strong(&status.label);
-                                    ui.colored_label(
-                                        if status.configured {
-                                            egui::Color32::from_rgb(74, 222, 128)
-                                        } else {
-                                            egui::Color32::from_rgb(148, 160, 178)
-                                        },
-                                        if status.configured { "Configured" } else { "Not set" },
-                                    );
-                                });
-                                let entry = self.vault_inputs.entry(status.provider).or_default();
-                                let is_secret = status.provider != ProviderId::OllamaUrl;
-                                ui.add(
-                                    egui::TextEdit::singleline(entry)
-                                        .password(is_secret)
-                                        .hint_text(if is_secret {
-                                            "Paste API key..."
-                                        } else {
-                                            "http://127.0.0.1:11434"
-                                        }),
-                                );
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("Store").clicked() {
-                                        let val = entry.clone();
-                                        match store_secret(status.provider, &val) {
-                                            Ok(_) => {
-                                                entry.clear();
-                                                self.vault_statuses = inspect_vault_status();
-                                                self.vault_notice = Some(format!(
-                                                    "Stored {} in OS Vault.",
-                                                    status.label
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                self.vault_notice = Some(err.to_string());
-                                            }
-                                        }
-                                    }
-                                    if status.configured && ui.small_button("Clear").clicked() {
-                                        let _ = clear_secret(status.provider);
-                                        self.vault_statuses = inspect_vault_status();
-                                        self.vault_notice =
-                                            Some(format!("Cleared {}.", status.label));
-                                    }
-                                });
-                            });
-                        }
-                    });
-                }
-            });
-    }
-
-    fn render_right_composer_panel(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::right("castforge_composer")
-            .default_width(350.0)
-            .min_width(280.0)
-            .max_width(520.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(16, 20, 29))
-                    .inner_margin(egui::Margin::same(10)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(self.right_tab == RightTab::Composer, "Autonomous Composer")
-                        .clicked()
-                    {
-                        self.right_tab = RightTab::Composer;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.right_tab == RightTab::Checkpoints,
-                            format!("Checkpoints ({})", self.checkpoints.len()),
-                        )
-                        .clicked()
-                    {
-                        self.right_tab = RightTab::Checkpoints;
-                    }
-                });
                 ui.separator();
-
-                match self.right_tab {
-                    RightTab::Composer => {
-                        let current_name = self.routes[self.selected_route_idx].display_name.clone();
-                        egui::ComboBox::from_label("Model")
-                            .selected_text(current_name)
-                            .show_ui(ui, |ui| {
-                                for (i, r) in self.routes.iter().enumerate() {
-                                    ui.selectable_value(
-                                        &mut self.selected_route_idx,
-                                        i,
-                                        &r.display_name,
-                                    );
-                                }
-                            });
-
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.plan_first_mode, "Plan First");
-                            ui.checkbox(&mut self.enable_web_grounding, "Web Grounding");
-                        });
-
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.composer_prompt)
-                                .desired_rows(4)
-                                .desired_width(f32::INFINITY)
-                                .hint_text(
-                                    "Describe a multi-file feature, refactor, or bug fix. The native Rust agent inspects files, writes patches, and self-heals compiler errors...",
-                                ),
-                        );
-
-                        ui.horizontal(|ui| {
-                            let btn_label = if self.is_running_mission {
-                                "Running Autonomous Loop..."
-                            } else if self.plan_first_mode {
-                                "Generate Plan"
-                            } else {
-                                "Run Self-Healing Agent"
-                            };
-                            if ui
-                                .add_enabled(!self.is_running_mission, egui::Button::new(btn_label))
-                                .clicked()
-                            {
-                                self.trigger_autonomous_mission();
-                            }
-                        });
-
-                        if let Some(err) = &self.mission_error {
-                            ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
-                        }
-
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new("LIVE TOOL-CALL TIMELINE")
-                                .small()
-                                .strong()
-                                .color(egui::Color32::from_rgb(147, 197, 253)),
-                        );
-
-                        let mut open_trace_file: Option<String> = None;
-                        egui::ScrollArea::vertical()
-                            .id_salt("trace_timeline_scroll")
-                            .show(ui, |ui| {
-                                for step in &self.live_trace {
-                                    let status_color = match step.status.as_str() {
-                                        "done" => egui::Color32::from_rgb(74, 222, 128),
-                                        "error" => egui::Color32::from_rgb(248, 113, 113),
-                                        _ => egui::Color32::from_rgb(96, 165, 250),
-                                    };
-                                    let header = format!(
-                                        "[{}] T{} · {} — {}",
-                                        step.timestamp, step.turn, step.tool, step.summary
-                                    );
-                                    egui::CollapsingHeader::new(
-                                        egui::RichText::new(header).small().color(status_color),
-                                    )
-                                    .id_salt(&step.id)
-                                    .show(ui, |ui| {
-                                        if let Some(fp) = &step.file_path {
-                                            if ui.small_button(format!("Open {}", fp)).clicked() {
-                                                open_trace_file = Some(fp.clone());
-                                            }
-                                        }
-                                        if let Some(detail) = &step.detail {
-                                            ui.label(
-                                                egui::RichText::new(detail)
-                                                    .monospace()
-                                                    .small()
-                                                    .color(egui::Color32::from_rgb(190, 200, 215)),
-                                            );
-                                        }
-                                    });
-                                }
-
-                                if let Some(outcome) = &self.last_mission {
-                                    ui.separator();
-                                    ui.strong("Mission Summary");
-                                    ui.label(egui::RichText::new(&outcome.architecture_summary).small());
-                                    for note in &outcome.verification_notes {
-                                        ui.label(
-                                            egui::RichText::new(format!("• {}", note))
-                                                .small()
-                                                .color(egui::Color32::from_rgb(148, 160, 178)),
-                                        );
-                                    }
-                                }
-                            });
-
-                        if let Some(fp) = open_trace_file {
-                            self.open_file_by_path(&fp, None, true);
-                        }
-                    }
-                    RightTab::Checkpoints => {
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.checkpoint_label_input)
-                                    .hint_text("Snapshot label...")
-                                    .desired_width(185.0),
-                            );
-                            if ui.button("Save Checkpoint").clicked() {
-                                self.create_manual_checkpoint(CheckpointTrigger::Manual, None);
-                            }
-                        });
-                        ui.separator();
-                        let mut restore_target: Option<WorkspaceCheckpoint> = None;
-                        egui::ScrollArea::vertical()
-                            .id_salt("checkpoints_scroll")
-                            .show(ui, |ui| {
-                                for cp in &self.checkpoints {
-                                    ui.group(|ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.strong(&cp.label);
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui.small_button("Restore").clicked() {
-                                                        restore_target = Some(cp.clone());
-                                                    }
-                                                },
-                                            );
-                                        });
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} · {} files · {}",
-                                                cp.trigger.label(),
-                                                cp.file_count,
-                                                cp.created_at
-                                            ))
-                                            .small()
-                                            .color(egui::Color32::from_rgb(140, 149, 166)),
-                                        );
-                                    });
-                                }
-                            });
-                        if let Some(cp) = restore_target {
-                            match restore_checkpoint(&self.workspace_root, &cp) {
-                                Ok(restored_files) => {
-                                    self.files = restored_files;
-                                    self.active_file_idx =
-                                        if self.files.is_empty() { None } else { Some(0) };
-                                    self.terminal_lines.push((
-                                        false,
-                                        format!("[RESTORED] Rolled back workspace to '{}'", cp.label),
-                                    ));
-                                    self.trigger_diagnostics();
-                                }
-                                Err(err) => {
-                                    self.terminal_lines
-                                        .push((true, format!("[RESTORE FAILED] {}", err)));
-                                }
-                            }
-                        }
-                    }
+                ui.add_space(4.0);
+                let diag_color = if self.diagnostics_report.error_count == 0 {
+                    egui::Color32::from_rgb(74, 222, 128)
+                } else {
+                    egui::Color32::from_rgb(248, 113, 113)
+                };
+                ui.colored_label(
+                    diag_color,
+                    egui::RichText::new(format!(
+                        "Compiler: {} err / {} warn",
+                        self.diagnostics_report.error_count,
+                        self.diagnostics_report.warning_count
+                    ))
+                    .small(),
+                );
+                if ui
+                    .add_enabled(!self.is_running_diagnostics, egui::Button::new("Check Compiler"))
+                    .clicked()
+                {
+                    self.trigger_diagnostics();
                 }
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Tokens: {}k in ({}k cached)",
+                        self.session_usage.input_tokens / 1000,
+                        self.session_usage.cached_input_tokens / 1000
+                    ))
+                    .small()
+                    .color(egui::Color32::from_rgb(140, 149, 166)),
+                );
             });
     }
 
-    fn render_bottom_panel(&mut self, ctx: &egui::Context) {
-        if !self.show_bottom_panel {
-            return;
-        }
-        egui::TopBottomPanel::bottom("castforge_bottom")
-            .resizable(true)
-            .default_height(210.0)
-            .min_height(130.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(11, 14, 20))
-                    .inner_margin(egui::Margin::same(8)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(self.bottom_tab == BottomTab::Terminal, "Terminal")
-                        .clicked()
-                    {
-                        self.bottom_tab = BottomTab::Terminal;
-                    }
-                    let prob_count = self.diagnostics_report.diagnostics.len();
-                    if ui
-                        .selectable_label(
-                            self.bottom_tab == BottomTab::Problems,
-                            format!("Problems ({})", prob_count),
-                        )
-                        .clicked()
-                    {
-                        self.bottom_tab = BottomTab::Problems;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.bottom_tab == BottomTab::Approvals,
-                            format!("Approvals ({})", self.pending_approvals.len()),
-                        )
-                        .clicked()
-                    {
-                        self.bottom_tab = BottomTab::Approvals;
-                    }
-                    ui.separator();
-
-                    if self.bottom_tab == BottomTab::Terminal {
-                        egui::ComboBox::from_id_salt("shell_backend_combo")
-                            .selected_text(format!("{:?}", self.shell_backend))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.shell_backend,
-                                    ShellBackend::PowerShell,
-                                    "PowerShell",
-                                );
-                                ui.selectable_value(
-                                    &mut self.shell_backend,
-                                    ShellBackend::Wsl,
-                                    "WSL",
-                                );
-                                ui.selectable_value(
-                                    &mut self.shell_backend,
-                                    ShellBackend::DirectTool,
-                                    "DirectTool",
-                                );
-                            });
-
-                        if self.running_process.is_some() {
-                            let stop_btn = egui::Button::new(
-                                egui::RichText::new("Stop Process").color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(185, 28, 28));
-                            if ui.add(stop_btn).clicked() {
-                                if let Some(mut handle) = self.running_process.take() {
-                                    handle.stop();
-                                }
-                            }
-                        }
-                    }
-
-                    if ui
-                        .add_enabled(
-                            !self.is_running_diagnostics,
-                            egui::Button::new("Check Compiler"),
-                        )
-                        .clicked()
-                    {
-                        self.trigger_diagnostics();
-                    }
-                });
-                ui.separator();
-
-                match self.bottom_tab {
-                    BottomTab::Terminal => {
-                        let avail = (ui.available_height() - 32.0).max(60.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(avail)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                for (is_err, line) in &self.terminal_lines {
-                                    ui.label(
-                                        egui::RichText::new(line)
-                                            .monospace()
-                                            .small()
-                                            .color(if *is_err {
-                                                egui::Color32::from_rgb(248, 113, 113)
-                                            } else {
-                                                egui::Color32::from_rgb(209, 217, 229)
-                                            }),
-                                    );
-                                }
-                            });
-
-                        ui.horizontal(|ui| {
-                            ui.monospace("$");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.terminal_input)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_width(ui.available_width() - 75.0)
-                                    .hint_text("cargo test, git status, tsc --noEmit... (Up/Down history)"),
-                            );
-                            if resp.has_focus() {
-                                let up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
-                                let down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
-                                if up && !self.terminal_history.is_empty() {
-                                    let next = match self.history_cursor {
-                                        None => self.terminal_history.len() - 1,
-                                        Some(c) => c.saturating_sub(1),
-                                    };
-                                    self.history_cursor = Some(next);
-                                    self.terminal_input = self.terminal_history[next].clone();
-                                } else if down {
-                                    if let Some(c) = self.history_cursor {
-                                        if c + 1 < self.terminal_history.len() {
-                                            self.history_cursor = Some(c + 1);
-                                            self.terminal_input =
-                                                self.terminal_history[c + 1].clone();
-                                        } else {
-                                            self.history_cursor = None;
-                                            self.terminal_input.clear();
-                                        }
-                                    }
-                                }
-                            }
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if enter || ui.button("Run").clicked() {
-                                let cmd = std::mem::take(&mut self.terminal_input);
-                                self.run_terminal_command(cmd, false);
-                                resp.request_focus();
-                            }
-                        });
-                    }
-                    BottomTab::Problems => {
-                        ui.label(
-                            egui::RichText::new(&self.diagnostics_report.raw_summary)
-                                .small()
-                                .color(egui::Color32::from_rgb(148, 160, 178)),
-                        );
-                        let mut jump: Option<(String, usize)> = None;
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for diag in &self.diagnostics_report.diagnostics {
-                                let color = match diag.severity {
-                                    DiagnosticSeverity::Error => {
-                                        egui::Color32::from_rgb(248, 113, 113)
-                                    }
-                                    DiagnosticSeverity::Warning => {
-                                        egui::Color32::from_rgb(251, 191, 36)
-                                    }
-                                };
-                                let row = format!(
-                                    "[{}] {}:{} — {}",
-                                    diag.code, diag.file, diag.line, diag.message
-                                );
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        egui::RichText::new(row).monospace().small().color(color),
-                                    )
-                                    .clicked()
-                                {
-                                    jump = Some((diag.file.clone(), diag.line));
-                                }
-                            }
-                        });
-                        if let Some((f, l)) = jump {
-                            self.open_file_by_path(&f, Some(l), false);
-                        }
-                    }
-                    BottomTab::Approvals => {
-                        let mut approved_idx: Option<usize> = None;
-                        let mut rejected_idx: Option<usize> = None;
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            if self.pending_approvals.is_empty() {
-                                ui.label("No commands awaiting operator approval.");
-                            }
-                            for (idx, item) in self.pending_approvals.iter().enumerate() {
-                                ui.group(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.monospace(&item.command);
-                                        if ui.small_button("Approve & Run").clicked() {
-                                            approved_idx = Some(idx);
-                                        }
-                                        if ui.small_button("Deny").clicked() {
-                                            rejected_idx = Some(idx);
-                                        }
-                                    });
-                                    ui.label(
-                                        egui::RichText::new(&item.reason)
-                                            .small()
-                                            .color(egui::Color32::from_rgb(251, 191, 36)),
-                                    );
-                                });
-                            }
-                        });
-                        if let Some(i) = approved_idx {
-                            let item = self.pending_approvals.remove(i);
-                            self.run_terminal_command(item.command, true);
-                        } else if let Some(i) = rejected_idx {
-                            let item = self.pending_approvals.remove(i);
-                            self.terminal_lines
-                                .push((true, format!("[DENIED BY OPERATOR] {}", item.command)));
-                        }
-                    }
-                }
-            });
-    }
-
-    fn render_central_editor(&mut self, ctx: &egui::Context) {
+    fn render_main_view(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(egui::Color32::from_rgb(14, 17, 23))
-                    .inner_margin(egui::Margin::same(10)),
+                    .inner_margin(egui::Margin::same(14)),
             )
-            .show(ctx, |ui| {
-                let Some(idx) = self.active_file_idx else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label("Open a local folder or clone a public Git repository to begin.");
-                    });
-                    return;
-                };
+            .show(ctx, |ui| match self.active_view {
+                NavView::MissionSwarm => self.view_mission_swarm(ui),
+                NavView::PatchReview => self.view_patch_review(ui),
+                NavView::PtyTerminal => self.view_pty_terminal(ui),
+                NavView::RepoIndex => self.view_repo_index(ui),
+                NavView::McpServers => self.view_mcp_servers(ui),
+                NavView::Worktrees => self.view_worktrees(ui),
+                NavView::Checkpoints => self.view_checkpoints(ui),
+                NavView::ModelsVault => self.view_models_vault(ui),
+                NavView::AuditLog => self.view_audit_log(ui),
+            });
+    }
 
-                let file_path = self.files[idx].relative_path.clone();
-                let is_modified = self.files[idx].is_modified();
-                let owner_agent = self.files[idx].owner_agent.clone();
+    fn view_mission_swarm(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Autonomous Agent Swarm & Surgical Patching");
+        ui.label(
+            egui::RichText::new(
+                "Native provider tool-calling + surgical edit_file diffs + parallel isolated Git worktrees + automatic self-healing compiler retries.",
+            )
+            .color(egui::Color32::from_rgb(148, 160, 178)),
+        );
+        ui.add_space(8.0);
 
-                // Editor header bar
-                ui.horizontal(|ui| {
-                    ui.monospace(egui::RichText::new(&file_path).strong());
-                    if let Some(agent) = owner_agent {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(96, 165, 250),
-                            egui::RichText::new(format!("({})", agent)).small(),
-                        );
+        ui.horizontal_wrapped(|ui| {
+            let current = self.routes[self.selected_route_idx].display_name.clone();
+            egui::ComboBox::from_label("Model")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for (i, r) in self.routes.iter().enumerate() {
+                        ui.selectable_value(&mut self.selected_route_idx, i, &r.display_name);
                     }
-                    if let Some(hl) = self.highlighted_line {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(251, 191, 36),
-                            egui::RichText::new(format!("Line {}", hl)).small(),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Save (Ctrl+S)").clicked() {
-                            self.save_active_file_and_check();
-                        }
-                        if ui.button("Ctrl+K Edit").clicked() {
-                            self.inline_edit_open = true;
-                        }
-                        ui.selectable_value(&mut self.editor_mode, EditorViewMode::Diff, "Per-Hunk Diff");
-                        ui.selectable_value(&mut self.editor_mode, EditorViewMode::Code, "Code");
-                    });
                 });
-                ui.separator();
+            ui.checkbox(&mut self.parallel_swarm_mode, "Parallel Worktree Swarm");
+            ui.checkbox(&mut self.plan_first_mode, "Plan First");
+            ui.checkbox(&mut self.enable_web_grounding, "Live Web Grounding");
+        });
 
-                match self.editor_mode {
-                    EditorViewMode::Code => {
-                        let file_diags: Vec<&CompilerDiagnostic> = self
-                            .diagnostics_report
-                            .diagnostics
-                            .iter()
-                            .filter(|d| {
-                                d.file == file_path
-                                    || file_path.ends_with(&d.file)
-                                    || d.file.ends_with(&file_path)
-                            })
-                            .collect();
+        ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut self.mission_prompt)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .hint_text(
+                    "Describe an engineering task (e.g., 'Refactor billing tax calculation, add edge-case unit tests, and ensure cargo test passes')...",
+                ),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let label = if self.is_running_mission {
+                "Agents Running..."
+            } else if self.plan_first_mode {
+                "Generate Worktree Plan"
+            } else if self.parallel_swarm_mode {
+                "Launch Parallel Swarm"
+            } else {
+                "Run Autonomous Agent"
+            };
+            if ui
+                .add_enabled(!self.is_running_mission, egui::Button::new(label))
+                .clicked()
+            {
+                self.trigger_mission();
+            }
+            if let Some(err) = &self.mission_error {
+                ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
+            }
+        });
 
-                        if !file_diags.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                for d in file_diags.iter().take(3) {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(248, 113, 113),
-                                        egui::RichText::new(format!(
-                                            "L{}:{} [{}] {}",
-                                            d.line, d.column, d.code, d.message
-                                        ))
-                                        .small()
-                                        .monospace(),
-                                    );
+        ui.separator();
+
+        let mut jump_to_diff: Option<String> = None;
+        let mut merge_wt_branch: Option<String> = None;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if let Some(outcome) = &self.last_mission {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(format!("Mission Summary ({})", outcome.model_used));
+                        ui.colored_label(
+                            egui::Color32::from_rgb(74, 222, 128),
+                            format!(
+                                "{} edit(s) · {} MCP tool(s) · ${:.4}",
+                                outcome.edited_files.len(),
+                                outcome.mcp_tools_available,
+                                outcome.total_usage.estimated_cost_usd
+                            ),
+                        );
+                    });
+                    ui.label(&outcome.architecture_summary);
+                    for note in &outcome.verification_notes {
+                        ui.label(
+                            egui::RichText::new(format!("• {}", note))
+                                .small()
+                                .color(egui::Color32::from_rgb(160, 174, 192)),
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+
+                if !outcome.swarm_results.is_empty() {
+                    ui.strong("Parallel Worktree Swarm Lanes");
+                    for sr in &outcome.swarm_results {
+                        ui.group(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.strong(&sr.agent_name);
+                                ui.monospace(&sr.worktree_branch);
+                                ui.label(format!(
+                                    "{} edit(s) · {}",
+                                    sr.edited_files.len(),
+                                    sr.diagnostics.raw_summary
+                                ));
+                                if !sr.worktree_branch.starts_with("local/")
+                                    && ui.small_button("Merge (--no-ff)").clicked()
+                                {
+                                    merge_wt_branch = Some(sr.worktree_branch.clone());
                                 }
                             });
-                            ui.separator();
-                        }
-
-                        egui::ScrollArea::both().show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.files[idx].content)
-                                    .font(egui::TextStyle::Monospace)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(32),
-                            );
+                            ui.label(egui::RichText::new(&sr.summary).small());
                         });
                     }
-                    EditorViewMode::Diff => {
-                        let hunks = compute_diff_hunks(
-                            &self.files[idx].original_content,
-                            &self.files[idx].content,
+                    ui.add_space(6.0);
+                }
+            }
+
+            ui.strong(format!(
+                "Live Multi-Agent Tool-Call Timeline ({} steps)",
+                self.live_trace.len()
+            ));
+            for step in &self.live_trace {
+                let color = match step.status.as_str() {
+                    "done" => egui::Color32::from_rgb(74, 222, 128),
+                    "error" => egui::Color32::from_rgb(248, 113, 113),
+                    _ => egui::Color32::from_rgb(96, 165, 250),
+                };
+                let wt = step
+                    .worktree_branch
+                    .as_deref()
+                    .map(|b| format!(" [{}]", b))
+                    .unwrap_or_default();
+                let header = format!(
+                    "[{}] {}{} · T{} · {} — {}",
+                    step.timestamp, step.agent_name, wt, step.turn, step.tool, step.summary
+                );
+                egui::CollapsingHeader::new(egui::RichText::new(header).small().color(color))
+                    .id_salt(&step.id)
+                    .show(ui, |ui| {
+                        if let Some(fp) = &step.file_path {
+                            if ui.small_button(format!("Inspect Diff: {}", fp)).clicked() {
+                                jump_to_diff = Some(fp.clone());
+                            }
+                        }
+                        if let Some(detail) = &step.detail {
+                            ui.label(
+                                egui::RichText::new(detail)
+                                    .monospace()
+                                    .small()
+                                    .color(egui::Color32::from_rgb(198, 208, 222)),
+                            );
+                        }
+                    });
+            }
+        });
+
+        if let Some(fp) = jump_to_diff {
+            if let Some(idx) = self.files.iter().position(|f| f.relative_path == fp) {
+                self.active_diff_file_idx = Some(idx);
+                self.selected_hunk_idx = 0;
+                self.active_view = NavView::PatchReview;
+            }
+        }
+        if let Some(branch) = merge_wt_branch {
+            if let Ok((_, tl)) = create_checkpoint(
+                &self.workspace_root,
+                &format!("Before merge {}", branch),
+                CheckpointTrigger::PreMerge,
+                &self.files,
+            ) {
+                self.checkpoints = tl;
+            }
+            if merge_agent_worktree(&self.workspace_root, &branch).is_ok() {
+                let root = self.workspace_root.clone();
+                self.reload_workspace(root);
+            }
+        }
+    }
+
+    fn view_patch_review(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Surgical Per-Hunk Patch Reviewer");
+        let modified_indices: Vec<usize> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.is_modified())
+            .map(|(i, _)| i)
+            .collect();
+
+        if modified_indices.is_empty() {
+            ui.label("No modified files pending review. Run an autonomous mission or swarm to generate surgical patches.");
+            return;
+        }
+
+        if self
+            .active_diff_file_idx
+            .map(|i| !modified_indices.contains(&i))
+            .unwrap_or(true)
+        {
+            self.active_diff_file_idx = Some(modified_indices[0]);
+            self.selected_hunk_idx = 0;
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            for &idx in &modified_indices {
+                let active = self.active_diff_file_idx == Some(idx);
+                if ui
+                    .selectable_label(active, &self.files[idx].relative_path)
+                    .clicked()
+                {
+                    self.active_diff_file_idx = Some(idx);
+                    self.selected_hunk_idx = 0;
+                }
+            }
+        });
+        ui.separator();
+
+        let Some(idx) = self.active_diff_file_idx else {
+            return;
+        };
+        let hunks = compute_diff_hunks(&self.files[idx].original_content, &self.files[idx].content);
+        if hunks.is_empty() {
+            ui.label("All hunks resolved for this file.");
+            return;
+        }
+        if self.selected_hunk_idx >= hunks.len() {
+            self.selected_hunk_idx = hunks.len() - 1;
+        }
+
+        ui.horizontal(|ui| {
+            ui.strong(format!("Hunk {} of {}", self.selected_hunk_idx + 1, hunks.len()));
+            if ui.small_button("Prev").clicked() && self.selected_hunk_idx > 0 {
+                self.selected_hunk_idx -= 1;
+            }
+            if ui.small_button("Next").clicked() && self.selected_hunk_idx + 1 < hunks.len() {
+                self.selected_hunk_idx += 1;
+            }
+            ui.separator();
+            let hunk_id = hunks[self.selected_hunk_idx].id.clone();
+            if ui.button("Accept Hunk").clicked() {
+                let (next_o, next_m) = accept_diff_hunk(
+                    &self.files[idx].original_content,
+                    &self.files[idx].content,
+                    &hunk_id,
+                );
+                self.files[idx].original_content = next_o;
+                self.files[idx].content = next_m;
+                let _ = write_confined_file(
+                    &self.workspace_root,
+                    &self.files[idx].relative_path,
+                    &self.files[idx].content,
+                );
+            }
+            if ui.button("Reject Hunk").clicked() {
+                let next_m = reject_diff_hunk(
+                    &self.files[idx].original_content,
+                    &self.files[idx].content,
+                    &hunk_id,
+                );
+                self.files[idx].content = next_m;
+                let _ = write_confined_file(
+                    &self.workspace_root,
+                    &self.files[idx].relative_path,
+                    &self.files[idx].content,
+                );
+                self.trigger_diagnostics();
+            }
+            if ui.button("Accept All").clicked() {
+                self.files[idx].original_content = self.files[idx].content.clone();
+            }
+            if ui.button("Revert File").clicked() {
+                self.files[idx].content = self.files[idx].original_content.clone();
+                let _ = write_confined_file(
+                    &self.workspace_root,
+                    &self.files[idx].relative_path,
+                    &self.files[idx].content,
+                );
+                self.trigger_diagnostics();
+            }
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (h_idx, hunk) in hunks.iter().enumerate() {
+                let focused = h_idx == self.selected_hunk_idx;
+                ui.group(|ui| {
+                    if ui
+                        .selectable_label(
+                            focused,
+                            egui::RichText::new(format!("{}  {}", hunk.id, hunk.header)).monospace(),
+                        )
+                        .clicked()
+                    {
+                        self.selected_hunk_idx = h_idx;
+                    }
+                    for line in &hunk.lines {
+                        let (pfx, color) = match line.kind {
+                            HunkLineKind::Context => (" ", egui::Color32::from_rgb(176, 186, 200)),
+                            HunkLineKind::Added => ("+", egui::Color32::from_rgb(74, 222, 128)),
+                            HunkLineKind::Removed => ("-", egui::Color32::from_rgb(248, 113, 113)),
+                        };
+                        let ln = line
+                            .new_line
+                            .or(line.old_line)
+                            .map(|n| format!("{:>4}", n))
+                            .unwrap_or_else(|| "    ".to_string());
+                        ui.label(
+                            egui::RichText::new(format!("{} {} {}", ln, pfx, line.text))
+                                .monospace()
+                                .small()
+                                .color(color),
                         );
-                        if hunks.is_empty() {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(if is_modified {
-                                    "No line hunks pending."
-                                } else {
-                                    "Clean buffer — no pending diffs against baseline."
-                                });
-                            });
-                            return;
-                        }
+                    }
+                });
+            }
+        });
+    }
 
-                        if self.selected_hunk_idx >= hunks.len() {
-                            self.selected_hunk_idx = hunks.len() - 1;
-                        }
+    fn view_pty_terminal(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Persistent Interactive ConPTY Terminal");
+            if let Some(pty) = &self.pty_session {
+                ui.colored_label(egui::Color32::from_rgb(74, 222, 128), pty.shell_label());
+            }
+            ui.checkbox(&mut self.pty_use_wsl, "WSL Mode");
+            if ui.button("Restart Shell").clicked() {
+                self.restart_pty();
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("Send Ctrl+C").color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(185, 28, 28)),
+                )
+                .clicked()
+            {
+                if let Some(pty) = &self.pty_session {
+                    let _ = pty.send_ctrl_c();
+                }
+            }
+        });
 
-                        // Cursor/Antigravity Per-Hunk Accept & Reject Review Toolbar
-                        ui.horizontal(|ui| {
-                            ui.strong(format!(
-                                "Hunk {} of {}",
-                                self.selected_hunk_idx + 1,
-                                hunks.len()
-                            ));
-                            if ui.small_button("Prev").clicked() && self.selected_hunk_idx > 0 {
-                                self.selected_hunk_idx -= 1;
-                            }
-                            if ui.small_button("Next").clicked()
-                                && self.selected_hunk_idx + 1 < hunks.len()
-                            {
-                                self.selected_hunk_idx += 1;
-                            }
-                            ui.separator();
+        if let Some(notice) = &self.pty_status_notice {
+            ui.colored_label(egui::Color32::from_rgb(251, 191, 36), notice);
+        }
 
-                            let current_hunk_id = hunks[self.selected_hunk_idx].id.clone();
-                            if ui.button("Accept Hunk").clicked() {
-                                let (next_orig, next_mod) = accept_diff_hunk(
-                                    &self.files[idx].original_content,
-                                    &self.files[idx].content,
-                                    &current_hunk_id,
-                                );
-                                self.files[idx].original_content = next_orig;
-                                self.files[idx].content = next_mod;
-                                let _ = write_confined_file(
-                                    &self.workspace_root,
-                                    &self.files[idx].relative_path,
-                                    &self.files[idx].content,
-                                );
-                            }
-                            if ui.button("Reject Hunk").clicked() {
-                                let next_mod = reject_diff_hunk(
-                                    &self.files[idx].original_content,
-                                    &self.files[idx].content,
-                                    &current_hunk_id,
-                                );
-                                self.files[idx].content = next_mod;
-                                let _ = write_confined_file(
-                                    &self.workspace_root,
-                                    &self.files[idx].relative_path,
-                                    &self.files[idx].content,
-                                );
-                                self.trigger_diagnostics();
-                            }
-                            if ui.button("Accept All").clicked() {
-                                self.files[idx].original_content = self.files[idx].content.clone();
-                                let _ = write_confined_file(
-                                    &self.workspace_root,
-                                    &self.files[idx].relative_path,
-                                    &self.files[idx].content,
-                                );
-                            }
-                            if ui.button("Revert File").clicked() {
-                                self.files[idx].content = self.files[idx].original_content.clone();
-                                let _ = write_confined_file(
-                                    &self.workspace_root,
-                                    &self.files[idx].relative_path,
-                                    &self.files[idx].content,
-                                );
-                                self.trigger_diagnostics();
-                            }
-                        });
-                        ui.separator();
+        // Human-in-the-loop approval bar for gated commands (installs, deletes, git push)
+        let mut approve_i: Option<usize> = None;
+        let mut deny_i: Option<usize> = None;
+        for (i, item) in self.pending_approvals.iter().enumerate() {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(egui::Color32::from_rgb(251, 191, 36), "APPROVAL REQUIRED:");
+                    ui.monospace(&item.command);
+                    if ui.small_button("Approve & Run").clicked() {
+                        approve_i = Some(i);
+                    }
+                    if ui.small_button("Deny").clicked() {
+                        deny_i = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(i) = approve_i {
+            let item = self.pending_approvals.remove(i);
+            self.send_pty_command(item.command, true);
+        } else if let Some(i) = deny_i {
+            self.pending_approvals.remove(i);
+        }
 
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for (h_idx, hunk) in hunks.iter().enumerate() {
-                                let is_focused = h_idx == self.selected_hunk_idx;
-                                ui.group(|ui| {
-                                    ui.horizontal(|ui| {
-                                        let hdr_color = if is_focused {
-                                            egui::Color32::from_rgb(96, 165, 250)
-                                        } else {
-                                            egui::Color32::from_rgb(148, 160, 178)
-                                        };
-                                        if ui
-                                            .selectable_label(
-                                                is_focused,
-                                                egui::RichText::new(format!(
-                                                    "{}  {}",
-                                                    hunk.id, hunk.header
-                                                ))
-                                                .monospace()
-                                                .color(hdr_color),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.selected_hunk_idx = h_idx;
-                                        }
-                                    });
-                                    for line in &hunk.lines {
-                                        let (prefix, color) = match line.kind {
-                                            HunkLineKind::Context => {
-                                                (" ", egui::Color32::from_rgb(176, 186, 200))
-                                            }
-                                            HunkLineKind::Added => {
-                                                ("+", egui::Color32::from_rgb(74, 222, 128))
-                                            }
-                                            HunkLineKind::Removed => {
-                                                ("-", egui::Color32::from_rgb(248, 113, 113))
-                                            }
-                                        };
-                                        let ln = line
-                                            .new_line
-                                            .or(line.old_line)
-                                            .map(|n| format!("{:>4}", n))
-                                            .unwrap_or_else(|| "    ".to_string());
+        ui.separator();
+
+        // Live ANSI VT100 2D terminal screen rendered directly on GPU
+        let screen_height = (ui.available_height() - 42.0).max(200.0);
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgb(9, 12, 18))
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(screen_height)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if let Some(pty) = &self.pty_session {
+                            for row in pty.snapshot_rows() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    if row.spans.is_empty() {
+                                        ui.monospace(" ");
+                                    }
+                                    for span in row.spans {
+                                        let (r, g, b) = span.fg_rgb;
                                         ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} {} {}",
-                                                ln, prefix, line.text
-                                            ))
-                                            .monospace()
-                                            .small()
-                                            .color(color),
+                                            egui::RichText::new(span.text)
+                                                .monospace()
+                                                .color(egui::Color32::from_rgb(r, g, b)),
                                         );
                                     }
                                 });
                             }
+                        } else {
+                            ui.label("PTY session unavailable.");
+                        }
+                    });
+            });
+
+        ui.horizontal(|ui| {
+            ui.monospace(">");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.pty_command_input)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(ui.available_width() - 80.0)
+                    .hint_text("Type shell command (persistent cd/env, ANSI colors, policy-gated)..."),
+            );
+            if resp.has_focus() {
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !self.pty_history.is_empty() {
+                    let next = match self.pty_history_idx {
+                        None => self.pty_history.len() - 1,
+                        Some(c) => c.saturating_sub(1),
+                    };
+                    self.pty_history_idx = Some(next);
+                    self.pty_command_input = self.pty_history[next].clone();
+                } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    if let Some(c) = self.pty_history_idx {
+                        if c + 1 < self.pty_history.len() {
+                            self.pty_history_idx = Some(c + 1);
+                            self.pty_command_input = self.pty_history[c + 1].clone();
+                        } else {
+                            self.pty_history_idx = None;
+                            self.pty_command_input.clear();
+                        }
+                    }
+                }
+            }
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter || ui.button("Send").clicked() {
+                let cmd = std::mem::take(&mut self.pty_command_input);
+                self.send_pty_command(cmd, false);
+                resp.request_focus();
+            }
+        });
+    }
+
+    fn view_repo_index(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Large-Repo BM25 + Merkle Index (50,000-File Scale)");
+            if ui
+                .add_enabled(!self.is_indexing, egui::Button::new("Incremental Re-Index"))
+                .clicked()
+            {
+                self.trigger_repo_index();
+            }
+        });
+        ui.monospace(format!(
+            "Indexed: {} files · Duration: {}ms · Merkle Root: {:016x} · Secret files skipped: {}",
+            self.repo_index.files.len(),
+            self.repo_index.index_duration_ms,
+            self.repo_index.merkle_root_hash,
+            self.repo_index.skipped_secret_files
+        ));
+        ui.separator();
+
+        ui.horizontal(|ui| {
+            ui.label("Test BM25 Query:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.index_query)
+                    .desired_width(360.0)
+                    .hint_text("e.g., auth middleware invoice billing..."),
+            );
+        });
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if self.index_query.trim().is_empty() {
+                for f in self.repo_index.files.iter().take(120) {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}  ({} lines · {} symbols · hash {:08x})",
+                            f.relative_path,
+                            f.line_count,
+                            f.symbols.len(),
+                            f.content_hash as u32
+                        ))
+                        .monospace()
+                        .small(),
+                    );
+                }
+            } else {
+                for hit in self.repo_index.query_bm25(&self.index_query, 30) {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(96, 165, 250),
+                                format!("{:.2}", hit.score),
+                            );
+                            ui.monospace(&hit.relative_path);
+                            ui.label(format!("({} lines)", hit.line_count));
                         });
+                        if !hit.matched_symbols.is_empty() {
+                            ui.label(
+                                egui::RichText::new(hit.matched_symbols.join("  |  "))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(74, 222, 128)),
+                            );
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn view_mcp_servers(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Model Context Protocol (MCP) — Native stdio JSON-RPC 2.0");
+            if ui
+                .add_enabled(!self.is_probing_mcp, egui::Button::new("Probe MCP Servers"))
+                .clicked()
+            {
+                self.trigger_mcp_probe();
+            }
+        });
+        ui.label(
+            egui::RichText::new(
+                "Reads .castforge/mcp.json or .mcp.json (Claude Code compatible). Discovered tools are exposed automatically to the Autonomous Agent.",
+            )
+            .small()
+            .color(egui::Color32::from_rgb(148, 160, 178)),
+        );
+        ui.separator();
+
+        ui.group(|ui| {
+            ui.strong("Register stdio MCP Server");
+            ui.horizontal(|ui| {
+                ui.label("Name:");
+                ui.add(egui::TextEdit::singleline(&mut self.new_mcp_name).desired_width(110.0));
+                ui.label("Command:");
+                ui.add(egui::TextEdit::singleline(&mut self.new_mcp_cmd).desired_width(90.0));
+                ui.label("Args:");
+                ui.add(egui::TextEdit::singleline(&mut self.new_mcp_args).desired_width(280.0));
+                if ui.button("Save & Probe").clicked() {
+                    let mut cfg = load_mcp_config(&self.workspace_root);
+                    cfg.mcp_servers.insert(
+                        self.new_mcp_name.trim().to_string(),
+                        McpServerConfig {
+                            command: self.new_mcp_cmd.trim().to_string(),
+                            args: self
+                                .new_mcp_args
+                                .split_whitespace()
+                                .map(|s| s.to_string())
+                                .collect(),
+                            env: HashMap::new(),
+                            enabled: true,
+                        },
+                    );
+                    if save_mcp_config(&self.workspace_root, &cfg).is_ok() {
+                        self.trigger_mcp_probe();
                     }
                 }
             });
+        });
+
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for s in &self.mcp_statuses {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(&s.name);
+                        ui.monospace(&s.command);
+                        ui.colored_label(
+                            if s.connected {
+                                egui::Color32::from_rgb(74, 222, 128)
+                            } else {
+                                egui::Color32::from_rgb(248, 113, 113)
+                            },
+                            if s.connected {
+                                format!("Connected ({} tools)", s.tools.len())
+                            } else {
+                                s.last_error.clone().unwrap_or_else(|| "Disconnected".to_string())
+                            },
+                        );
+                    });
+                    for t in &s.tools {
+                        ui.horizontal(|ui| {
+                            ui.monospace(&t.name);
+                            ui.label(egui::RichText::new(&t.description).small());
+                            if ui.small_button("Select").clicked() {
+                                self.mcp_test_server = s.name.clone();
+                                self.mcp_test_tool = t.name.clone();
+                            }
+                        });
+                    }
+                });
+            }
+
+            if !self.mcp_test_server.is_empty() && !self.mcp_test_tool.is_empty() {
+                ui.separator();
+                ui.strong(format!(
+                    "Test Invoke {}::{}",
+                    self.mcp_test_server, self.mcp_test_tool
+                ));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.mcp_test_args_json)
+                        .desired_width(420.0),
+                );
+                if ui.button("Run MCP Tool").clicked() {
+                    let root = self.workspace_root.clone();
+                    let srv = self.mcp_test_server.clone();
+                    let tool = self.mcp_test_tool.clone();
+                    let args_val: serde_json::Value =
+                        serde_json::from_str(&self.mcp_test_args_json)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                    let tx = self.bg_tx.clone();
+                    self.tokio_handle.spawn(async move {
+                        let out = invoke_workspace_mcp_tool(&root, &srv, &tool, args_val)
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(BgEvent::McpToolOutput(out));
+                    });
+                }
+                if let Some(out) = &self.mcp_test_output {
+                    ui.monospace(out);
+                }
+            }
+        });
     }
 
-    fn render_floating_modals(&mut self, ctx: &egui::Context) {
-        // 1. Cursor-style Floating Ctrl+K Inline AI Edit Window
-        if self.inline_edit_open {
-            let mut open = self.inline_edit_open;
-            egui::Window::new("Ctrl+K Inline AI Code Edit")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(true)
-                .default_width(520.0)
-                .anchor(egui::Align2::CENTER_TOP, [0.0, 64.0])
-                .show(ctx, |ui| {
-                    let active_name = self
-                        .active_file_idx
-                        .and_then(|i| self.files.get(i))
-                        .map(|f| f.relative_path.clone())
-                        .unwrap_or_else(|| "No active file".to_string());
-                    ui.label(
-                        egui::RichText::new(format!("Target File: {}", active_name))
-                            .monospace()
-                            .color(egui::Color32::from_rgb(147, 197, 253)),
-                    );
+    fn view_worktrees(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Parallel Git Worktrees & File Ownership Locks");
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.new_worktree_branch).desired_width(220.0));
+            if ui.button("Spawn Worktree").clicked() {
+                let b = self.new_worktree_branch.clone();
+                if create_agent_worktree(&self.workspace_root, &b, "Operator", Vec::new()).is_ok() {
+                    self.worktrees = list_worktrees(&self.workspace_root).unwrap_or_default();
+                }
+            }
+        });
+
+        let assignments: Vec<(String, Vec<String>)> = self
+            .tasks
+            .iter()
+            .map(|t| (t.title.clone(), t.owned_files.clone()))
+            .collect();
+        let conflicts = detect_file_lock_conflicts(&assignments);
+        ui.colored_label(
+            if conflicts.is_empty() {
+                egui::Color32::from_rgb(74, 222, 128)
+            } else {
+                egui::Color32::from_rgb(248, 113, 113)
+            },
+            format!("Parallel File Ownership Conflicts: {}", conflicts.len()),
+        );
+        ui.separator();
+
+        let mut merge_target: Option<String> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for wt in &self.worktrees {
+                ui.group(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Lines:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.inline_start_line)
-                                .desired_width(50.0)
-                                .hint_text("start"),
-                        );
-                        ui.label("to");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.inline_end_line)
-                                .desired_width(50.0)
-                                .hint_text("end"),
-                        );
-                        ui.label(format!(
-                            "Model: {}",
-                            self.routes[self.selected_route_idx].display_name
-                        ));
-                    });
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.inline_prompt)
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("e.g., Add strict bounds checks and return Result<T, Error>..."),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.is_running_inline,
-                                egui::Button::new(if self.is_running_inline {
-                                    "Editing..."
-                                } else {
-                                    "Apply Inline Edit"
-                                }),
-                            )
-                            .clicked()
-                        {
-                            self.trigger_inline_edit();
-                        }
-                        if let Some(status) = &self.inline_status {
-                            ui.label(egui::RichText::new(status).small());
-                        }
-                    });
-                });
-            self.inline_edit_open = open;
-        }
-
-        // 2. Global Ctrl+P Command Palette
-        if self.palette_open {
-            let mut open = self.palette_open;
-            let mut picked_file: Option<usize> = None;
-            let mut action: Option<&'static str> = None;
-
-            egui::Window::new("Command Palette (Ctrl+P)")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(500.0)
-                .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0])
-                .show(ctx, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.palette_query)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Type a filename to jump or pick an action..."),
-                    );
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("Save + Diagnostics").clicked() {
-                            action = Some("save_check");
-                        }
-                        if ui.small_button("Save Checkpoint").clicked() {
-                            action = Some("checkpoint");
-                        }
-                        if ui.small_button("Toggle Per-Hunk Diff").clicked() {
-                            action = Some("toggle_diff");
-                        }
-                        if ui.small_button("Run Tests").clicked() {
-                            action = Some("run_tests");
-                        }
-                        if ui.small_button("Clone Git Repo").clicked() {
-                            action = Some("clone");
-                        }
-                    });
-                    ui.separator();
-
-                    let matches = fuzzy_filter_files(&self.files, &self.palette_query);
-                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                        for (idx, f) in matches.into_iter().take(25) {
-                            if ui.selectable_label(false, &f.relative_path).clicked() {
-                                picked_file = Some(idx);
+                        ui.strong(&wt.branch);
+                        ui.monospace(&wt.path);
+                        if wt.branch != self.branch && wt.branch != "detached" {
+                            if ui.small_button("Merge (--no-ff)").clicked() {
+                                merge_target = Some(wt.branch.clone());
                             }
                         }
                     });
                 });
-
-            self.palette_open = open;
-            if let Some(idx) = picked_file {
-                self.active_file_idx = Some(idx);
-                self.palette_open = false;
-                self.palette_query.clear();
             }
-            if let Some(act) = action {
-                self.palette_open = false;
-                match act {
-                    "save_check" => self.save_active_file_and_check(),
-                    "checkpoint" => {
-                        self.create_manual_checkpoint(CheckpointTrigger::Manual, Some("Palette Snapshot"))
-                    }
-                    "toggle_diff" => {
-                        self.editor_mode = match self.editor_mode {
-                            EditorViewMode::Code => EditorViewMode::Diff,
-                            EditorViewMode::Diff => EditorViewMode::Code,
-                        };
-                    }
-                    "run_tests" => {
-                        let cmd = if self.workspace_root.join("Cargo.toml").exists() {
-                            "cargo test"
-                        } else {
-                            "npm test"
-                        };
-                        self.run_terminal_command(cmd.to_string(), false);
-                    }
-                    "clone" => self.clone_modal_open = true,
-                    _ => {}
+        });
+
+        if let Some(b) = merge_target {
+            if merge_agent_worktree(&self.workspace_root, &b).is_ok() {
+                let root = self.workspace_root.clone();
+                self.reload_workspace(root);
+            }
+        }
+    }
+
+    fn view_checkpoints(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Workspace Checkpoint Time-Machine");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.checkpoint_label_input)
+                    .hint_text("Manual checkpoint label...")
+                    .desired_width(280.0),
+            );
+            if ui.button("Save Checkpoint").clicked() {
+                if let Ok((_, tl)) = create_checkpoint(
+                    &self.workspace_root,
+                    &self.checkpoint_label_input,
+                    CheckpointTrigger::Manual,
+                    &self.files,
+                ) {
+                    self.checkpoints = tl;
+                    self.checkpoint_label_input.clear();
                 }
             }
-        }
+        });
+        ui.separator();
 
-        // 3. Public HTTPS Git Repository Clone Modal
-        if self.clone_modal_open {
-            let mut open = self.clone_modal_open;
-            egui::Window::new("Clone Public HTTPS Git Repository")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(480.0)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label("Shallow clones a public https:// repository directly to local disk (SSRF-validated).");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.clone_url_input)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("https://github.com/owner/repository.git"),
-                    );
-                    if let Some(err) = &self.clone_error {
-                        ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.is_cloning_repo,
-                            egui::Button::new(if self.is_cloning_repo {
-                                "Cloning..."
-                            } else {
-                                "Clone & Open Workspace"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.trigger_clone_repo();
-                    }
+        let mut restore_cp: Option<WorkspaceCheckpoint> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for cp in &self.checkpoints {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(&cp.label);
+                        ui.label(format!(
+                            "{} · {} files · {}",
+                            cp.trigger.label(),
+                            cp.file_count,
+                            cp.created_at
+                        ));
+                        if ui.button("Restore Workspace").clicked() {
+                            restore_cp = Some(cp.clone());
+                        }
+                    });
                 });
-            self.clone_modal_open = open;
+            }
+        });
+
+        if let Some(cp) = restore_cp {
+            if let Ok(restored) = restore_checkpoint(&self.workspace_root, &cp) {
+                self.files = restored;
+                self.trigger_repo_index();
+                self.trigger_diagnostics();
+            }
         }
+    }
+
+    fn view_models_vault(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Multi-Provider Gateway & Windows Credential Manager (DPAPI)");
+        if let Some(note) = &self.vault_notice {
+            ui.colored_label(egui::Color32::from_rgb(74, 222, 128), note);
+        }
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for status in self.vault_statuses.clone() {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(&status.label);
+                        ui.colored_label(
+                            if status.configured {
+                                egui::Color32::from_rgb(74, 222, 128)
+                            } else {
+                                egui::Color32::from_rgb(148, 160, 178)
+                            },
+                            if status.configured { "Stored in OS Vault" } else { "Not configured" },
+                        );
+                    });
+                    let entry = self.vault_inputs.entry(status.provider).or_default();
+                    let is_secret = status.provider != ProviderId::OllamaUrl;
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(entry)
+                                .password(is_secret)
+                                .desired_width(360.0)
+                                .hint_text(if is_secret {
+                                    "Enter API key (encrypted via OS DPAPI)..."
+                                } else {
+                                    "http://127.0.0.1:11434"
+                                }),
+                        );
+                        if ui.button("Store").clicked() {
+                            let val = entry.clone();
+                            match store_secret(status.provider, &val) {
+                                Ok(_) => {
+                                    entry.clear();
+                                    self.vault_statuses = inspect_vault_status();
+                                    self.vault_notice =
+                                        Some(format!("Stored {} in OS Vault.", status.label));
+                                }
+                                Err(e) => self.vault_notice = Some(e.to_string()),
+                            }
+                        }
+                        if status.configured && ui.button("Clear").clicked() {
+                            let _ = clear_secret(status.provider);
+                            self.vault_statuses = inspect_vault_status();
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    fn view_audit_log(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Security Audit Log (.castforge/audit.jsonl)");
+            if ui.button("Refresh").clicked() {
+                self.audit_events = load_recent_audit_events(&self.workspace_root, 80);
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for ev in &self.audit_events {
+                let color = match ev.risk {
+                    RiskTier::Blocked => egui::Color32::from_rgb(248, 113, 113),
+                    RiskTier::ExternalSideEffect => egui::Color32::from_rgb(251, 191, 36),
+                    RiskTier::WorkspaceWrite => egui::Color32::from_rgb(96, 165, 250),
+                    RiskTier::ReadOnly => egui::Color32::from_rgb(74, 222, 128),
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "[{}] {} · {} ({}) -> {} — {}",
+                        ev.timestamp, ev.actor, ev.action, ev.status, ev.target, ev.detail
+                    ))
+                    .monospace()
+                    .small()
+                    .color(color),
+                );
+            }
+        });
+    }
+
+    fn render_clone_modal(&mut self, ctx: &egui::Context) {
+        if !self.clone_modal_open {
+            return;
+        }
+        let mut open = self.clone_modal_open;
+        egui::Window::new("Clone Public HTTPS Git Repository")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Shallow clones a public https:// repository (SSRF-validated).");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.clone_url_input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("https://github.com/owner/repo.git"),
+                );
+                if let Some(err) = &self.clone_error {
+                    ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
+                }
+                if ui
+                    .add_enabled(!self.is_cloning_repo, egui::Button::new("Clone & Open"))
+                    .clicked()
+                {
+                    let url = self.clone_url_input.trim().to_string();
+                    if !url.is_empty() {
+                        self.is_cloning_repo = true;
+                        self.clone_error = None;
+                        let dest = self
+                            .workspace_root
+                            .parent()
+                            .unwrap_or(&self.workspace_root)
+                            .to_path_buf();
+                        let tx = self.bg_tx.clone();
+                        self.tokio_handle.spawn_blocking(move || {
+                            let res = clone_public_repo(&url, &dest).map_err(|e| e.to_string());
+                            let _ = tx.send(BgEvent::CloneDone(res));
+                        });
+                    }
+                }
+            });
+        self.clone_modal_open = open;
     }
 }
 
 impl eframe::App for CastforgeNativeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_events(ctx);
-        self.handle_global_shortcuts(ctx);
-
         self.render_titlebar(ctx);
-        self.render_activity_rail(ctx);
-        self.render_left_sidebar(ctx);
-        self.render_right_composer_panel(ctx);
-        self.render_bottom_panel(ctx);
-        self.render_central_editor(ctx);
-        self.render_floating_modals(ctx);
+        self.render_left_nav(ctx);
+        self.render_main_view(ctx);
+        self.render_clone_modal(ctx);
 
-        if self.is_running_mission
-            || self.is_running_inline
+        // Keep ConPTY screen and active background agent timelines fresh at ~16fps while active
+        if self.active_view == NavView::PtyTerminal
+            || self.is_running_mission
+            || self.is_indexing
             || self.is_running_diagnostics
-            || self.is_searching_web
+            || self.is_probing_mcp
             || self.is_cloning_repo
-            || self.running_process.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
@@ -2015,7 +1547,7 @@ fn apply_obsidian_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = egui::Color32::from_rgb(17, 21, 30);
     visuals.panel_fill = egui::Color32::from_rgb(14, 17, 23);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(10, 13, 19);
+    visuals.extreme_bg_color = egui::Color32::from_rgb(9, 12, 18);
     visuals.selection.bg_fill = egui::Color32::from_rgb(37, 99, 235);
     visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(22, 27, 38);
     visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(30, 38, 56);

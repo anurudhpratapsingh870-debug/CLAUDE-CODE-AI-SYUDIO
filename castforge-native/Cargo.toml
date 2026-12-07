@@ -1,8 +1,8 @@
 [package]
 name = "castforge-native"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
-description = "Castforge Native v2 — 100% Pure Rust GPU-Accelerated Autonomous Desktop IDE (Zero Web, Zero WebView2, Zero Electron)"
+description = "Castforge v3 — 100% Pure Native Rust Autonomous Coding Agent Engine (Claude Code & Codex Upgrade: Parallel Worktree Swarm, Real ConPTY, 50k-File BM25 Indexer, Native MCP Client)"
 authors = ["Castforge Engineering"]
 license = "Apache-2.0"
 
@@ -10,13 +10,20 @@ license = "Apache-2.0"
 name = "castforge-native"
 path = "src/main.rs"
 
+[[bin]]
+name = "castforge"
+path = "src/bin/castforge_cli.rs"
+
 [dependencies]
 eframe = { version = "0.31", default-features = true }
 egui = "0.31"
 tokio = { version = "1.44", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+portable-pty = "0.8"
+vt100 = "0.15"
+ignore = "0.4"
 rfd = "0.15"
 walkdir = "2.5"
 keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync-secret-service"] }

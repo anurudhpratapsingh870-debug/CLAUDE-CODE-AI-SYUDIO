@@ -3,13 +3,13 @@ import {
   Check,
   Copy,
   Cpu,
+  Database,
   Download,
-  FileCode2,
   GitBranch,
   GitCompareArrows,
   History,
   Monitor,
-  Search,
+  Plug,
   Shield,
   Terminal,
   X,
@@ -67,9 +67,7 @@ export function WindowsNativeStudioModal({
           }
         }
       })
-      .catch(() => {
-        // Ignore transient fetch errors
-      });
+      .catch(() => {});
   }, [open, selectedFilePath]);
 
   useEffect(() => {
@@ -104,7 +102,7 @@ export function WindowsNativeStudioModal({
       }}
       className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
     >
-      <div className="w-full max-w-[980px] bg-[#11151E] border border-[#2A3242] rounded-lg shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+      <div className="w-full max-w-[990px] bg-[#11151E] border border-[#2A3242] rounded-lg shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-[#242A36] flex items-center justify-between bg-[#0B0E14] shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -113,7 +111,7 @@ export function WindowsNativeStudioModal({
               id="rust-studio-title"
               className="font-display text-[15px] font-semibold text-white truncate"
             >
-              Castforge Native v2 — 100% Pure Rust Desktop IDE (Zero Web)
+              Castforge v3 — Pure Rust Claude Code &amp; Codex Upgrade (Desktop + CLI)
             </h2>
             {manifest && (
               <span className="hidden sm:inline text-[11.5px] font-mono text-[#8C95A6] tabular-nums">
@@ -137,9 +135,9 @@ export function WindowsNativeStudioModal({
           <div className="flex items-center gap-5">
             {(
               [
-                { id: 'overview', label: 'Pure Rust v2 Architecture' },
+                { id: 'overview', label: 'v3 Agent Engine Architecture' },
                 { id: 'source', label: 'Pure Rust Crate Explorer' },
-                { id: 'ci', label: 'Build .exe / .msi (Windows CI)' },
+                { id: 'ci', label: 'Build Desktop + CLI (.exe / .msi)' },
               ] as const
             ).map((t) => (
               <button
@@ -159,7 +157,7 @@ export function WindowsNativeStudioModal({
           </div>
 
           <span className="pb-2 text-[11.5px] font-mono text-[#4ADE80]">
-            Zero Electron · Zero WebView2 · Zero HTML/JS
+            Dual Native Binaries · Zero Web Stack
           </span>
         </div>
 
@@ -168,105 +166,104 @@ export function WindowsNativeStudioModal({
           {tab === 'overview' && (
             <div className="p-5 space-y-5 text-[13px]">
               <p className="text-[#C8CFD9] leading-relaxed">
-                <strong className="text-white">Castforge Native v2.0.0</strong> is a completely standalone,
-                GPU-accelerated pure-Rust desktop IDE (<code className="font-mono text-[#93C5FD]">eframe</code> /{' '}
-                <code className="font-mono text-[#93C5FD]">egui</code> + DirectX 12 +{' '}
-                <code className="font-mono text-[#93C5FD]">tokio</code>). All web bridge and browser dependencies have
-                been removed from the native crate so the compiled binary runs 100% natively on Windows 11 with every
-                Antigravity, Cursor, and Claude Code capability built straight into Rust.
+                <strong className="text-white">Castforge v3.0.0</strong> is a pure-Rust{' '}
+                <strong className="text-white">Claude Code &amp; OpenAI Codex upgrade</strong> shipping two native
+                binaries from one crate: <code className="font-mono text-[#93C5FD]">castforge.exe</code> (headless CLI
+                &amp; interactive REPL) and <code className="font-mono text-[#93C5FD]">castforge-native.exe</code>{' '}
+                (60fps GPU Mission Control). Zero Electron, zero WebView2, zero Node.js.
               </p>
 
-              {/* 9 Pure Native Rust Capabilities */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-[12px]">
                 <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1">
                   <div className="flex items-center gap-1.5 font-medium text-white">
                     <Cpu className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
-                    Self-Healing ReAct Agent
+                    Parallel Worktree Swarm &amp; Surgical Patching
                   </div>
                   <p className="text-[#8C95A6] leading-relaxed">
-                    Multi-turn tool loop (read, grep, write, diagnostics, tests) with live collapsible trace and
-                    automatic compiler-error repair.
-                  </p>
-                </div>
-                <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1">
-                  <div className="flex items-center gap-1.5 font-medium text-white">
-                    <FileCode2 className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
-                    Ctrl+K Inline AI &amp; Ctrl+P Palette
-                  </div>
-                  <p className="text-[#8C95A6] leading-relaxed">
-                    Floating native egui Ctrl+K inline code editor, fuzzy Ctrl+P file jump, and full VS Code shortcuts
-                    (Ctrl+B, Ctrl+J, Ctrl+S).
-                  </p>
-                </div>
-                <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1">
-                  <div className="flex items-center gap-1.5 font-medium text-white">
-                    <GitCompareArrows className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
-                    Pure Rust LCS Per-Hunk Diffs
-                  </div>
-                  <p className="text-[#8C95A6] leading-relaxed">
-                    Selective Accept Hunk, Reject Hunk, Accept All, and Revert File powered by an exact LCS engine in{' '}
-                    <code className="font-mono">diff_hunks.rs</code>.
-                  </p>
-                </div>
-                <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1">
-                  <div className="flex items-center gap-1.5 font-medium text-white">
-                    <History className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
-                    Checkpoint Timeline &amp; Rollback
-                  </div>
-                  <p className="text-[#8C95A6] leading-relaxed">
-                    Automatic pre-mission, pre-Ctrl+K, and pre-merge snapshots persisted atomically to disk with
-                    one-click full workspace restore.
+                    Concurrent Tokio <code className="font-mono">JoinSet</code> subagents in isolated Git worktrees
+                    using exact <code className="font-mono">edit_file</code> diffs, context compaction, and compiler
+                    self-healing.
                   </p>
                 </div>
                 <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1">
                   <div className="flex items-center gap-1.5 font-medium text-white">
                     <Terminal className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
-                    Streaming Terminal &amp; Diagnostics
+                    Real ConPTY / PTY &amp; VT100 ANSI Grid
                   </div>
                   <p className="text-[#8C95A6] leading-relaxed">
-                    Async PowerShell/WSL streaming with Stop Process kill, Up/Down history, and real{' '}
-                    <code className="font-mono">cargo check</code> / <code className="font-mono">tsc</code> /{' '}
-                    <code className="font-mono">go vet</code> clickable Problems.
+                    Persistent PowerShell/WSL shell via <code className="font-mono">portable-pty</code> +{' '}
+                    <code className="font-mono">vt100</code> keeping <code className="font-mono">cd</code>, env, ANSI
+                    colors, interactive stdin, and <code className="font-mono">Ctrl+C</code>.
                   </p>
                 </div>
                 <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1">
                   <div className="flex items-center gap-1.5 font-medium text-white">
-                    <GitBranch className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
-                    Git Worktrees &amp; HTTPS Clone
+                    <Database className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
+                    50,000-File BM25 + Merkle Indexer
                   </div>
                   <p className="text-[#8C95A6] leading-relaxed">
-                    Isolated <code className="font-mono">--no-ff</code> worktree branches with non-overlapping file
-                    locks plus SSRF-validated shallow <code className="font-mono">git clone</code>.
+                    Ripgrep&apos;s <code className="font-mono">.gitignore</code>-aware walker with incremental FNV-1a
+                    Merkle hashing, Okapi BM25 symbol ranking, and on-demand disk reads.
                   </p>
                 </div>
                 <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1">
                   <div className="flex items-center gap-1.5 font-medium text-white">
-                    <Search className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
-                    Ripgrep &amp; Symbol Indexer
+                    <Plug className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
+                    Native stdio MCP Client (JSON-RPC 2.0)
                   </div>
                   <p className="text-[#8C95A6] leading-relaxed">
-                    Instant pure-Rust full-workspace search and symbol indexing across Rust, TypeScript, Go, and Python
-                    files.
+                    Reads Claude Code-compatible <code className="font-mono">.mcp.json</code> servers, runs{' '}
+                    <code className="font-mono">tools/list</code>, and exposes live MCP tools directly to agents.
+                  </p>
+                </div>
+                <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1">
+                  <div className="flex items-center gap-1.5 font-medium text-white">
+                    <GitCompareArrows className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
+                    LCS Per-Hunk Patch Review
+                  </div>
+                  <p className="text-[#8C95A6] leading-relaxed">
+                    Selective Accept Hunk, Reject Hunk, Accept All, and Revert File over agent patches without bloated
+                    editor overhead.
                   </p>
                 </div>
                 <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1">
                   <div className="flex items-center gap-1.5 font-medium text-white">
                     <Shield className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
-                    Windows DPAPI Vault &amp; Policy Gate
+                    DPAPI Vault, Prompt Cache &amp; Audit Log
                   </div>
                   <p className="text-[#8C95A6] leading-relaxed">
-                    Encrypted OS Credential Manager for Gemini, Claude, GPT, DeepSeek, Qwen, and offline Ollama; hard
-                    blocks <code className="font-mono">.env</code> exposure.
+                    Encrypted OS Credential Manager, Anthropic prompt caching, JSONL audit log, USD token accounting,
+                    and hard-denied <code className="font-mono">.env</code> isolation.
+                  </p>
+                </div>
+                <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1">
+                  <div className="flex items-center gap-1.5 font-medium text-white">
+                    <History className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
+                    Checkpoint Time-Machine
+                  </div>
+                  <p className="text-[#8C95A6] leading-relaxed">
+                    Automatic pre-mission and pre-merge snapshots persisted atomically with one-click full workspace
+                    rollback.
+                  </p>
+                </div>
+                <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1">
+                  <div className="flex items-center gap-1.5 font-medium text-white">
+                    <GitBranch className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
+                    Non-Overlapping File Locks &amp; Worktrees
+                  </div>
+                  <p className="text-[#8C95A6] leading-relaxed">
+                    Enforces strict file-ownership isolation across parallel branches and merges verified code via{' '}
+                    <code className="font-mono">--no-ff</code>.
                   </p>
                 </div>
                 <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1">
                   <div className="flex items-center gap-1.5 font-medium text-white">
                     <Monitor className="w-3.5 h-3.5 text-[#60A5FA]" aria-hidden="true" />
-                    Windows 11 Mica &amp; System Tray
+                    Headless CLI + Windows 11 Mica GUI
                   </div>
                   <p className="text-[#8C95A6] leading-relaxed">
-                    Frameless DWM Mica titlebar, native <code className="font-mono">IFileDialog</code> folder picker,
-                    and native Windows tray actions.
+                    Run <code className="font-mono">castforge swarm &quot;...&quot;</code> in terminal or launch the
+                    sub-100MB native GPU Command Center.
                   </p>
                 </div>
               </div>
@@ -275,7 +272,6 @@ export function WindowsNativeStudioModal({
 
           {tab === 'source' && (
             <div className="grid grid-cols-1 md:grid-cols-12 min-h-[440px]">
-              {/* Left Rust Module Tree */}
               <div className="md:col-span-4 border-r border-[#242A36] bg-[#0B0E14] overflow-y-auto max-h-[520px] p-2 space-y-1">
                 {manifest?.files.map((f) => {
                   const active = selectedFile?.path === f.path;
@@ -302,7 +298,6 @@ export function WindowsNativeStudioModal({
                 })}
               </div>
 
-              {/* Right Rust Source Viewer */}
               <div className="md:col-span-8 flex flex-col bg-[#0E1117] max-h-[520px]">
                 {selectedFile ? (
                   <>
@@ -354,21 +349,20 @@ export function WindowsNativeStudioModal({
             <div className="p-5 space-y-4 text-[13px]">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[12px]">
                 <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1.5">
-                  <div className="font-semibold text-white">Option 1 — GitHub Actions Cloud Windows Build</div>
+                  <div className="font-semibold text-white">Option 1 — GitHub Actions Windows 11 Build</div>
                   <p className="text-[#8C95A6] leading-relaxed">
-                    Push this repository to GitHub and trigger{' '}
-                    <code className="font-mono text-[#93C5FD]">Build Castforge Native Windows 11</code> under the{' '}
-                    <strong>Actions</strong> tab. GitHub&apos;s <code className="font-mono">windows-latest</code>{' '}
-                    runner executes <code className="font-mono">cargo test</code>, builds{' '}
-                    <code className="font-mono">CastforgeNative.exe</code>, and uploads both the portable ZIP and WiX{' '}
-                    <code className="font-mono">.msi</code> installer.
+                    Trigger <code className="font-mono text-[#93C5FD]">Build Castforge v3 Native Windows 11</code> on{' '}
+                    <code className="font-mono">windows-latest</code>. Runs{' '}
+                    <code className="font-mono">cargo test --all-targets</code> and packages BOTH{' '}
+                    <code className="font-mono">CastforgeNative.exe</code> +{' '}
+                    <code className="font-mono">castforge.exe</code> CLI + <code className="font-mono">.msi</code>.
                   </p>
                 </div>
                 <div className="p-3.5 rounded bg-[#0B0E14] border border-[#222938] space-y-1.5">
                   <div className="font-semibold text-white">Option 2 — Local Windows 11 PowerShell Build</div>
                   <p className="text-[#8C95A6] leading-relaxed">
-                    Click <strong>Download Pure Rust Project (.zip)</strong> below, extract on Windows 11 with Rustup
-                    &amp; Visual Studio C++ Build Tools installed, and run:
+                    Download the Pure Rust v3 ZIP below, extract on Windows 11 with Rustup &amp; MSVC C++ Build Tools,
+                    and run:
                   </p>
                   <pre className="p-2 rounded bg-[#11151E] font-mono text-[11.5px] text-[#E6E9EF] overflow-x-auto">
                     cd castforge-native; .\build-windows-native.ps1
@@ -412,7 +406,7 @@ export function WindowsNativeStudioModal({
         {/* Footer Actions */}
         <div className="px-5 py-3 border-t border-[#242A36] bg-[#0B0E14] flex flex-wrap items-center justify-between gap-3 shrink-0">
           <span className="text-[11.5px] text-[#8C95A6] font-mono">
-            Target: x86_64-pc-windows-msvc · Pure Rust v2.0.0 (eframe/egui) · Zero Web Stack
+            Castforge v3.0.0 · x86_64-pc-windows-msvc · Desktop + CLI · Zero Web
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -420,7 +414,7 @@ export function WindowsNativeStudioModal({
               onClick={() =>
                 copyText(
                   'ps-cmd',
-                  'cd castforge-native; cargo test; cargo build --release --target x86_64-pc-windows-msvc'
+                  'cd castforge-native; cargo test --all-targets; cargo build --release --bins --target x86_64-pc-windows-msvc'
                 )
               }
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium text-[#D8DEE9] bg-[#161B26] hover:bg-[#1E2638] border border-[#2A3242] rounded transition-colors"
@@ -439,12 +433,12 @@ export function WindowsNativeStudioModal({
             </button>
             <a
               href="/api/rust-native/download.zip"
-              download="CastforgeNative-v2-PureRust.zip"
+              download="Castforge-v3-PureRust-Desktop-CLI.zip"
               data-testid="download-rust-zip-btn"
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[12px] font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded transition-colors"
             >
               <Download className="w-3.5 h-3.5" aria-hidden="true" />
-              Download Pure Rust Project (.zip)
+              Download Pure Rust v3 (.zip)
             </a>
           </div>
         </div>

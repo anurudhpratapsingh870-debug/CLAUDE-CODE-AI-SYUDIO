@@ -1,0 +1,255 @@
+use crate::engine::sandbox::{evaluate_command_policy, PolicyVerdict};
+use anyhow::{bail, Context, Result};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Debug, Clone)]
+pub struct StyledSpan {
+    pub text: String,
+    pub fg_rgb: (u8, u8, u8),
+}
+
+#[derive(Debug, Clone)]
+pub struct TerminalRowSnapshot {
+    pub spans: Vec<StyledSpan>,
+}
+
+/// Real persistent interactive Windows ConPTY / Unix PTY shell backed by `portable-pty` + `vt100`.
+/// Preserves working directory (`cd`), environment variables, ANSI colors, interactive prompts, and Ctrl+C.
+pub struct PersistentPtySession {
+    master: Box<dyn MasterPty + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    child: Box<dyn Child + Send + Sync>,
+    parser: Arc<Mutex<vt100::Parser>>,
+    shell_label: String,
+}
+
+impl PersistentPtySession {
+    pub fn spawn(workspace_root: &Path, rows: u16, cols: u16, use_wsl: bool) -> Result<Self> {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: rows.max(8),
+                cols: cols.max(40),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("Failed allocating OS ConPTY / PTY device")?;
+
+        let (shell_bin, shell_label) = if use_wsl && cfg!(target_os = "windows") {
+            ("wsl.exe", "WSL (ConPTY)")
+        } else if cfg!(target_os = "windows") {
+            ("powershell.exe", "PowerShell (Windows ConPTY)")
+        } else {
+            ("/bin/bash", "Bash (Unix PTY)")
+        };
+
+        let mut cmd = CommandBuilder::new(shell_bin);
+        if shell_bin == "powershell.exe" {
+            cmd.args(["-NoLogo", "-NoProfile"]);
+        }
+        cmd.cwd(workspace_root);
+        // Scrub all provider API keys from interactive child shell environment
+        cmd.env_remove("GEMINI_API_KEY");
+        cmd.env_remove("ANTHROPIC_API_KEY");
+        cmd.env_remove("OPENAI_API_KEY");
+        cmd.env_remove("DEEPSEEK_API_KEY");
+        cmd.env_remove("QWEN_API_KEY");
+        cmd.env("TERM", "xterm-256color");
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .with_context(|| format!("Failed spawning persistent shell '{}'", shell_bin))?;
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .context("Failed cloning PTY reader")?;
+        let writer = pair
+            .master
+            .take_writer()
+            .context("Failed acquiring PTY writer")?;
+
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(rows.max(8), cols.max(40), 2000)));
+        let parser_clone = Arc::clone(&parser);
+
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut p) = parser_clone.lock() {
+                            p.process(&buf[..n]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            master: pair.master,
+            writer: Arc::new(Mutex::new(writer)),
+            child,
+            parser,
+            shell_label: shell_label.to_string(),
+        })
+    }
+
+    pub fn shell_label(&self) -> &str {
+        &self.shell_label
+    }
+
+    /// Validates a command against Castforge's deterministic security policy before sending it to the persistent PTY.
+    pub fn send_command_checked(&self, raw_command: &str, approved_override: bool) -> Result<PolicyVerdict> {
+        let verdict = evaluate_command_policy(raw_command);
+        match &verdict {
+            PolicyVerdict::Deny { reason } => bail!("{}", reason),
+            PolicyVerdict::RequireApproval { .. } if !approved_override => return Ok(verdict),
+            _ => {}
+        }
+        let line_ending = if cfg!(target_os = "windows") { "\r\n" } else { "\n" };
+        self.write_raw(format!("{}{}", raw_command.trim(), line_ending).as_bytes())?;
+        Ok(verdict)
+    }
+
+    /// Sends raw bytes directly to interactive PTY stdin (e.g., interactive `y\n`, arrow keys, or `Ctrl+C` `\x03`).
+    pub fn write_raw(&self, bytes: &[u8]) -> Result<()> {
+        let mut w = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PTY writer lock poisoned"))?;
+        w.write_all(bytes)?;
+        w.flush()?;
+        Ok(())
+    }
+
+    /// Sends `Ctrl+C` (SIGINT / ETX `\x03`) to interrupt the foreground job without killing the persistent shell.
+    pub fn send_ctrl_c(&self) -> Result<()> {
+        self.write_raw(&[0x03])
+    }
+
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let r = rows.max(8);
+        let c = cols.max(40);
+        let _ = self.master.resize(PtySize {
+            rows: r,
+            cols: c,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        if let Ok(mut p) = self.parser.lock() {
+            p.set_size(r, c);
+        }
+    }
+
+    /// Extracts the current VT100 2D screen buffer as styled ANSI RGB spans for 60fps `egui` rendering.
+    pub fn snapshot_rows(&self) -> Vec<TerminalRowSnapshot> {
+        let Ok(p) = self.parser.lock() else {
+            return Vec::new();
+        };
+        extract_vt100_rows(p.screen())
+    }
+
+    pub fn terminate(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+impl Drop for PersistentPtySession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+pub fn extract_vt100_rows(screen: &vt100::Screen) -> Vec<TerminalRowSnapshot> {
+    let (rows, cols) = screen.size();
+    let mut out = Vec::with_capacity(rows as usize);
+
+    for r in 0..rows {
+        let mut spans: Vec<StyledSpan> = Vec::new();
+        let mut cur_text = String::new();
+        let mut cur_rgb = (212u8, 220u8, 232u8);
+
+        for c in 0..cols {
+            let (ch_str, rgb) = if let Some(cell) = screen.cell(r, c) {
+                let s = cell.contents();
+                let text = if s.is_empty() { " " } else { s };
+                (text, vt100_color_to_rgb(cell.fgcolor()))
+            } else {
+                (" ", (212, 220, 232))
+            };
+
+            if rgb != cur_rgb && !cur_text.is_empty() {
+                spans.push(StyledSpan {
+                    text: std::mem::take(&mut cur_text),
+                    fg_rgb: cur_rgb,
+                });
+                cur_rgb = rgb;
+            } else if cur_text.is_empty() {
+                cur_rgb = rgb;
+            }
+            cur_text.push_str(ch_str);
+        }
+
+        let trimmed = cur_text.trim_end().to_string();
+        if !trimmed.is_empty() {
+            spans.push(StyledSpan {
+                text: trimmed,
+                fg_rgb: cur_rgb,
+            });
+        }
+        out.push(TerminalRowSnapshot { spans });
+    }
+
+    // Trim trailing empty rows at bottom of screen buffer
+    while out.last().map(|r| r.spans.is_empty()).unwrap_or(false) && out.len() > 1 {
+        out.pop();
+    }
+    out
+}
+
+fn vt100_color_to_rgb(color: vt100::Color) -> (u8, u8, u8) {
+    match color {
+        vt100::Color::Default => (212, 220, 232),
+        vt100::Color::Rgb(r, g, b) => (r, g, b),
+        vt100::Color::Idx(idx) => match idx {
+            0 => (24, 28, 38),
+            1 => (248, 113, 113),  // Red
+            2 => (74, 222, 128),   // Green
+            3 => (251, 191, 36),   // Yellow
+            4 => (96, 165, 250),   // Blue
+            5 => (192, 132, 252),  // Magenta
+            6 => (56, 189, 248),   // Cyan
+            7 => (226, 232, 240),  // White
+            8 => (107, 116, 133),  // Bright Black
+            9 => (252, 165, 165),  // Bright Red
+            10 => (134, 239, 172), // Bright Green
+            11 => (253, 224, 71),  // Bright Yellow
+            12 => (147, 197, 253), // Bright Blue
+            13 => (216, 180, 254), // Bright Magenta
+            14 => (103, 232, 249), // Bright Cyan
+            _ => (248, 250, 252),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_vt100_ansi_color_escape_sequences() {
+        let mut parser = vt100::Parser::new(10, 60, 100);
+        parser.process(b"\x1b[32mPASS\x1b[0m cargo test");
+        let rows = extract_vt100_rows(parser.screen());
+        assert!(!rows.is_empty());
+        assert_eq!(rows[0].spans[0].text, "PASS");
+        assert_eq!(rows[0].spans[0].fg_rgb, (74, 222, 128));
+    }
+}

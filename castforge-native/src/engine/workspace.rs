@@ -6,6 +6,7 @@ use walkdir::WalkDir;
 
 const IGNORED_DIRS: &[&str] = &[
     ".git",
+    ".castforge",
     ".castforge-checkpoints",
     ".castforge-worktrees",
     "node_modules",
