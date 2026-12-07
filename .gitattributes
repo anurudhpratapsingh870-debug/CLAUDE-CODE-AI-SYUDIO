@@ -1,0 +1,5 @@
+*.ps1 linguist-vendored
+*.wxs linguist-vendored
+*.json linguist-vendored
+*.yml linguist-vendored
+*.md linguist-documentation
