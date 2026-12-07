@@ -66,6 +66,8 @@ import type { InlineEditProposal } from './components/InlineEditBar';
 import { AgentCanvasView } from './components/AgentCanvasView';
 import { ModelGatewayView } from './components/ModelGatewayView';
 import { SecurityGovernanceView } from './components/SecurityGovernanceView';
+import { CastforgeWorkbench } from './components/CastforgeWorkbench';
+import type { WorkbenchTheme } from './types/workbench';
 
 function nowTimeStamp(): string {
   return new Date().toLocaleTimeString('en-US', {
@@ -96,8 +98,25 @@ function loadStored<T>(key: string, fallback: T): T {
 }
 
 export default function App() {
-  // Land directly inside the Windows 11 Cursor + Tempest Monaco IDE workspace
+  // Default to the redesigned Castforge Claude Code + Codex Workbench (Light Alabaster + Warm Charcoal Dark),
+  // with a 1-click toggle to the full Monaco Code IDE workspace.
+  const [shellMode, setShellMode] = useState<'v3_mission_control' | 'code_ide'>('v3_mission_control');
+  const [workbenchTheme, setWorkbenchTheme] = useState<WorkbenchTheme>(() =>
+    loadStored<WorkbenchTheme>('castforge_workbench_theme_v1', 'light')
+  );
   const [activeView, setActiveView] = useState<ViewSection>('workspace');
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (workbenchTheme === 'dark' || shellMode === 'code_ide') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      window.localStorage.setItem('castforge_workbench_theme_v1', JSON.stringify(workbenchTheme));
+    } catch {}
+  }, [workbenchTheme, shellMode]);
   const [sidebarTab, setSidebarTab] = useState<ExplorerSidebarTab>('files');
   const [showSidebar, setShowSidebar] = useState(true);
   const [showBottomPanel, setShowBottomPanel] = useState(true);
@@ -1553,6 +1572,63 @@ export default function App() {
     }
   };
 
+  if (shellMode === 'v3_mission_control') {
+    return (
+      <>
+        <CastforgeWorkbench
+          theme={workbenchTheme}
+          projects={projects}
+          activeProject={activeProject}
+          models={models}
+          providerReadiness={
+            providerReadiness ?? {
+              gemini: geminiLiveConfigured,
+              anthropic: false,
+              openai: false,
+              deepseek: false,
+              qwen: false,
+              ollama: false,
+            }
+          }
+          diagnostics={diagnostics}
+          testResults={testResults}
+          terminalEntries={terminalEntries}
+          activeTerminalProcessId={activeTerminalProcessId}
+          agentTraceSteps={agentTraceSteps}
+          checkpoints={activeProject.checkpoints ?? []}
+          auditEvents={auditEvents}
+          isRunningMission={isRunningMission}
+          missionError={missionError}
+          onToggleTheme={() => setWorkbenchTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+          onSelectProject={(projectId) => handleSelectProject(projectId, false)}
+          onRunAutonomousMission={handleRunAutonomousMission}
+          onApproveRequest={handleApproveRequest}
+          onRejectRequest={handleRejectRequest}
+          onMergeWorktree={handleMergeWorktree}
+          onRunTerminalCommand={handleRunTerminalCommand}
+          onStopTerminalProcess={handleStopTerminalProcess}
+          onRunAllTests={handleRunAllTests}
+          onApplyHunkDecision={handleApplyHunkDecision}
+          onAcceptFileAll={handleAcceptFileAll}
+          onRevertFile={handleRevertFile}
+          onCreateCheckpoint={(lbl) => handleCreateCheckpoint(lbl, 'manual')}
+          onRestoreCheckpoint={handleRestoreCheckpoint}
+          onImportGitRepo={handleImportGitRepo}
+          onSwitchToFullIde={() => setShellMode('code_ide')}
+        />
+        <WindowsNativeStudioModal
+          open={nativeStudioOpen}
+          bridgeStatus={bridgeStatus}
+          pairingToken={bridgePairingToken}
+          isProbingBridge={isProbingBridge}
+          onClose={() => setNativeStudioOpen(false)}
+          onConnectBridge={handleConnectNativeBridge}
+          onDisconnectBridge={handleDisconnectNativeBridge}
+        />
+      </>
+    );
+  }
+
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0B0E14] text-[#E6E9EF]">
       {/* Windows 11 Desktop Title Bar & Menu Bar */}
@@ -1581,6 +1657,7 @@ export default function App() {
           setMissionFocusSignal((s) => s + 1);
         }}
         onStepOrchestrator={handleStepOrchestrator}
+        onSwitchToMissionControl={() => setShellMode('v3_mission_control')}
       />
 
       {/* IDE Frame: Far-Left Activity Bar + Active Main View */}

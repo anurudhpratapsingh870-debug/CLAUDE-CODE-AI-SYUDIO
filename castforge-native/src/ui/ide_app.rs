@@ -1545,11 +1545,12 @@ impl eframe::App for CastforgeNativeApp {
 
 fn apply_obsidian_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = egui::Color32::from_rgb(17, 21, 30);
-    visuals.panel_fill = egui::Color32::from_rgb(14, 17, 23);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(9, 12, 18);
+    visuals.window_fill = egui::Color32::from_rgb(25, 25, 24);
+    visuals.panel_fill = egui::Color32::from_rgb(20, 20, 19);
+    visuals.extreme_bg_color = egui::Color32::from_rgb(16, 16, 15);
     visuals.selection.bg_fill = egui::Color32::from_rgb(37, 99, 235);
-    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(22, 27, 38);
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(30, 38, 56);
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(34, 34, 32);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(47, 47, 44);
+    visuals.widgets.noninteractive.bg_stroke.color = egui::Color32::from_rgb(47, 47, 44);
     ctx.set_visuals(visuals);
 }

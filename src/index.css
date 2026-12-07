@@ -2,23 +2,47 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-display: "Fraunces", Georgia, Cambria, serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 :root {
+  color-scheme: light;
+  --cf-canvas: #F9F9F8;
+  --cf-sidebar: #F2F2F0;
+  --cf-surface: #FFFFFF;
+  --cf-surface-muted: #F5F5F2;
+  --cf-border: #E5E5E0;
+  --cf-text: #161615;
+  --cf-text-secondary: #5C5C57;
+  --cf-text-muted: #8A8A82;
+  --cf-scroll-thumb: #D4D4CE;
+  --cf-scroll-thumb-hover: #B8B8B0;
+}
+
+.dark {
   color-scheme: dark;
+  --cf-canvas: #191918;
+  --cf-sidebar: #141413;
+  --cf-surface: #222220;
+  --cf-surface-muted: #1D1D1B;
+  --cf-border: #2F2F2C;
+  --cf-text: #F2F2EE;
+  --cf-text-secondary: #A6A69E;
+  --cf-text-muted: #787870;
+  --cf-scroll-thumb: #353531;
+  --cf-scroll-thumb-hover: #494943;
 }
 
 body {
   font-family: var(--font-sans);
-  background-color: #0C0E12;
-  color: #E6E9EF;
+  background-color: var(--cf-canvas);
+  color: var(--cf-text);
   letter-spacing: 0.005em;
 }
 
-h1, h2, h3, h4, .font-display {
+.font-display {
   font-family: var(--font-display);
   text-wrap: balance;
 }
@@ -32,10 +56,9 @@ code, pre, .font-mono {
   font-variant-numeric: tabular-nums;
 }
 
-/* Precision thin scrollbars for IDE panels */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
@@ -43,12 +66,12 @@ code, pre, .font-mono {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #242A36;
-  border-radius: 4px;
+  background: var(--cf-scroll-thumb);
+  border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #333C4D;
+  background: var(--cf-scroll-thumb-hover);
 }
 
 @media (prefers-reduced-motion: reduce) {

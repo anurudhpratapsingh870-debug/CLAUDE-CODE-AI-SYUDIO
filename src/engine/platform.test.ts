@@ -265,4 +265,57 @@ test('real TypeScript compiler catches genuine TS2322 type errors and passes cle
   assert.throws(() => validatePublicGitRepoUrl('https://192.168.1.10/owner/repo'));
 });
 
+test('workbenchStore compiles inline diff comments into agent prompts and ranks BM25 search hits', async () => {
+  const {
+    buildSeedSessionThreads,
+    compileInlineCommentsToPrompt,
+    createNewSessionThread,
+    rankWorkbenchSearch,
+  } = await import('./workbenchStore');
+
+  const project = SEED_PROJECTS[0];
+  const seedThreads = buildSeedSessionThreads(project);
+  assert.ok(seedThreads.length >= 3);
+
+  const created = createNewSessionThread({
+    prompt: 'Add VIP30 discount guard and update checkout tests',
+    project,
+    modelId: 'gemini-4-hydrogen',
+    permissionMode: 'auto',
+    effort: 'high',
+  });
+  assert.equal(created.status, 'running');
+  assert.ok(created.worktreeBranch.startsWith('wt/'));
+  assert.equal(created.messages.length, 1);
+
+  const prompt = compileInlineCommentsToPrompt([
+    {
+      id: 'c1',
+      filePath: 'src/pricing.ts',
+      lineNumber: 24,
+      lineSnippet: 'TEAM25: { code: "TEAM25", percentOff: 25 }',
+      body: 'Cap maximum discount at 12000 cents instead of 15000.',
+      createdAt: '14:12',
+      resolved: false,
+    },
+    {
+      id: 'c2',
+      filePath: 'src/pricing.ts',
+      lineNumber: 30,
+      lineSnippet: 'return total;',
+      body: 'Already handled.',
+      createdAt: '14:13',
+      resolved: true,
+    },
+  ]);
+  assert.ok(prompt.includes('src/pricing.ts (line 24)'));
+  assert.ok(prompt.includes('12000 cents'));
+  assert.ok(!prompt.includes('Already handled'));
+
+  const hits = rankWorkbenchSearch('pricing coupon', seedThreads, project, []);
+  assert.ok(hits.length > 0);
+  assert.ok(hits.some((h) => h.title.includes('pricing')));
+});
+
+
 

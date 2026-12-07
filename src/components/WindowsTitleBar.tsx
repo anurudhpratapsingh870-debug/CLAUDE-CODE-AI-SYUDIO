@@ -28,6 +28,7 @@ interface WindowsTitleBarProps {
   onRunAllTests: () => void;
   onNewMission: () => void;
   onStepOrchestrator: () => void;
+  onSwitchToMissionControl?: () => void;
 }
 
 type MenuKey = 'file' | 'view' | 'agents' | 'terminal' | 'desktop';
@@ -50,6 +51,7 @@ export function WindowsTitleBar({
   onRunAllTests,
   onNewMission,
   onStepOrchestrator,
+  onSwitchToMissionControl,
 }: WindowsTitleBarProps) {
   const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
   const menuBarRef = useRef<HTMLDivElement | null>(null);
@@ -300,6 +302,20 @@ export function WindowsTitleBar({
               <PanelRight className="w-3.5 h-3.5" aria-hidden="true" />
             </button>
           </div>
+        )}
+
+        {onSwitchToMissionControl && (
+          <button
+            type="button"
+            onClick={onSwitchToMissionControl}
+            data-testid="switch-to-v3-mission-btn"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11.5px] font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded transition-colors"
+            title="Switch to Castforge v3 Mission Control (Claude Code & Codex Upgrade)"
+          >
+            <Cpu className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden lg:inline">v3 Mission Control</span>
+            <span className="lg:hidden">v3</span>
+          </button>
         )}
 
         <button
