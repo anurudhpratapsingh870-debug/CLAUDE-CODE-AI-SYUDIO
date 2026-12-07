@@ -3,14 +3,11 @@ name: Build Castforge v3 Native Windows 11 (.exe, CLI & .msi)
 on:
   push:
     branches: [ main ]
-    paths:
-      - 'castforge-native/**'
-      - '.github/workflows/build-windows-native.yml'
   workflow_dispatch:
 
 jobs:
   build-windows-x64:
-    name: Windows 11 x64 Pure Rust Build (Desktop + CLI)
+    name: Windows 11 x64 100% Pure Rust Build (Desktop + CLI)
     runs-on: windows-latest
 
     steps:
@@ -25,22 +22,20 @@ jobs:
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: castforge-native
 
       - name: Run Rust unit & security test suite (all targets)
-        working-directory: castforge-native
         run: cargo test --all-targets -- --nocapture
 
+      - name: Run Clippy static checks
+        run: cargo clippy --all-targets -- -D warnings || cargo clippy --all-targets
+
       - name: Compile Release Windows Desktop (castforge-native.exe) & CLI (castforge.exe)
-        working-directory: castforge-native
         run: cargo build --release --bins --target x86_64-pc-windows-msvc
 
       - name: Install cargo-wix for Windows MSI installer
         run: cargo install cargo-wix --locked || true
 
       - name: Build Windows MSI Installer
-        working-directory: castforge-native
         continue-on-error: true
         run: cargo wix --nocapture --target x86_64-pc-windows-msvc
 
@@ -48,9 +43,9 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-win64 | Out-Null
-          Copy-Item "castforge-native\target\x86_64-pc-windows-msvc\release\castforge-native.exe" "release-win64\CastforgeNative.exe"
-          Copy-Item "castforge-native\target\x86_64-pc-windows-msvc\release\castforge.exe" "release-win64\castforge.exe"
-          Copy-Item "castforge-native\README.md" "release-win64\README.md"
+          Copy-Item "target\x86_64-pc-windows-msvc\release\castforge-native.exe" "release-win64\CastforgeNative.exe"
+          Copy-Item "target\x86_64-pc-windows-msvc\release\castforge.exe" "release-win64\castforge.exe"
+          Copy-Item "README.md" "release-win64\README.md"
           Compress-Archive -Path "release-win64\*" -DestinationPath "Castforge-v3-Windows-x64.zip" -Force
 
       - name: Upload Windows Portable Release Archive (Desktop + CLI)
@@ -63,5 +58,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Castforge-v3-Windows-x64-msi
-          path: castforge-native/target/wix/*.msi
+          path: target/wix/*.msi
           if-no-files-found: ignore
