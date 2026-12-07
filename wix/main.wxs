@@ -34,19 +34,23 @@
               Id='CastforgeNativeExe'
               Name='castforge-native.exe'
               DiskId='1'
-              Source='target\x86_64-pc-windows-msvc\release\castforge-native.exe'
-              KeyPath='yes'/>
+              Source='target\x86_64-pc-windows-msvc\release\castforge-native.exe'/>
             <File
               Id='CastforgeCliExe'
               Name='castforge.exe'
               DiskId='1'
               Source='target\x86_64-pc-windows-msvc\release\castforge.exe'/>
+            <RemoveFolder
+              Id='RemoveApplicationFolder'
+              Directory='APPLICATIONFOLDER'
+              On='uninstall'/>
             <RegistryValue
               Root='HKCU'
               Key='Software\Castforge\Native'
               Name='installed'
               Type='integer'
-              Value='1'/>
+              Value='1'
+              KeyPath='yes'/>
           </Component>
         </Directory>
       </Directory>

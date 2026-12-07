@@ -895,7 +895,7 @@ impl CastforgeNativeApp {
             .frame(
                 egui::Frame::new()
                     .fill(p.canvas)
-                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
@@ -1004,7 +1004,7 @@ impl CastforgeNativeApp {
             .frame(
                 egui::Frame::new()
                     .fill(p.rail)
-                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
                     .inner_margin(egui::Margin::symmetric(12, 12)),
             )
             .show(ctx, |ui| {
@@ -1030,7 +1030,7 @@ impl CastforgeNativeApp {
                     egui::RichText::new("+  New session").color(p.ink).strong(),
                 )
                 .fill(p.surface)
-                .stroke(egui::Stroke::new(1.0, p.border))
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
                 .corner_radius(egui::CornerRadius::same(8))
                 .min_size(egui::vec2(ui.available_width(), 32.0));
                 if ui.add(new_btn).clicked() {
@@ -1202,7 +1202,7 @@ impl CastforgeNativeApp {
 
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.border))
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(egui::CornerRadius::same(14))
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
@@ -1451,7 +1451,7 @@ impl CastforgeNativeApp {
                             } else {
                                 egui::Frame::new()
                                     .fill(p.surface)
-                                    .stroke(egui::Stroke::new(1.0, p.border))
+                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
                                     .corner_radius(egui::CornerRadius::same(12))
                                     .inner_margin(egui::Margin::same(14))
                                     .show(ui, |ui| {
@@ -1538,7 +1538,7 @@ impl CastforgeNativeApp {
                                             for path in &msg.edited_paths {
                                                 egui::Frame::new()
                                                     .fill(p.surface_subtle)
-                                                    .stroke(egui::Stroke::new(1.0, p.border))
+                                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
                                                     .corner_radius(egui::CornerRadius::same(8))
                                                     .inner_margin(egui::Margin::symmetric(10, 6))
                                                     .show(ui, |ui| {
@@ -1585,7 +1585,7 @@ impl CastforgeNativeApp {
                         {
                             egui::Frame::new()
                                 .fill(p.surface)
-                                .stroke(egui::Stroke::new(1.0, p.accent))
+                                .stroke(egui::Stroke::new(1.0_f32, p.accent))
                                 .corner_radius(egui::CornerRadius::same(12))
                                 .inner_margin(egui::Margin::same(12))
                                 .show(ui, |ui| {
@@ -1622,7 +1622,7 @@ impl CastforgeNativeApp {
                         for (idx, item) in self.pending_approvals.iter().enumerate() {
                             egui::Frame::new()
                                 .fill(p.amber_bg)
-                                .stroke(egui::Stroke::new(1.0, p.amber_fg))
+                                .stroke(egui::Stroke::new(1.0_f32, p.amber_fg))
                                 .corner_radius(egui::CornerRadius::same(10))
                                 .inner_margin(egui::Margin::same(10))
                                 .show(ui, |ui| {
@@ -1728,7 +1728,7 @@ impl CastforgeNativeApp {
                         ui.add_space(18.0);
                         egui::Frame::new()
                             .fill(p.surface)
-                            .stroke(egui::Stroke::new(1.0, p.border))
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
                             .corner_radius(egui::CornerRadius::same(12))
                             .inner_margin(egui::Margin::same(14))
                             .show(ui, |ui| {
@@ -1813,7 +1813,7 @@ impl CastforgeNativeApp {
                         ui.add_space(16.0);
                         egui::Frame::new()
                             .fill(p.surface)
-                            .stroke(egui::Stroke::new(1.0, p.border))
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
                             .corner_radius(egui::CornerRadius::same(12))
                             .inner_margin(egui::Margin::same(14))
                             .show(ui, |ui| {
@@ -1904,7 +1904,7 @@ impl CastforgeNativeApp {
 
                         egui::Frame::new()
                             .fill(p.surface)
-                            .stroke(egui::Stroke::new(1.0, p.border))
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
                             .corner_radius(egui::CornerRadius::same(12))
                             .inner_margin(egui::Margin::same(14))
                             .show(ui, |ui| {
@@ -1970,7 +1970,7 @@ impl CastforgeNativeApp {
                             for (idx, item) in self.automations.iter_mut().enumerate() {
                                 egui::Frame::new()
                                     .fill(p.surface)
-                                    .stroke(egui::Stroke::new(1.0, p.border))
+                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
                                     .corner_radius(egui::CornerRadius::same(10))
                                     .inner_margin(egui::Margin::same(12))
                                     .show(ui, |ui| {
@@ -2154,7 +2154,7 @@ impl CastforgeNativeApp {
 
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.border))
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
@@ -2240,7 +2240,7 @@ impl CastforgeNativeApp {
                 for (idx, rule) in self.hooks.iter_mut().enumerate() {
                     egui::Frame::new()
                         .fill(p.surface)
-                        .stroke(egui::Stroke::new(1.0, p.border))
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
                         .corner_radius(egui::CornerRadius::same(10))
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
@@ -2311,7 +2311,7 @@ impl CastforgeNativeApp {
 
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.border))
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
@@ -2367,7 +2367,7 @@ impl CastforgeNativeApp {
                     for s in &self.mcp_statuses {
                         egui::Frame::new()
                             .fill(p.surface)
-                            .stroke(egui::Stroke::new(1.0, p.border))
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
                             .corner_radius(egui::CornerRadius::same(10))
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
@@ -2455,7 +2455,7 @@ impl CastforgeNativeApp {
                 for status in statuses {
                     egui::Frame::new()
                         .fill(p.surface)
-                        .stroke(egui::Stroke::new(1.0, p.border))
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
                         .corner_radius(egui::CornerRadius::same(10))
                         .inner_margin(egui::Margin::same(12))
                         .show(ui, |ui| {
@@ -2583,7 +2583,7 @@ impl CastforgeNativeApp {
             .frame(
                 egui::Frame::new()
                     .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
@@ -2721,7 +2721,7 @@ impl CastforgeNativeApp {
         if let Some((ref target_file, target_line)) = self.comment_target_line.clone() {
             egui::Frame::new()
                 .fill(p.surface_subtle)
-                .stroke(egui::Stroke::new(1.0, p.accent))
+                .stroke(egui::Stroke::new(1.0_f32, p.accent))
                 .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
@@ -2778,7 +2778,7 @@ impl CastforgeNativeApp {
                 for hunk in &hunks {
                     egui::Frame::new()
                         .fill(p.canvas)
-                        .stroke(egui::Stroke::new(1.0, p.border))
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
@@ -3121,7 +3121,7 @@ impl CastforgeNativeApp {
                     for cp in &self.checkpoints {
                         egui::Frame::new()
                             .fill(p.canvas)
-                            .stroke(egui::Stroke::new(1.0, p.border))
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
@@ -3350,7 +3350,7 @@ fn apply_workbench_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.panel_fill = p.canvas;
     visuals.extreme_bg_color = p.surface;
     visuals.selection.bg_fill = p.accent;
-    visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     visuals.widgets.inactive.bg_fill = p.surface_subtle;
     visuals.widgets.inactive.fg_stroke.color = p.ink;
     visuals.widgets.hovered.bg_fill = p.border;
