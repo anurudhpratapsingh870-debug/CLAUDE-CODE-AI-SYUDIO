@@ -1,0 +1,269 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use walkdir::WalkDir;
+
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    ".castforge-checkpoints",
+    ".castforge-worktrees",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".venv",
+    "__pycache__",
+];
+
+const MAX_INDEXED_FILES: usize = 400;
+const MAX_FILE_BYTES: u64 = 512 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFile {
+    pub relative_path: String,
+    pub language: String,
+    pub content: String,
+    pub original_content: String,
+    pub owner_agent: Option<String>,
+    pub worktree_branch: Option<String>,
+}
+
+impl WorkspaceFile {
+    pub fn is_modified(&self) -> bool {
+        self.content != self.original_content
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffRow {
+    pub kind: DiffKind,
+    pub line_number: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffKind {
+    Context,
+    Added,
+    Removed,
+}
+
+/// Opens the native Windows 11 IFileDialog folder picker using `rfd`.
+pub fn pick_local_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Open Workspace Folder in Castforge Native")
+        .pick_folder()
+}
+
+/// Resolves a user/agent-supplied relative path strictly inside `workspace_root`,
+/// preventing path traversal (`..`, absolute paths, drive prefixes, or symlink escapes).
+pub fn resolve_confined_path(workspace_root: &Path, relative_path: &str) -> Result<PathBuf> {
+    let canonical_root = fs::canonicalize(workspace_root)
+        .with_context(|| format!("Workspace root not accessible: {}", workspace_root.display()))?;
+
+    let cleaned = relative_path.trim().trim_start_matches(['/', '\\']);
+    if cleaned.is_empty() {
+        bail!("Relative file path cannot be empty.");
+    }
+
+    let rel = Path::new(cleaned);
+    for comp in rel.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("Path traversal blocked outside workspace: {}", relative_path);
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+
+    let candidate = canonical_root.join(rel);
+    if candidate.exists() {
+        let canonical_target = fs::canonicalize(&candidate)?;
+        if !canonical_target.starts_with(&canonical_root) {
+            bail!("Symlink escape blocked outside workspace: {}", relative_path);
+        }
+        return Ok(canonical_target);
+    }
+
+    if let Some(parent) = candidate.parent() {
+        if parent.exists() {
+            let canonical_parent = fs::canonicalize(parent)?;
+            if !canonical_parent.starts_with(&canonical_root) {
+                bail!("Target parent escapes workspace root: {}", relative_path);
+            }
+        }
+    }
+
+    Ok(candidate)
+}
+
+pub fn infer_language(path: &str) -> String {
+    let lower = path.to_lowercase();
+    if lower.ends_with(".rs") {
+        "rust".to_string()
+    } else if lower.ends_with(".ts") || lower.ends_with(".tsx") {
+        "typescript".to_string()
+    } else if lower.ends_with(".js") || lower.ends_with(".jsx") {
+        "javascript".to_string()
+    } else if lower.ends_with(".toml") {
+        "toml".to_string()
+    } else if lower.ends_with(".json") {
+        "json".to_string()
+    } else if lower.ends_with(".html") {
+        "html".to_string()
+    } else if lower.ends_with(".css") {
+        "css".to_string()
+    } else if lower.ends_with(".md") {
+        "markdown".to_string()
+    } else if lower.ends_with(".ps1") {
+        "powershell".to_string()
+    } else {
+        "text".to_string()
+    }
+}
+
+/// Scans a real directory on Windows/macOS/Linux disk into memory buffers for fast IDE editing.
+pub fn load_workspace_from_disk(workspace_root: &Path) -> Result<Vec<WorkspaceFile>> {
+    let canonical_root = fs::canonicalize(workspace_root)?;
+    let mut files = Vec::new();
+
+    for entry in WalkDir::new(&canonical_root)
+        .max_depth(6)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            if e.depth() > 0 && e.file_type().is_dir() {
+                return !IGNORED_DIRS.iter().any(|ignored| *ignored == name.as_ref());
+            }
+            true
+        })
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if files.len() >= MAX_INDEXED_FILES {
+            break;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        let rel = match entry.path().strip_prefix(&canonical_root) {
+            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+            Err(_) => continue,
+        };
+        // Never index .env or private key files into editor buffers
+        let lower_rel = rel.to_lowercase();
+        if lower_rel == ".env"
+            || lower_rel.ends_with("/.env")
+            || lower_rel.contains(".env.")
+            || lower_rel.ends_with(".pem")
+            || lower_rel.ends_with(".key")
+        {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(entry.path()) {
+            let language = infer_language(&rel);
+            files.push(WorkspaceFile {
+                relative_path: rel,
+                language,
+                original_content: content.clone(),
+                content,
+                owner_agent: None,
+                worktree_branch: None,
+            });
+        }
+    }
+
+    files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(files)
+}
+
+/// Persists a single file safely inside the workspace root.
+pub fn write_confined_file(
+    workspace_root: &Path,
+    relative_path: &str,
+    content: &str,
+) -> Result<PathBuf> {
+    let lower = relative_path.to_lowercase();
+    if lower == ".env" || lower.ends_with("/.env") || lower.ends_with(".pem") {
+        bail!("Security policy forbids modifying secret or credential files via agent write.");
+    }
+    let target = resolve_confined_path(workspace_root, relative_path)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&target, content)?;
+    Ok(target)
+}
+
+/// Computes a deterministic line-by-line diff between original and modified buffers.
+pub fn compute_simple_diff(original: &str, modified: &str) -> Vec<DiffRow> {
+    let old_lines: Vec<&str> = original.lines().collect();
+    let new_lines: Vec<&str> = modified.lines().collect();
+    let mut rows = Vec::new();
+    let max_len = old_lines.len().max(new_lines.len());
+
+    for i in 0..max_len {
+        match (old_lines.get(i), new_lines.get(i)) {
+            (Some(o), Some(n)) if o == n => rows.push(DiffRow {
+                kind: DiffKind::Context,
+                line_number: i + 1,
+                text: (*n).to_string(),
+            }),
+            (Some(o), Some(n)) => {
+                rows.push(DiffRow {
+                    kind: DiffKind::Removed,
+                    line_number: i + 1,
+                    text: (*o).to_string(),
+                });
+                rows.push(DiffRow {
+                    kind: DiffKind::Added,
+                    line_number: i + 1,
+                    text: (*n).to_string(),
+                });
+            }
+            (Some(o), None) => rows.push(DiffRow {
+                kind: DiffKind::Removed,
+                line_number: i + 1,
+                text: (*o).to_string(),
+            }),
+            (None, Some(n)) => rows.push(DiffRow {
+                kind: DiffKind::Added,
+                line_number: i + 1,
+                text: (*n).to_string(),
+            }),
+            (None, None) => {}
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_path_traversal_outside_workspace() {
+        let dir = std::env::temp_dir().join(format!("cf-ws-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(resolve_confined_path(&dir, "../Windows/System32/cmd.exe").is_err());
+        assert!(resolve_confined_path(&dir, "src/main.rs").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocks_secret_file_writes() {
+        let dir = std::env::temp_dir().join(format!("cf-ws-sec-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(write_confined_file(&dir, ".env", "API_KEY=123").is_err());
+        assert!(write_confined_file(&dir, "src/lib.rs", "pub fn ok() -> bool { true }").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

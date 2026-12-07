@@ -1,0 +1,36 @@
+[package]
+name = "castforge-native"
+version = "2.0.0"
+edition = "2021"
+description = "Castforge Native v2 — 100% Pure Rust GPU-Accelerated Autonomous Desktop IDE (Zero Web, Zero WebView2, Zero Electron)"
+authors = ["Castforge Engineering"]
+license = "Apache-2.0"
+
+[[bin]]
+name = "castforge-native"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+tokio = { version = "1.44", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rfd = "0.15"
+walkdir = "2.5"
+keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync-secret-service"] }
+tray-icon = "0.20"
+window-vibrancy = "0.6"
+raw-window-handle = "0.6"
+url = "2.5"
+uuid = { version = "1.15", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+anyhow = "1.0"
+thiserror = "2.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

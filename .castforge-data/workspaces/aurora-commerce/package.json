@@ -1,0 +1,13 @@
+{
+  "name": "aurora-commerce",
+  "version": "1.4.0",
+  "private": true,
+  "scripts": {
+    "test": "vitest run",
+    "build": "tsc && vite build"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "stripe": "^17.2.0"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Castforge",
+  "description": "Autonomous multi-agent software engineering platform with an integrated IDE, task graph orchestrator, model router, and sandbox governance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
