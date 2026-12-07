@@ -177,9 +177,14 @@ pub fn extract_vt100_rows(screen: &vt100::Screen) -> Vec<TerminalRowSnapshot> {
         let mut cur_rgb = (212u8, 220u8, 232u8);
 
         for c in 0..cols {
+            let cell_owned;
             let (ch_str, rgb) = if let Some(cell) = screen.cell(r, c) {
-                let s = cell.contents();
-                let text = if s.is_empty() { " " } else { s };
+                cell_owned = cell.contents();
+                let text = if cell_owned.is_empty() {
+                    " "
+                } else {
+                    cell_owned.as_str()
+                };
                 (text, vt100_color_to_rgb(cell.fgcolor()))
             } else {
                 (" ", (212, 220, 232))

@@ -199,7 +199,10 @@ pub fn save_sessions(workspace_root: &Path, sessions: &[SessionThread]) -> Resul
     let json = serde_json::to_string_pretty(&trimmed)?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json)?;
-    fs::rename(&tmp, &path)?;
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&path);
+        fs::rename(&tmp, &path)?;
+    }
     Ok(())
 }
 
@@ -219,7 +222,10 @@ pub fn save_automations(workspace_root: &Path, items: &[ScheduledAutomation]) ->
     let json = serde_json::to_string_pretty(items)?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json)?;
-    fs::rename(&tmp, &path)?;
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&path);
+        fs::rename(&tmp, &path)?;
+    }
     Ok(())
 }
 

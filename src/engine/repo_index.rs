@@ -69,7 +69,7 @@ impl LargeRepoIndex {
         let walker = WalkBuilder::new(&canonical_root)
             .hidden(false)
             .git_ignore(true)
-            .git_global(true)
+            .git_global(false)
             .git_exclude(true)
             .max_depth(Some(14))
             .filter_entry(|entry| {

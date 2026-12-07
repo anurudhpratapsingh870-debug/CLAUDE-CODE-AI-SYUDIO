@@ -108,8 +108,11 @@ pub fn save_agents_md(workspace_root: &Path, filename: &str, content: &str) -> R
     let tmp = workspace_root.join(format!(".{}.tmp", safe_name));
     fs::write(&tmp, content)
         .with_context(|| format!("Failed writing temporary {}", safe_name))?;
-    fs::rename(&tmp, &target)
-        .with_context(|| format!("Failed committing {}", safe_name))?;
+    if fs::rename(&tmp, &target).is_err() {
+        let _ = fs::remove_file(&target);
+        fs::rename(&tmp, &target)
+            .with_context(|| format!("Failed committing {}", safe_name))?;
+    }
     Ok(target)
 }
 
@@ -178,7 +181,10 @@ pub fn save_hooks_config(workspace_root: &Path, rules: &[LifecycleHookRule]) -> 
     let json = serde_json::to_string_pretty(rules)?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json)?;
-    fs::rename(&tmp, &path)?;
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&path);
+        fs::rename(&tmp, &path)?;
+    }
     Ok(())
 }
 

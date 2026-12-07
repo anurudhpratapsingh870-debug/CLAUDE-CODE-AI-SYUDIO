@@ -70,6 +70,7 @@ pub struct AutonomousMissionOutcome {
     pub plan_only: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_trace(
     tx: &mpsc::UnboundedSender<AgentTraceStep>,
     agent_name: &str,

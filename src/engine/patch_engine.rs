@@ -126,7 +126,7 @@ pub fn read_file_line_slice(
     let lines: Vec<&str> = content.split('\n').collect();
     let total = lines.len();
     let start_idx = start_line.saturating_sub(1).min(total);
-    let end_idx = (start_idx + max_lines.max(1).min(400)).min(total);
+    let end_idx = (start_idx + max_lines.clamp(1, 400)).min(total);
 
     let mut out = format!("FILE: {} (lines {}-{} of {})\n", path, start_idx + 1, end_idx, total);
     for (offset, line) in lines[start_idx..end_idx].iter().enumerate() {

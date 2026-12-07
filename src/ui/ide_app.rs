@@ -1799,10 +1799,11 @@ impl CastforgeNativeApp {
                                                     .small()
                                                     .color(p.ink_muted),
                                             );
-                                            if wt.branch != self.branch && wt.branch != "detached" {
-                                                if ui.button("Merge --no-ff").clicked() {
-                                                    merge_branch = Some(wt.branch.clone());
-                                                }
+                                            if wt.branch != self.branch
+                                                && wt.branch != "detached"
+                                                && ui.button("Merge --no-ff").clicked()
+                                            {
+                                                merge_branch = Some(wt.branch.clone());
                                             }
                                         });
                                     }
@@ -2971,16 +2972,17 @@ impl CastforgeNativeApp {
                     .font(egui::TextStyle::Monospace)
                     .hint_text("Type shell command (e.g., cargo test, git status)..."),
             );
-            if input_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                if !self.pty_history.is_empty() {
-                    let next = match self.pty_history_idx {
-                        None => self.pty_history.len() - 1,
-                        Some(0) => 0,
-                        Some(i) => i - 1,
-                    };
-                    self.pty_history_idx = Some(next);
-                    self.pty_command_input = self.pty_history[next].clone();
-                }
+            if input_resp.has_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::ArrowUp))
+                && !self.pty_history.is_empty()
+            {
+                let next = match self.pty_history_idx {
+                    None => self.pty_history.len() - 1,
+                    Some(0) => 0,
+                    Some(i) => i - 1,
+                };
+                self.pty_history_idx = Some(next);
+                self.pty_command_input = self.pty_history[next].clone();
             }
             let enter =
                 input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -3191,10 +3193,10 @@ impl CastforgeNativeApp {
 
                 ui.label(egui::RichText::new("Sessions").small().strong().color(p.ink_muted));
                 for s in self.sessions.iter().take(8) {
-                    if q.is_empty() || s.title.to_lowercase().contains(&q) {
-                        if ui.selectable_label(false, &s.title).clicked() {
-                            jump_thread = Some(s.id.clone());
-                        }
+                    if (q.is_empty() || s.title.to_lowercase().contains(&q))
+                        && ui.selectable_label(false, &s.title).clicked()
+                    {
+                        jump_thread = Some(s.id.clone());
                     }
                 }
 

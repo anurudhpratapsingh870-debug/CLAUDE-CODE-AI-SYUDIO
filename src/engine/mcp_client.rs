@@ -224,7 +224,7 @@ impl McpStdioClient {
                     continue;
                 };
                 if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
-                    return Ok(val);
+                    return Ok::<serde_json::Value, anyhow::Error>(val);
                 }
             }
         })
