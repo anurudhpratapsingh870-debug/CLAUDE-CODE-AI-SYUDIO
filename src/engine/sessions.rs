@@ -196,6 +196,50 @@ pub struct ScheduledAutomation {
     pub enabled: bool,
     pub last_run_at: Option<String>,
     pub last_status: String,
+    #[serde(default)]
+    pub last_run_epoch_secs: Option<i64>,
+}
+
+/// Parses human-readable schedule expressions ("every 15 minutes", "every 2 hours", "hourly", "daily", "nightly", "weekly").
+pub fn parse_schedule_interval_secs(schedule: &str) -> u64 {
+    let lower = schedule.trim().to_lowercase();
+    let nums: Vec<u64> = lower
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+
+    if lower.contains("minute") || lower.contains("min") {
+        let m = nums.first().copied().unwrap_or(15).max(1);
+        return m * 60;
+    }
+    if lower.contains("hour") {
+        let h = nums.first().copied().unwrap_or(1).max(1);
+        return h * 3600;
+    }
+    if lower.contains("weekly") || lower.contains("week") {
+        return 7 * 86_400;
+    }
+    if lower.contains("daily") || lower.contains("nightly") || lower.contains("morning") || lower.contains("day") {
+        return 86_400;
+    }
+    3600
+}
+
+/// Evaluates deterministically whether a scheduled automation should trigger now.
+pub fn is_automation_due(
+    auto: &ScheduledAutomation,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if !auto.enabled {
+        return false;
+    }
+    let interval_secs = parse_schedule_interval_secs(&auto.schedule) as i64;
+    let now_ts = now_utc.timestamp();
+    match auto.last_run_epoch_secs {
+        None => true,
+        Some(prev_ts) => now_ts.saturating_sub(prev_ts) >= interval_secs,
+    }
 }
 
 fn sessions_store_path(workspace_root: &Path) -> PathBuf {
@@ -405,5 +449,33 @@ mod tests {
         assert_eq!(loaded[0].title, "Fix auth retry");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_schedule_intervals_and_evaluates_due_automations() {
+        assert_eq!(parse_schedule_interval_secs("Every 15 minutes"), 900);
+        assert_eq!(parse_schedule_interval_secs("Every 2 hours"), 7200);
+        assert_eq!(parse_schedule_interval_secs("Daily morning 09:00"), 86_400);
+        assert_eq!(parse_schedule_interval_secs("Weekly dependency audit"), 7 * 86_400);
+
+        let now = Utc::now();
+        let mut auto = ScheduledAutomation {
+            id: "auto-1".into(),
+            name: "Security Check".into(),
+            schedule: "Every 30 minutes".into(),
+            prompt: "Audit auth".into(),
+            permission_mode: PermissionMode::Plan,
+            enabled: true,
+            last_run_at: None,
+            last_status: "Ready".into(),
+            last_run_epoch_secs: None,
+        };
+        assert!(is_automation_due(&auto, now));
+
+        auto.last_run_epoch_secs = Some(now.timestamp() - 300);
+        assert!(!is_automation_due(&auto, now));
+
+        auto.last_run_epoch_secs = Some(now.timestamp() - 2000);
+        assert!(is_automation_due(&auto, now));
     }
 }

@@ -72,12 +72,23 @@ pub enum StreamDelta {
     Reasoning(String),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub label: String,
+    pub mime_type: String,
+    pub base64_data: String,
+}
+
 /// Provider-neutral multi-turn conversation record that serializes faithfully
 /// into OpenAI/NVIDIA `role:"tool"`, Anthropic `tool_use`/`tool_result`, and
-/// Gemini `functionCall`/`functionResponse` wire formats.
+/// Gemini `functionCall`/`functionResponse` wire formats (with optional multimodal images).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ConversationTurn {
     UserText(String),
+    UserWithImages {
+        text: String,
+        images: Vec<ImageAttachment>,
+    },
     AssistantTurn {
         text: String,
         tool_calls: Vec<NativeToolCall>,
@@ -93,6 +104,10 @@ pub struct NativeTurnResponse {
     pub tool_calls: Vec<NativeToolCall>,
     pub usage: TokenUsage,
     pub model_used: String,
+}
+
+pub fn route_has_credentials(route: &ModelRoute) -> bool {
+    route.provider == ProviderId::OllamaUrl || resolve_secret_for_http(route.provider).is_some()
 }
 
 pub fn estimated_context_window(model: &str) -> u64 {
@@ -401,8 +416,9 @@ pub fn parse_cloud_models_json(
     routes
 }
 
-/// Queries live `/v1/models` catalogs for configured cloud API keys (NVIDIA NIM, OpenAI, DeepSeek)
-/// so deprecated slugs never strand the user with HTTP 410 errors.
+/// Queries live `/models` catalogs for ALL configured cloud API keys
+/// (NVIDIA NIM, OpenAI, DeepSeek, Anthropic, Google Gemini)
+/// so deprecated slugs never strand the user with HTTP 404/410 errors.
 pub async fn discover_live_cloud_models() -> Vec<ModelRoute> {
     let mut found = Vec::new();
     let client = match reqwest::Client::builder()
@@ -428,6 +444,71 @@ pub async fn discover_live_cloud_models() -> Vec<ModelRoute> {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<serde_json::Value>().await {
                     found.extend(parse_cloud_models_json(&val, prov, limit));
+                }
+            }
+        }
+    }
+
+    // Anthropic live `/v1/models`
+    if let Some(key) = resolve_secret_for_http(ProviderId::Anthropic) {
+        if let Ok(resp) = client
+            .get("https://api.anthropic.com/v1/models")
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    found.extend(parse_cloud_models_json(&val, ProviderId::Anthropic, 12));
+                }
+            }
+        }
+    }
+
+    // Google Gemini live `/v1beta/models`
+    if let Some(key) = resolve_secret_for_http(ProviderId::Gemini) {
+        if let Ok(resp) = client
+            .get("https://generativelanguage.googleapis.com/v1beta/models")
+            .header("x-goog-api-key", key)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(arr) = val["models"].as_array() {
+                        for m in arr.iter().take(20) {
+                            let raw_name = m["name"].as_str().unwrap_or("");
+                            let slug = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+                            let supports_gen = m["supportedGenerationMethods"]
+                                .as_array()
+                                .map(|methods| {
+                                    methods
+                                        .iter()
+                                        .any(|v| v.as_str() == Some("generateContent"))
+                                })
+                                .unwrap_or(true);
+                            if supports_gen
+                                && !slug.is_empty()
+                                && is_chat_coding_cloud_model(slug)
+                            {
+                                let display = m["displayName"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(slug);
+                                found.push(ModelRoute {
+                                    id: format!("cloud-gemini-{}", slug),
+                                    display_name: format!("Google Gemini ({})", display),
+                                    provider: ProviderId::Gemini,
+                                    model_slug: slug.to_string(),
+                                    role_specialty: "Live discovered from Gemini /v1beta/models"
+                                        .to_string(),
+                                    supports_prompt_cache: true,
+                                    custom_endpoint: None,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -721,6 +802,21 @@ fn serialize_gemini_contents(conversation: &[ConversationTurn]) -> Vec<serde_jso
                     "parts": [{ "text": text }]
                 }));
             }
+            ConversationTurn::UserWithImages { text, images } => {
+                let mut parts = vec![serde_json::json!({ "text": text })];
+                for img in images {
+                    parts.push(serde_json::json!({
+                        "inlineData": {
+                            "mimeType": img.mime_type,
+                            "data": img.base64_data
+                        }
+                    }));
+                }
+                contents.push(serde_json::json!({
+                    "role": "user",
+                    "parts": parts
+                }));
+            }
             ConversationTurn::AssistantTurn { text, tool_calls } => {
                 let mut parts = Vec::new();
                 if !text.trim().is_empty() {
@@ -777,6 +873,29 @@ fn serialize_anthropic_messages(conversation: &[ConversationTurn]) -> Vec<serde_
                 messages.push(serde_json::json!({
                     "role": "user",
                     "content": text
+                }));
+            }
+            ConversationTurn::UserWithImages { text, images } => {
+                let mut blocks: Vec<serde_json::Value> = images
+                    .iter()
+                    .map(|img| {
+                        serde_json::json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": img.mime_type,
+                                "data": img.base64_data
+                            }
+                        })
+                    })
+                    .collect();
+                blocks.push(serde_json::json!({
+                    "type": "text",
+                    "text": text
+                }));
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": blocks
                 }));
             }
             ConversationTurn::AssistantTurn { text, tool_calls } => {
@@ -839,6 +958,21 @@ fn serialize_openai_messages(
                 messages.push(serde_json::json!({
                     "role": "user",
                     "content": text
+                }));
+            }
+            ConversationTurn::UserWithImages { text, images } => {
+                let mut content = vec![serde_json::json!({ "type": "text", "text": text })];
+                for img in images {
+                    content.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", img.mime_type, img.base64_data)
+                        }
+                    }));
+                }
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": content
                 }));
             }
             ConversationTurn::AssistantTurn { text, tool_calls } => {
@@ -1677,6 +1811,10 @@ async fn call_ollama_tools_stream(
     })
 }
 
+fn is_transient_json_status(code: u16) -> bool {
+    code == 429 || (500..=599).contains(&code)
+}
+
 async fn call_gemini_json(model: &str, system: &str, prompt: &str) -> Result<(String, TokenUsage)> {
     let api_key = resolve_secret_for_http(ProviderId::Gemini)
         .context("Google Gemini API key not found in Credential Vault.")?;
@@ -1693,44 +1831,66 @@ async fn call_gemini_json(model: &str, system: &str, prompt: &str) -> Result<(St
         "contents": [{ "parts": [{ "text": prompt }] }],
         "generationConfig": { "responseMimeType": "application/json" }
     });
-    let resp = client
-        .post(url)
-        .header("x-goog-api-key", api_key)
-        .json(&body)
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        bail!(
-            "Gemini API error ({}): {}",
-            resp.status(),
-            resp.text().await.unwrap_or_default()
-        );
-    }
-    let json: serde_json::Value = resp.json().await?;
-    let in_tok = json["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(0);
-    let out_tok = json["usageMetadata"]["candidatesTokenCount"].as_u64().unwrap_or(0);
-    let text = json["candidates"][0]["content"]["parts"]
-        .as_array()
-        .and_then(|parts| {
-            parts.iter().find_map(|p| {
-                if p["thought"].as_bool() == Some(true) {
-                    None
-                } else {
-                    p["text"].as_str()
+
+    let mut last_err = String::new();
+    for attempt in 0..3u8 {
+        match client
+            .post(&url)
+            .header("x-goog-api-key", &api_key)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    let json: serde_json::Value = resp.json().await?;
+                    let in_tok = json["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(0);
+                    let out_tok = json["usageMetadata"]["candidatesTokenCount"].as_u64().unwrap_or(0);
+                    let text = json["candidates"][0]["content"]["parts"]
+                        .as_array()
+                        .and_then(|parts| {
+                            parts.iter().find_map(|p| {
+                                if p["thought"].as_bool() == Some(true) {
+                                    None
+                                } else {
+                                    p["text"].as_str()
+                                }
+                            })
+                        })
+                        .unwrap_or("{}")
+                        .to_string();
+                    return Ok((
+                        text,
+                        TokenUsage {
+                            input_tokens: in_tok,
+                            cached_input_tokens: 0,
+                            output_tokens: out_tok,
+                            estimated_cost_usd: estimate_cost_usd(model, in_tok, 0, out_tok),
+                        },
+                    ));
                 }
-            })
-        })
-        .unwrap_or("{}")
-        .to_string();
-    Ok((
-        text,
-        TokenUsage {
-            input_tokens: in_tok,
-            cached_input_tokens: 0,
-            output_tokens: out_tok,
-            estimated_cost_usd: estimate_cost_usd(model, in_tok, 0, out_tok),
-        },
-    ))
+                let code = status.as_u16();
+                let err_txt = resp.text().await.unwrap_or_default();
+                if is_transient_json_status(code) && attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                bail!(
+                    "{}",
+                    classify_provider_error(code, "Google Gemini", model, &err_txt)
+                );
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+            }
+        }
+    }
+    bail!("Gemini JSON request failed after retries: {}", last_err)
 }
 
 async fn call_anthropic_json(
@@ -1754,35 +1914,57 @@ async fn call_anthropic_json(
         }],
         "messages": [{ "role": "user", "content": prompt }]
     });
-    let resp = client
-        .post("https://api.anthropic.com/v1/messages")
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
-        .header("anthropic-beta", "prompt-caching-2024-07-31")
-        .json(&body)
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        bail!(
-            "Anthropic API error ({}): {}",
-            resp.status(),
-            resp.text().await.unwrap_or_default()
-        );
+
+    let mut last_err = String::new();
+    for attempt in 0..3u8 {
+        match client
+            .post("https://api.anthropic.com/v1/messages")
+            .header("x-api-key", &api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("anthropic-beta", "prompt-caching-2024-07-31")
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    let json: serde_json::Value = resp.json().await?;
+                    let in_tok = json["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                    let cached = json["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                    let out_tok = json["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                    let text = json["content"][0]["text"].as_str().unwrap_or("{}").to_string();
+                    return Ok((
+                        text,
+                        TokenUsage {
+                            input_tokens: in_tok + cached,
+                            cached_input_tokens: cached,
+                            output_tokens: out_tok,
+                            estimated_cost_usd: estimate_cost_usd(model, in_tok + cached, cached, out_tok),
+                        },
+                    ));
+                }
+                let code = status.as_u16();
+                let err_txt = resp.text().await.unwrap_or_default();
+                if (is_transient_json_status(code) || code == 529) && attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                bail!(
+                    "{}",
+                    classify_provider_error(code, "Anthropic", model, &err_txt)
+                );
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+            }
+        }
     }
-    let json: serde_json::Value = resp.json().await?;
-    let in_tok = json["usage"]["input_tokens"].as_u64().unwrap_or(0);
-    let cached = json["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    let out_tok = json["usage"]["output_tokens"].as_u64().unwrap_or(0);
-    let text = json["content"][0]["text"].as_str().unwrap_or("{}").to_string();
-    Ok((
-        text,
-        TokenUsage {
-            input_tokens: in_tok + cached,
-            cached_input_tokens: cached,
-            output_tokens: out_tok,
-            estimated_cost_usd: estimate_cost_usd(model, in_tok + cached, cached, out_tok),
-        },
-    ))
+    bail!("Anthropic JSON request failed after retries: {}", last_err)
 }
 
 async fn call_openai_json(
@@ -1818,36 +2000,61 @@ async fn call_openai_json(
     if matches!(provider, ProviderId::OpenAi | ProviderId::DeepSeek) {
         body["response_format"] = serde_json::json!({ "type": "json_object" });
     }
-    let resp = client
-        .post(endpoint)
-        .bearer_auth(api_key)
-        .json(&body)
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        bail!(
-            "{} API error ({}): {}",
-            provider.display_name(),
-            resp.status(),
-            resp.text().await.unwrap_or_default()
-        );
+
+    let mut last_err = String::new();
+    for attempt in 0..3u8 {
+        match client
+            .post(endpoint)
+            .bearer_auth(&api_key)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    let json: serde_json::Value = resp.json().await?;
+                    let in_tok = json["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+                    let out_tok = json["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+                    let raw = json["choices"][0]["message"]["content"]
+                        .as_str()
+                        .unwrap_or("{}");
+                    let text = strip_think_tags(raw);
+                    return Ok((
+                        text,
+                        TokenUsage {
+                            input_tokens: in_tok,
+                            cached_input_tokens: 0,
+                            output_tokens: out_tok,
+                            estimated_cost_usd: estimate_cost_usd(model, in_tok, 0, out_tok),
+                        },
+                    ));
+                }
+                let code = status.as_u16();
+                let err_txt = resp.text().await.unwrap_or_default();
+                if is_transient_json_status(code) && attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                bail!(
+                    "{}",
+                    classify_provider_error(code, provider.display_name(), model, &err_txt)
+                );
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+            }
+        }
     }
-    let json: serde_json::Value = resp.json().await?;
-    let in_tok = json["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-    let out_tok = json["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-    let raw = json["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("{}");
-    let text = strip_think_tags(raw);
-    Ok((
-        text,
-        TokenUsage {
-            input_tokens: in_tok,
-            cached_input_tokens: 0,
-            output_tokens: out_tok,
-            estimated_cost_usd: estimate_cost_usd(model, in_tok, 0, out_tok),
-        },
-    ))
+    bail!(
+        "{} JSON request failed after retries: {}",
+        provider.display_name(),
+        last_err
+    )
 }
 
 async fn call_ollama_json(model: &str, system: &str, prompt: &str) -> Result<(String, TokenUsage)> {

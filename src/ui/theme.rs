@@ -74,8 +74,12 @@ impl ThemePalette {
     }
 }
 
-/// Loads crisp native OS system fonts (Windows Segoe UI + Cascadia Mono / Consolas, with Linux/macOS fallbacks)
-/// before egui's bundled fonts so Unicode glyphs, UI typography, and monospace code/diffs render cleanly.
+pub fn bold_font_id(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("bold".into()))
+}
+
+/// Loads crisp native OS system fonts (Windows Segoe UI / Bold + Cascadia Mono / Consolas, with Linux/macOS fallbacks)
+/// before egui's bundled fonts so Unicode glyphs, UI typography, bold headings, and monospace code/diffs render cleanly.
 pub fn install_system_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
@@ -94,6 +98,23 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         &[
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ]
+    };
+
+    let bold_candidates: &[&str] = if cfg!(target_os = "windows") {
+        &[
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[
+            "/System/Library/Fonts/SFNS-Bold.ttf",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         ]
     };
 
@@ -127,11 +148,29 @@ pub fn install_system_fonts(ctx: &egui::Context) {
     }
     if !prop_names.is_empty() {
         if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            for (i, name) in prop_names.into_iter().enumerate() {
-                list.insert(i, name);
+            for (i, name) in prop_names.iter().enumerate() {
+                list.insert(i, name.clone());
             }
         }
     }
+
+    let mut bold_names = Vec::new();
+    for (idx, path) in bold_candidates.iter().enumerate() {
+        if let Ok(bytes) = std::fs::read(path) {
+            let key = format!("sys_bold_{}", idx);
+            fonts
+                .font_data
+                .insert(key.clone(), Arc::new(egui::FontData::from_owned(bytes)));
+            bold_names.push(key);
+        }
+    }
+    let mut bold_family = bold_names;
+    if let Some(prop_list) = fonts.families.get(&egui::FontFamily::Proportional) {
+        bold_family.extend(prop_list.iter().cloned());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("bold".into()), bold_family);
 
     let mut mono_names = Vec::new();
     for (idx, path) in monospace_candidates.iter().enumerate() {

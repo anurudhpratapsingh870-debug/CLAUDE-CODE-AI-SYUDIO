@@ -42,6 +42,8 @@ pub struct WorkspaceCheckpoint {
     pub created_at: String,
     pub file_count: usize,
     pub files: Vec<CheckpointFileSnapshot>,
+    #[serde(default)]
+    pub tracks_full_tree: bool,
 }
 
 fn checkpoint_store_path(workspace_root: &Path) -> PathBuf {
@@ -81,11 +83,20 @@ pub fn create_checkpoint(
     trigger: CheckpointTrigger,
     files: &[WorkspaceFile],
 ) -> Result<(WorkspaceCheckpoint, Vec<WorkspaceCheckpoint>)> {
-    let snapshots: Vec<CheckpointFileSnapshot> = files
-        .iter()
-        .map(|f| CheckpointFileSnapshot {
-            relative_path: f.relative_path.clone(),
-            content: f.content.clone(),
+    // Capture full disk tree if `files` is empty or potentially incomplete, overlaying unsaved UI buffers
+    let mut map: std::collections::BTreeMap<String, String> = load_workspace_from_disk(workspace_root)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| (f.relative_path, f.content))
+        .collect();
+    for f in files {
+        map.insert(f.relative_path.clone(), f.content.clone());
+    }
+    let snapshots: Vec<CheckpointFileSnapshot> = map
+        .into_iter()
+        .map(|(relative_path, content)| CheckpointFileSnapshot {
+            relative_path,
+            content,
         })
         .collect();
 
@@ -100,6 +111,7 @@ pub fn create_checkpoint(
         created_at: Utc::now().format("%H:%M:%S UTC").to_string(),
         file_count: snapshots.len(),
         files: snapshots,
+        tracks_full_tree: true,
     };
 
     let mut timeline = load_checkpoints(workspace_root);
@@ -110,11 +122,31 @@ pub fn create_checkpoint(
     Ok((checkpoint, timeline))
 }
 
-/// Restores every file in a checkpoint back to the confined workspace root and reloads disk buffers.
+/// Restores every file in a checkpoint back to the confined workspace root and removes files created after the snapshot.
 pub fn restore_checkpoint(
     workspace_root: &Path,
     checkpoint: &WorkspaceCheckpoint,
 ) -> Result<Vec<WorkspaceFile>> {
+    if checkpoint.tracks_full_tree {
+        let snap_paths: std::collections::HashSet<&str> = checkpoint
+            .files
+            .iter()
+            .map(|f| f.relative_path.as_str())
+            .collect();
+        if let Ok(current_disk) = load_workspace_from_disk(workspace_root) {
+            for cur in current_disk {
+                if !snap_paths.contains(cur.relative_path.as_str()) {
+                    if let Ok(abs) = crate::engine::workspace::resolve_confined_path(
+                        workspace_root,
+                        &cur.relative_path,
+                    ) {
+                        let _ = fs::remove_file(abs);
+                    }
+                }
+            }
+        }
+    }
+
     for snap in &checkpoint.files {
         write_confined_file(workspace_root, &snap.relative_path, &snap.content)
             .with_context(|| format!("Failed restoring checkpoint file {}", snap.relative_path))?;

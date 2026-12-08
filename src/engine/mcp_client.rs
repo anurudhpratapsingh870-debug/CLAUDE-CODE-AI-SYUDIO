@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -50,15 +51,47 @@ pub struct McpServerStatus {
     pub last_error: Option<String>,
 }
 
+fn expand_env_placeholders(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            let var_name = after[..end].trim();
+            if let Ok(val) = std::env::var(var_name) {
+                out.push_str(&val);
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Active stdio JSON-RPC 2.0 connection to an external MCP server (Claude Code / Cursor compatible).
 pub struct McpStdioClient {
     pub server_name: String,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr_tail: Arc<StdMutex<Vec<String>>>,
 }
 
 impl McpStdioClient {
+    fn format_stderr_tail(&self) -> String {
+        if let Ok(guard) = self.stderr_tail.lock() {
+            if !guard.is_empty() {
+                return format!(" | stderr: {}", guard.join(" ; "));
+            }
+        }
+        String::new()
+    }
+
     /// Launches an MCP server subprocess securely using discrete args (no shell interpolation)
     /// and completes the MCP `initialize` + `notifications/initialized` handshake.
     pub async fn connect(
@@ -73,7 +106,8 @@ impl McpStdioClient {
             .current_dir(workspace_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .env_remove("GEMINI_API_KEY")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("OPENAI_API_KEY")
@@ -82,7 +116,7 @@ impl McpStdioClient {
             .env_remove("NVIDIA_API_KEY");
 
         for (k, v) in &cfg.env {
-            cmd.env(k, v);
+            cmd.env(k, expand_env_placeholders(v));
         }
 
         #[cfg(target_os = "windows")]
@@ -102,12 +136,31 @@ impl McpStdioClient {
             .stdout
             .take()
             .context("MCP server stdout unavailable")?;
+        let stderr_tail = Arc::new(StdMutex::new(Vec::<String>::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail_ref = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        if let Ok(mut guard) = tail_ref.lock() {
+                            if guard.len() >= 15 {
+                                guard.remove(0);
+                            }
+                            guard.push(trimmed.chars().take(180).collect());
+                        }
+                    }
+                }
+            });
+        }
 
         let mut client = Self {
             server_name: server_name.to_string(),
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            stderr_tail,
         };
 
         // MCP JSON-RPC 2.0 initialize handshake
@@ -208,6 +261,7 @@ impl McpStdioClient {
         self.stdin.write_all(payload.as_bytes()).await?;
         self.stdin.flush().await?;
 
+        let stderr_note = self.stderr_tail.clone();
         // Read lines until matching response id arrives (skipping server log notifications)
         let response = tokio::time::timeout(Duration::from_secs(15), async {
             let mut line = String::new();
@@ -215,7 +269,13 @@ impl McpStdioClient {
                 line.clear();
                 let n = self.stdout.read_line(&mut line).await?;
                 if n == 0 {
-                    bail!("MCP server '{}' closed stdout unexpectedly.", self.server_name);
+                    let tail = stderr_note
+                        .lock()
+                        .ok()
+                        .filter(|g| !g.is_empty())
+                        .map(|g| format!(" | stderr: {}", g.join(" ; ")))
+                        .unwrap_or_default();
+                    bail!("MCP server '{}' closed stdout unexpectedly.{}", self.server_name, tail);
                 }
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -230,7 +290,14 @@ impl McpStdioClient {
             }
         })
         .await
-        .with_context(|| format!("MCP request '{}' timed out on '{}'", method, self.server_name))??;
+        .with_context(|| {
+            format!(
+                "MCP request '{}' timed out on '{}'{}",
+                method,
+                self.server_name,
+                self.format_stderr_tail()
+            )
+        })??;
 
         if let Some(err) = response.get("error") {
             bail!("MCP error from '{}': {}", self.server_name, err);
@@ -251,6 +318,10 @@ pub fn validate_mcp_command(command: &str) -> Result<()> {
         || trimmed.contains("&&")
         || trimmed.contains('|')
         || trimmed.contains('`')
+        || trimmed.contains("$(")
+        || trimmed.contains('&')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
     {
         bail!("Unsafe MCP command rejected: {}", command);
     }
@@ -302,7 +373,8 @@ pub async fn shutdown_all_pooled_mcp_clients() {
     }
 }
 
-/// Discovers tools across all enabled MCP servers configured in the workspace and warms the connection pool.
+/// Discovers tools across all enabled MCP servers configured in the workspace and warms the connection pool
+/// without holding `MCP_POOL` across slow async I/O.
 pub async fn probe_all_mcp_servers(workspace_root: &Path) -> Vec<McpServerStatus> {
     let cfg = load_mcp_config(workspace_root);
     let mut statuses = Vec::new();
@@ -318,9 +390,11 @@ pub async fn probe_all_mcp_servers(workspace_root: &Path) -> Vec<McpServerStatus
             continue;
         }
         let key = pool_key(workspace_root, &name);
-        let mut pool_guard = mcp_pool().lock().await;
-        if let Some(existing) = pool_guard.get_mut(&key) {
+        // Take existing client out of pool BEFORE awaiting `list_tools()` so other callers don't block
+        let existing_client = { mcp_pool().lock().await.remove(&key) };
+        if let Some(mut existing) = existing_client {
             if let Ok(tools) = existing.list_tools().await {
+                mcp_pool().lock().await.insert(key, existing);
                 statuses.push(McpServerStatus {
                     name,
                     command: server.command,
@@ -330,11 +404,8 @@ pub async fn probe_all_mcp_servers(workspace_root: &Path) -> Vec<McpServerStatus
                 });
                 continue;
             }
-            if let Some(stale) = pool_guard.remove(&key) {
-                stale.shutdown().await;
-            }
+            existing.shutdown().await;
         }
-        drop(pool_guard);
 
         match McpStdioClient::connect(&name, &server, workspace_root).await {
             Ok(mut client) => {
@@ -376,7 +447,7 @@ pub async fn probe_all_mcp_servers(workspace_root: &Path) -> Vec<McpServerStatus
 }
 
 /// Executes a single MCP tool call on a named configured server (`server_name`, `tool_name`),
-/// reusing a persistent stdio connection from `MCP_POOL` and automatically reconnecting on pipe break.
+/// reusing a persistent stdio connection without holding the global pool mutex across I/O.
 pub async fn invoke_workspace_mcp_tool(
     workspace_root: &Path,
     server_name: &str,
@@ -389,14 +460,15 @@ pub async fn invoke_workspace_mcp_tool(
     };
     let key = pool_key(workspace_root, server_name);
 
-    {
-        let mut pool_guard = mcp_pool().lock().await;
-        if let Some(client) = pool_guard.get_mut(&key) {
-            if let Ok(out) = client.call_tool(tool_name, arguments.clone()).await {
+    let pooled_client = { mcp_pool().lock().await.remove(&key) };
+    if let Some(mut client) = pooled_client {
+        match client.call_tool(tool_name, arguments.clone()).await {
+            Ok(out) => {
+                mcp_pool().lock().await.insert(key, client);
                 return Ok(out);
             }
-            if let Some(stale) = pool_guard.remove(&key) {
-                stale.shutdown().await;
+            Err(_) => {
+                client.shutdown().await;
             }
         }
     }
@@ -431,5 +503,16 @@ mod tests {
         assert_eq!(parsed.mcp_servers["github"].command, "npx");
         assert!(validate_mcp_command("npx").is_ok());
         assert!(validate_mcp_command("npx; rm -rf /").is_err());
+        assert!(validate_mcp_command("$(whoami)").is_err());
+    }
+
+    #[test]
+    fn expands_env_placeholders_cleanly() {
+        std::env::set_var("CASTFORGE_MCP_TEST_VAR", "tok_abc123");
+        assert_eq!(
+            expand_env_placeholders("Bearer ${CASTFORGE_MCP_TEST_VAR}"),
+            "Bearer tok_abc123"
+        );
+        std::env::remove_var("CASTFORGE_MCP_TEST_VAR");
     }
 }

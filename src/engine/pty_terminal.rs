@@ -3,6 +3,7 @@ use anyhow::{bail, Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -10,6 +11,7 @@ use std::thread;
 pub struct StyledSpan {
     pub text: String,
     pub fg_rgb: (u8, u8, u8),
+    pub bg_rgb: Option<(u8, u8, u8)>,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +26,7 @@ pub struct PersistentPtySession {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     parser: Arc<Mutex<vt100::Parser>>,
+    output_seq: Arc<AtomicU64>,
     shell_label: String,
 }
 
@@ -77,6 +80,8 @@ impl PersistentPtySession {
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows.max(8), cols.max(40), 2000)));
         let parser_clone = Arc::clone(&parser);
+        let output_seq = Arc::new(AtomicU64::new(1));
+        let seq_clone = Arc::clone(&output_seq);
 
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -87,6 +92,7 @@ impl PersistentPtySession {
                         if let Ok(mut p) = parser_clone.lock() {
                             p.process(&buf[..n]);
                         }
+                        seq_clone.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(_) => break,
                 }
@@ -98,6 +104,7 @@ impl PersistentPtySession {
             writer: Arc::new(Mutex::new(writer)),
             child,
             parser,
+            output_seq,
             shell_label: shell_label.to_string(),
         })
     }
@@ -127,7 +134,19 @@ impl PersistentPtySession {
             .map_err(|_| anyhow::anyhow!("PTY writer lock poisoned"))?;
         w.write_all(bytes)?;
         w.flush()?;
+        self.output_seq.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    pub fn output_sequence(&self) -> u64 {
+        self.output_seq.load(Ordering::Relaxed)
+    }
+
+    pub fn cursor_position(&self) -> (u16, u16) {
+        let Ok(p) = self.parser.lock() else {
+            return (0, 0);
+        };
+        p.screen().cursor_position()
     }
 
     /// Sends `Ctrl+C` (SIGINT / ETX `\x03`) to interrupt the foreground job without killing the persistent shell.
@@ -149,7 +168,7 @@ impl PersistentPtySession {
         }
     }
 
-    /// Extracts the current VT100 2D screen buffer as styled ANSI RGB spans for 60fps `egui` rendering.
+    /// Extracts the current VT100 2D screen buffer as styled ANSI RGB spans for `egui` rendering.
     pub fn snapshot_rows(&self) -> Vec<TerminalRowSnapshot> {
         let Ok(p) = self.parser.lock() else {
             return Vec::new();
@@ -175,39 +194,58 @@ pub fn extract_vt100_rows(screen: &vt100::Screen) -> Vec<TerminalRowSnapshot> {
     for r in 0..rows {
         let mut spans: Vec<StyledSpan> = Vec::new();
         let mut cur_text = String::new();
-        let mut cur_rgb = (212u8, 220u8, 232u8);
+        let mut cur_fg = (212u8, 220u8, 232u8);
+        let mut cur_bg: Option<(u8, u8, u8)> = None;
 
         for c in 0..cols {
             let cell_owned;
-            let (ch_str, rgb) = if let Some(cell) = screen.cell(r, c) {
+            let (ch_str, fg, bg) = if let Some(cell) = screen.cell(r, c) {
                 cell_owned = cell.contents();
                 let text = if cell_owned.is_empty() {
                     " "
                 } else {
                     cell_owned.as_str()
                 };
-                (text, vt100_color_to_rgb(cell.fgcolor()))
+                let mut fg = vt100_color_to_rgb(cell.fgcolor());
+                let mut bg = match cell.bgcolor() {
+                    vt100::Color::Default => None,
+                    other => Some(vt100_color_to_rgb(other)),
+                };
+                if cell.inverse() {
+                    let prev_fg = fg;
+                    fg = bg.unwrap_or((16, 17, 20));
+                    bg = Some(prev_fg);
+                }
+                (text, fg, bg)
             } else {
-                (" ", (212, 220, 232))
+                (" ", (212, 220, 232), None)
             };
 
-            if rgb != cur_rgb && !cur_text.is_empty() {
+            if (fg != cur_fg || bg != cur_bg) && !cur_text.is_empty() {
                 spans.push(StyledSpan {
                     text: std::mem::take(&mut cur_text),
-                    fg_rgb: cur_rgb,
+                    fg_rgb: cur_fg,
+                    bg_rgb: cur_bg,
                 });
-                cur_rgb = rgb;
+                cur_fg = fg;
+                cur_bg = bg;
             } else if cur_text.is_empty() {
-                cur_rgb = rgb;
+                cur_fg = fg;
+                cur_bg = bg;
             }
             cur_text.push_str(ch_str);
         }
 
-        let trimmed = cur_text.trim_end().to_string();
+        let trimmed = if cur_bg.is_some() {
+            cur_text
+        } else {
+            cur_text.trim_end().to_string()
+        };
         if !trimmed.is_empty() {
             spans.push(StyledSpan {
                 text: trimmed,
-                fg_rgb: cur_rgb,
+                fg_rgb: cur_fg,
+                bg_rgb: cur_bg,
             });
         }
         out.push(TerminalRowSnapshot { spans });

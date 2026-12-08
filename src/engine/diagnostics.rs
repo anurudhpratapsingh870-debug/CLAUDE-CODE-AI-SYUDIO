@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiagnosticSeverity {
@@ -38,6 +40,273 @@ fn configure_hidden_window(cmd: &mut Command) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = cmd;
+    }
+}
+
+fn configure_async_hidden_window(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
+async fn run_async_diag_cmd(
+    workspace_root: &Path,
+    program: &str,
+    args: &[&str],
+    timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<(bool, String), String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .current_dir(workspace_root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("DEEPSEEK_API_KEY")
+        .env_remove("QWEN_API_KEY")
+        .env_remove("NVIDIA_API_KEY");
+    configure_async_hidden_window(&mut cmd);
+
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    let wait_fut = child.wait_with_output();
+    tokio::pin!(wait_fut);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(10));
+
+    loop {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err("Cancelled by user.".to_string());
+        }
+        tokio::select! {
+            res = &mut wait_fut => {
+                let out = res.map_err(|e| e.to_string())?;
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return Ok((out.status.success(), combined));
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(format!("{} timed out after {}s.", program, timeout_secs));
+            }
+            _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+        }
+    }
+}
+
+/// Non-blocking async compiler diagnostics check with timeout & cancellation (`kill_on_drop`).
+pub async fn run_workspace_diagnostics_async(
+    workspace_root: &Path,
+    cancel: Option<&AtomicBool>,
+) -> DiagnosticsReport {
+    if workspace_root.join("Cargo.toml").exists() {
+        return match run_async_diag_cmd(
+            workspace_root,
+            "cargo",
+            &["check", "--message-format=short", "--color=never"],
+            75,
+            cancel,
+        )
+        .await
+        {
+            Ok((ok, combined)) => {
+                let diagnostics = parse_rustc_short_output(&combined);
+                let error_count = diagnostics
+                    .iter()
+                    .filter(|d| d.severity == DiagnosticSeverity::Error)
+                    .count();
+                let warning_count = diagnostics
+                    .iter()
+                    .filter(|d| d.severity == DiagnosticSeverity::Warning)
+                    .count();
+                let raw_summary = if ok && error_count == 0 {
+                    format!("cargo check passed ({} warning(s)).", warning_count)
+                } else {
+                    format!(
+                        "cargo check reported {} error(s) and {} warning(s).",
+                        error_count, warning_count
+                    )
+                };
+                DiagnosticsReport {
+                    tool_used: "cargo check".to_string(),
+                    error_count,
+                    warning_count,
+                    diagnostics,
+                    raw_summary,
+                }
+            }
+            Err(err) => DiagnosticsReport {
+                tool_used: "cargo check".to_string(),
+                error_count: 0,
+                warning_count: 0,
+                diagnostics: Vec::new(),
+                raw_summary: format!("cargo check skipped: {}", err),
+            },
+        };
+    }
+    if workspace_root.join("tsconfig.json").exists() {
+        let local_bin = if cfg!(target_os = "windows") {
+            workspace_root.join("node_modules/.bin/tsc.cmd")
+        } else {
+            workspace_root.join("node_modules/.bin/tsc")
+        };
+        let program = if local_bin.exists() {
+            local_bin.to_string_lossy().to_string()
+        } else if cfg!(target_os = "windows") {
+            "tsc.cmd".to_string()
+        } else {
+            "tsc".to_string()
+        };
+        return match run_async_diag_cmd(
+            workspace_root,
+            &program,
+            &["--noEmit", "--pretty", "false"],
+            60,
+            cancel,
+        )
+        .await
+        {
+            Ok((ok, combined)) => {
+                let diagnostics = parse_tsc_output(&combined);
+                let error_count = diagnostics
+                    .iter()
+                    .filter(|d| d.severity == DiagnosticSeverity::Error)
+                    .count();
+                let warning_count = diagnostics
+                    .iter()
+                    .filter(|d| d.severity == DiagnosticSeverity::Warning)
+                    .count();
+                DiagnosticsReport {
+                    tool_used: "tsc --noEmit".to_string(),
+                    error_count,
+                    warning_count,
+                    diagnostics,
+                    raw_summary: if ok && error_count == 0 {
+                        "tsc --noEmit passed with 0 errors.".to_string()
+                    } else {
+                        format!("tsc reported {} error(s).", error_count)
+                    },
+                }
+            }
+            Err(err) => DiagnosticsReport {
+                tool_used: "tsc --noEmit".to_string(),
+                error_count: 0,
+                warning_count: 0,
+                diagnostics: Vec::new(),
+                raw_summary: format!("TypeScript compiler unavailable: {}", err),
+            },
+        };
+    }
+    if workspace_root.join("go.mod").exists() {
+        return match run_async_diag_cmd(workspace_root, "go", &["vet", "./..."], 60, cancel).await
+        {
+            Ok((ok, combined)) => {
+                let diagnostics = parse_go_vet_output(&combined);
+                let error_count = diagnostics.len();
+                DiagnosticsReport {
+                    tool_used: "go vet".to_string(),
+                    error_count,
+                    warning_count: 0,
+                    diagnostics,
+                    raw_summary: if ok {
+                        "go vet passed.".to_string()
+                    } else {
+                        format!("go vet reported {} issue(s).", error_count)
+                    },
+                }
+            }
+            Err(err) => DiagnosticsReport {
+                tool_used: "go vet".to_string(),
+                error_count: 0,
+                warning_count: 0,
+                diagnostics: Vec::new(),
+                raw_summary: format!("go toolchain unavailable: {}", err),
+            },
+        };
+    }
+    if workspace_root.join("pyproject.toml").exists()
+        || workspace_root.join("requirements.txt").exists()
+        || workspace_root.join("pytest.ini").exists()
+        || workspace_root.join("setup.py").exists()
+    {
+        if let Ok((ok, combined)) = run_async_diag_cmd(
+            workspace_root,
+            "ruff",
+            &["check", "--output-format=concise", "."],
+            45,
+            cancel,
+        )
+        .await
+        {
+            let diagnostics = parse_python_output(&combined);
+            let error_count = diagnostics.len();
+            return DiagnosticsReport {
+                tool_used: "ruff check".to_string(),
+                error_count,
+                warning_count: 0,
+                diagnostics,
+                raw_summary: if ok && error_count == 0 {
+                    "ruff check passed with 0 errors.".to_string()
+                } else {
+                    format!("ruff check reported {} error(s).", error_count)
+                },
+            };
+        }
+        return match run_async_diag_cmd(
+            workspace_root,
+            "python3",
+            &["-m", "compileall", "-q", "."],
+            45,
+            cancel,
+        )
+        .await
+        {
+            Ok((ok, combined)) => {
+                let diagnostics = parse_python_output(&combined);
+                let error_count = if ok {
+                    diagnostics.len()
+                } else {
+                    diagnostics.len().max(1)
+                };
+                DiagnosticsReport {
+                    tool_used: "python3 -m compileall".to_string(),
+                    error_count,
+                    warning_count: 0,
+                    diagnostics,
+                    raw_summary: if ok && error_count == 0 {
+                        "python3 -m compileall passed.".to_string()
+                    } else {
+                        format!("python3 syntax check reported {} error(s).", error_count)
+                    },
+                }
+            }
+            Err(err) => DiagnosticsReport {
+                tool_used: "python3".to_string(),
+                error_count: 0,
+                warning_count: 0,
+                diagnostics: Vec::new(),
+                raw_summary: format!("Python toolchain unavailable: {}", err),
+            },
+        };
+    }
+
+    DiagnosticsReport {
+        tool_used: "auto-detect".to_string(),
+        error_count: 0,
+        warning_count: 0,
+        diagnostics: Vec::new(),
+        raw_summary:
+            "No Cargo.toml, tsconfig.json, go.mod, or pyproject.toml/requirements.txt detected in workspace root."
+                .to_string(),
     }
 }
 

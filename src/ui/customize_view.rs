@@ -1,6 +1,6 @@
 use super::ide_app::{render_centered_column, CastforgeNativeApp, CustomizeTab};
 use super::theme::ThemePalette;
-use crate::engine::audit::{load_recent_audit_events, RiskTier};
+use crate::engine::audit::{audit_log_path, load_recent_audit_events, RiskTier};
 use crate::engine::credentials::{
     clear_secret, inspect_encrypted_vault_summary, inspect_vault_status,
     lock_session_memory_secrets, save_secrets_to_encrypted_git_vault, store_secret,
@@ -322,7 +322,7 @@ impl CastforgeNativeApp {
                             .hint_text("-y @modelcontextprotocol/server-github"),
                     );
                     if ui
-                        .add_enabled(self.workspace_root.is_some(), egui::Button::new("+ Add MCP"))
+                        .add_enabled(self.workspace_root.is_some(), egui::Button::new("Save MCP"))
                         .clicked()
                         && !self.new_mcp_name.trim().is_empty()
                     {
@@ -341,53 +341,160 @@ impl CastforgeNativeApp {
                                     enabled: true,
                                 },
                             );
-                            let _ = save_mcp_config(&root, &cfg);
-                            self.trigger_mcp_probe();
+                            match save_mcp_config(&root, &cfg) {
+                                Ok(_) => {
+                                    self.app_notice = Some((
+                                        format!(
+                                            "Saved MCP server '{}' to .castforge/mcp.json.",
+                                            self.new_mcp_name.trim()
+                                        ),
+                                        false,
+                                    ));
+                                    self.trigger_mcp_probe();
+                                }
+                                Err(e) => {
+                                    self.app_notice = Some((
+                                        format!("Failed saving MCP config: {}", e),
+                                        true,
+                                    ));
+                                }
+                            }
                         }
                     }
                 });
             });
 
         ui.add_space(10.0);
-        if self.mcp_statuses.is_empty() {
+        if let Some(root) = self.workspace_root.clone() {
+            let mut cfg = load_mcp_config(&root);
+            let mut cfg_changed = false;
+            let mut toggle_target: Option<(String, bool)> = None;
+            let mut delete_target: Option<String> = None;
+            let mut edit_target: Option<(String, String, String)> = None;
+
+            if cfg.mcp_servers.is_empty() {
+                ui.label(
+                    egui::RichText::new("No MCP servers configured yet.")
+                        .small()
+                        .color(p.ink_muted),
+                );
+            } else {
+                let mut names: Vec<String> = cfg.mcp_servers.keys().cloned().collect();
+                names.sort();
+                for srv_name in names {
+                    let Some(srv_cfg) = cfg.mcp_servers.get(&srv_name).cloned() else {
+                        continue;
+                    };
+                    let live = self.mcp_statuses.iter().find(|s| s.name == srv_name);
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                let mut en = srv_cfg.enabled;
+                                if ui.checkbox(&mut en, "").changed() {
+                                    toggle_target = Some((srv_name.clone(), en));
+                                }
+                                ui.label(egui::RichText::new(&srv_name).strong().color(p.ink));
+                                let (status_text, status_col) = if !srv_cfg.enabled {
+                                    ("Disabled".to_string(), p.ink_muted)
+                                } else if let Some(s) = live {
+                                    if s.connected {
+                                        (
+                                            format!("Connected · {} tools", s.tools.len()),
+                                            p.green_fg,
+                                        )
+                                    } else {
+                                        (
+                                            s.last_error
+                                                .clone()
+                                                .unwrap_or_else(|| "Offline".to_string()),
+                                            p.red_fg,
+                                        )
+                                    }
+                                } else {
+                                    ("Not probed yet".to_string(), p.ink_muted)
+                                };
+                                ui.label(
+                                    egui::RichText::new(status_text)
+                                        .small()
+                                        .color(status_col),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Delete").clicked() {
+                                            delete_target = Some(srv_name.clone());
+                                        }
+                                        if ui.small_button("Edit").clicked() {
+                                            edit_target = Some((
+                                                srv_name.clone(),
+                                                srv_cfg.command.clone(),
+                                                srv_cfg.args.join(" "),
+                                            ));
+                                        }
+                                    },
+                                );
+                            });
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} {}",
+                                    srv_cfg.command,
+                                    srv_cfg.args.join(" ")
+                                ))
+                                .small()
+                                .monospace()
+                                .color(p.ink_muted),
+                            );
+                            if let Some(s) = live {
+                                for t in &s.tools {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "  • {} — {}",
+                                            t.name, t.description
+                                        ))
+                                        .small()
+                                        .color(p.ink_muted),
+                                    );
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+            }
+
+            if let Some((name, en)) = toggle_target {
+                if let Some(entry) = cfg.mcp_servers.get_mut(&name) {
+                    entry.enabled = en;
+                    cfg_changed = true;
+                }
+            }
+            if let Some(name) = delete_target {
+                cfg.mcp_servers.remove(&name);
+                cfg_changed = true;
+            }
+            if let Some((name, cmd, args)) = edit_target {
+                self.new_mcp_name = name;
+                self.new_mcp_cmd = cmd;
+                self.new_mcp_args = args;
+            }
+            if cfg_changed {
+                match save_mcp_config(&root, &cfg) {
+                    Ok(_) => self.trigger_mcp_probe(),
+                    Err(e) => {
+                        self.app_notice = Some((format!("MCP save failed: {}", e), true));
+                    }
+                }
+            }
+        } else {
             ui.label(
-                egui::RichText::new("No MCP servers configured yet.")
+                egui::RichText::new("Open a workspace folder to configure MCP servers.")
                     .small()
                     .color(p.ink_muted),
             );
-        } else {
-            for s in &self.mcp_statuses {
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new(&s.name).strong().color(p.ink));
-                            ui.label(
-                                egui::RichText::new(if s.connected {
-                                    format!("Connected · {} tools", s.tools.len())
-                                } else {
-                                    s.last_error
-                                        .clone()
-                                        .unwrap_or_else(|| "Offline".to_string())
-                                })
-                                .small()
-                                .color(if s.connected { p.green_fg } else { p.red_fg }),
-                            );
-                        });
-                        for t in &s.tools {
-                            ui.label(
-                                egui::RichText::new(format!("  • {} — {}", t.name, t.description))
-                                    .small()
-                                    .color(p.ink_muted),
-                            );
-                        }
-                    });
-                ui.add_space(6.0);
-            }
         }
 
         ui.add_space(10.0);
@@ -861,19 +968,93 @@ impl CastforgeNativeApp {
                 .clicked()
             {
                 if let Some(root) = &self.workspace_root {
-                    self.audit_events = load_recent_audit_events(root, 80);
+                    self.audit_events = load_recent_audit_events(root, 120);
+                }
+            }
+            if ui
+                .add_enabled(!self.audit_events.is_empty(), egui::Button::new("Export JSONL"))
+                .clicked()
+            {
+                let payload: String = self
+                    .audit_events
+                    .iter()
+                    .filter_map(|e| serde_json::to_string(e).ok())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(dest) = rfd::FileDialog::new()
+                    .set_file_name("castforge-audit.jsonl")
+                    .save_file()
+                {
+                    match std::fs::write(&dest, payload) {
+                        Ok(_) => {
+                            self.app_notice = Some((
+                                format!("Exported audit log to {}", dest.display()),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            self.app_notice = Some((format!("Export failed: {}", e), true));
+                        }
+                    }
+                }
+            }
+            if ui
+                .add_enabled(
+                    self.workspace_root.is_some() && !self.audit_events.is_empty(),
+                    egui::Button::new("Clear Log"),
+                )
+                .clicked()
+            {
+                if let Some(root) = &self.workspace_root {
+                    let path = audit_log_path(root);
+                    if let Err(e) = std::fs::write(&path, "") {
+                        self.app_notice = Some((format!("Failed clearing log: {}", e), true));
+                    } else {
+                        self.audit_events.clear();
+                        self.app_notice = Some(("Cleared .castforge/audit.jsonl.".to_string(), false));
+                    }
                 }
             }
         });
         ui.add_space(6.0);
-        if self.audit_events.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Risk Filter:").small().color(p.ink_muted));
+            ui.selectable_value(&mut self.audit_risk_filter, None, "All");
+            ui.selectable_value(
+                &mut self.audit_risk_filter,
+                Some(RiskTier::Blocked),
+                "Blocked",
+            );
+            ui.selectable_value(
+                &mut self.audit_risk_filter,
+                Some(RiskTier::ExternalSideEffect),
+                "External",
+            );
+            ui.selectable_value(
+                &mut self.audit_risk_filter,
+                Some(RiskTier::WorkspaceWrite),
+                "Writes",
+            );
+            ui.selectable_value(
+                &mut self.audit_risk_filter,
+                Some(RiskTier::ReadOnly),
+                "ReadOnly",
+            );
+        });
+        ui.add_space(6.0);
+        let filtered: Vec<_> = self
+            .audit_events
+            .iter()
+            .filter(|ev| self.audit_risk_filter.map(|rf| ev.risk == rf).unwrap_or(true))
+            .collect();
+        if filtered.is_empty() {
             ui.label(
-                egui::RichText::new("No security events logged yet.")
+                egui::RichText::new("No matching security events logged.")
                     .small()
                     .color(p.ink_muted),
             );
         } else {
-            for ev in &self.audit_events {
+            for ev in filtered {
                 let color = match ev.risk {
                     RiskTier::Blocked => p.red_fg,
                     RiskTier::ExternalSideEffect => p.amber_fg,

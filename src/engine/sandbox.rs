@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command as AsyncCommand;
 use tokio::sync::{mpsc, oneshot};
@@ -57,8 +59,47 @@ impl RunningProcessHandle {
     }
 }
 
+/// Quote-aware shell argument splitter preserving double/single quoted substrings and spaces inside paths.
+pub fn split_shell_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+            }
+            '\\' if in_double => {
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' {
+                        cur.push(chars.next().unwrap());
+                        continue;
+                    }
+                }
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
 /// Evaluates deterministic security policy before executing any command on the host OS.
-/// Credential inspection is permanently hard-locked to Deny.
+/// Credential file/env inspection is permanently hard-locked to Deny without false-positiving on code tests.
 pub fn evaluate_command_policy(raw_command: &str) -> PolicyVerdict {
     let trimmed = raw_command.trim();
     if trimmed.is_empty() {
@@ -67,22 +108,24 @@ pub fn evaluate_command_policy(raw_command: &str) -> PolicyVerdict {
         };
     }
 
+    let tokens = split_shell_args(trimmed);
     let lower = trimmed.to_lowercase();
 
     // Hard-locked invariant: never expose secrets, .env files, SSH keys, or host environment dumps
-    let forbidden_patterns = [
-        ".env",
-        "id_rsa",
-        "id_ed25519",
-        "credentials",
+    let hard_line_patterns = [
         "get-childitem env:",
         "ls env:",
+        "dir env:",
+        "$env:",
         "printenv",
         "cmdkey",
-        "secrets",
-        "api_key",
+        ".aws/credentials",
+        ".castforge-vault",
+        "secrets.json",
+        "secrets.yaml",
+        "credentials.json",
     ];
-    for pat in forbidden_patterns {
+    for pat in hard_line_patterns {
         if lower.contains(pat) {
             return PolicyVerdict::Deny {
                 reason: format!(
@@ -93,11 +136,37 @@ pub fn evaluate_command_policy(raw_command: &str) -> PolicyVerdict {
         }
     }
 
+    // Token-level inspection avoids blocking benign commands like `cargo test credentials`
+    for tok in &tokens {
+        let t = tok
+            .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'))
+            .to_lowercase();
+        if t == ".env"
+            || t.ends_with("/.env")
+            || t.ends_with("\\.env")
+            || t.contains(".env.")
+            || t.ends_with(".pem")
+            || t.ends_with(".key")
+            || t.contains("id_rsa")
+            || t.contains("id_ed25519")
+            || t == "env" && tokens.len() == 1
+            || t == "set" && tokens.len() == 1
+        {
+            return PolicyVerdict::Deny {
+                reason: format!(
+                    "Blocked by credential isolation policy: sensitive target '{}' is restricted.",
+                    tok
+                ),
+            };
+        }
+    }
+
     // Block raw command chaining injection tokens
     if trimmed.contains("&&")
         || trimmed.contains("||")
         || trimmed.contains(';')
         || trimmed.contains('`')
+        || trimmed.contains("$(")
     {
         return PolicyVerdict::RequireApproval {
             operation: "chained_shell_execution".to_string(),
@@ -106,9 +175,8 @@ pub fn evaluate_command_policy(raw_command: &str) -> PolicyVerdict {
         };
     }
 
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    let bin = tokens.first().copied().unwrap_or("").to_lowercase();
-    let sub = tokens.get(1).copied().unwrap_or("").to_lowercase();
+    let bin = tokens.first().map(|s| s.to_lowercase()).unwrap_or_default();
+    let sub = tokens.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
 
     // Destructive filesystem commands -> RequireApproval
     if matches!(
@@ -134,7 +202,9 @@ pub fn evaluate_command_policy(raw_command: &str) -> PolicyVerdict {
     }
 
     // Production deployment -> RequireApproval
-    if lower.contains("deploy") || (bin == "git" && sub == "push") {
+    if (bin == "git" && sub == "push")
+        || tokens.iter().any(|t| t.eq_ignore_ascii_case("deploy"))
+    {
         return PolicyVerdict::RequireApproval {
             operation: "deploy_production".to_string(),
             reason: "Pushing remote branches or deploying requires explicit approval.".to_string(),
@@ -146,13 +216,19 @@ pub fn evaluate_command_policy(raw_command: &str) -> PolicyVerdict {
         "git",
         "cargo",
         "rustc",
+        "rustfmt",
+        "clippy-driver",
         "npm",
         "npx",
         "node",
         "tsx",
+        "tsc",
         "go",
         "python",
+        "python3",
         "pytest",
+        "ruff",
+        "rg",
         "dir",
         "ls",
         "pwd",
@@ -232,7 +308,7 @@ pub fn execute_workspace_command(
         _ => {}
     }
 
-    let tokens: Vec<&str> = raw_command.split_whitespace().collect();
+    let tokens = split_shell_args(raw_command);
     if tokens.is_empty() {
         return CommandExecResult {
             ok: false,
@@ -245,7 +321,7 @@ pub fn execute_workspace_command(
 
     let mut cmd = match backend {
         ShellBackend::DirectTool => {
-            let mut c = Command::new(tokens[0]);
+            let mut c = Command::new(&tokens[0]);
             if tokens.len() > 1 {
                 c.args(&tokens[1..]);
             }
@@ -306,6 +382,173 @@ pub fn execute_workspace_command(
     }
 }
 
+/// Non-blocking async command execution with timeout & instant cancellation (`kill_on_drop`)
+/// so Tokio worker threads never stall on slow builds or hung tests.
+pub async fn execute_workspace_command_async(
+    workspace_root: &Path,
+    raw_command: &str,
+    backend: ShellBackend,
+    approved_override: bool,
+    timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+) -> CommandExecResult {
+    let verdict = evaluate_command_policy(raw_command);
+    match &verdict {
+        PolicyVerdict::Deny { reason } => {
+            return CommandExecResult {
+                ok: false,
+                exit_code: 126,
+                stdout: Vec::new(),
+                stderr: vec![reason.clone()],
+                verdict,
+            };
+        }
+        PolicyVerdict::RequireApproval { reason, .. } if !approved_override => {
+            return CommandExecResult {
+                ok: false,
+                exit_code: 125,
+                stdout: Vec::new(),
+                stderr: vec![reason.clone()],
+                verdict,
+            };
+        }
+        _ => {}
+    }
+
+    let tokens = split_shell_args(raw_command);
+    if tokens.is_empty() {
+        return CommandExecResult {
+            ok: false,
+            exit_code: 1,
+            stdout: Vec::new(),
+            stderr: vec!["Empty command.".to_string()],
+            verdict,
+        };
+    }
+
+    let mut cmd = match backend {
+        ShellBackend::DirectTool => {
+            let mut c = AsyncCommand::new(&tokens[0]);
+            if tokens.len() > 1 {
+                c.args(&tokens[1..]);
+            }
+            c
+        }
+        ShellBackend::PowerShell => {
+            let shell = if cfg!(target_os = "windows") {
+                "powershell.exe"
+            } else {
+                "pwsh"
+            };
+            let mut c = AsyncCommand::new(shell);
+            c.args(["-NoProfile", "-NonInteractive", "-Command", raw_command]);
+            c
+        }
+        ShellBackend::Wsl => {
+            let mut c = AsyncCommand::new("wsl.exe");
+            c.arg("--exec");
+            c.args(&tokens);
+            c
+        }
+    };
+
+    cmd.current_dir(workspace_root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("DEEPSEEK_API_KEY")
+        .env_remove("QWEN_API_KEY")
+        .env_remove("NVIDIA_API_KEY");
+    configure_async_hidden_window(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return CommandExecResult {
+                ok: false,
+                exit_code: -1,
+                stdout: Vec::new(),
+                stderr: vec![format!("Failed launching process: {}", err)],
+                verdict,
+            };
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_task = tokio::spawn(async move {
+        let mut lines = Vec::new();
+        if let Some(s) = stdout_pipe {
+            let mut reader = BufReader::new(s).lines();
+            while let Ok(Some(l)) = reader.next_line().await {
+                if lines.len() < 400 {
+                    lines.push(l);
+                }
+            }
+        }
+        lines
+    });
+    let err_task = tokio::spawn(async move {
+        let mut lines = Vec::new();
+        if let Some(s) = stderr_pipe {
+            let mut reader = BufReader::new(s).lines();
+            while let Ok(Some(l)) = reader.next_line().await {
+                if lines.len() < 400 {
+                    lines.push(l);
+                }
+            }
+        }
+        lines
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(5));
+    let mut killed_reason: Option<String> = None;
+    let status = loop {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            let _ = child.kill().await;
+            killed_reason = Some("Command terminated because mission was cancelled.".to_string());
+            break None;
+        }
+        tokio::select! {
+            res = child.wait() => {
+                break res.ok();
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = child.kill().await;
+                killed_reason = Some(format!("Command timed out after {}s and was terminated.", timeout_secs.max(5)));
+                break None;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+        }
+    };
+
+    let stdout = out_task.await.unwrap_or_default();
+    let mut stderr = err_task.await.unwrap_or_default();
+    if let Some(msg) = killed_reason {
+        stderr.push(msg);
+        return CommandExecResult {
+            ok: false,
+            exit_code: 124,
+            stdout,
+            stderr,
+            verdict,
+        };
+    }
+
+    let ok = status.as_ref().map(|s| s.success()).unwrap_or(false);
+    let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
+    CommandExecResult {
+        ok,
+        exit_code,
+        stdout,
+        stderr,
+        verdict,
+    }
+}
+
 /// Spawns an async streaming workspace command with live stdout/stderr line emission and real kill support.
 pub fn spawn_streaming_workspace_command(
     tokio_handle: &tokio::runtime::Handle,
@@ -317,10 +560,7 @@ pub fn spawn_streaming_workspace_command(
     let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
 
     tokio_handle.spawn(async move {
-        let tokens: Vec<String> = raw_command
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect();
+        let tokens = split_shell_args(&raw_command);
         if tokens.is_empty() {
             let _ = event_tx.send(TerminalStreamEvent::Exit {
                 exit_code: 1,
@@ -358,6 +598,7 @@ pub fn spawn_streaming_workspace_command(
         cmd.current_dir(&workspace_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .env_remove("GEMINI_API_KEY")
             .env_remove("OPENAI_API_KEY")
             .env_remove("ANTHROPIC_API_KEY")
@@ -433,7 +674,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hard_blocks_credential_access() {
+    fn hard_blocks_credential_access_without_false_positives() {
         assert!(matches!(
             evaluate_command_policy("cat .env"),
             PolicyVerdict::Deny { .. }
@@ -442,6 +683,19 @@ mod tests {
             evaluate_command_policy("Get-ChildItem Env:"),
             PolicyVerdict::Deny { .. }
         ));
+        assert_eq!(
+            evaluate_command_policy("cargo test credentials"),
+            PolicyVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn splits_quoted_shell_arguments_cleanly() {
+        let args = split_shell_args(r#"git commit -m "fix auth retry" "src/My File.rs""#);
+        assert_eq!(
+            args,
+            vec!["git", "commit", "-m", "fix auth retry", "src/My File.rs"]
+        );
     }
 
     #[test]

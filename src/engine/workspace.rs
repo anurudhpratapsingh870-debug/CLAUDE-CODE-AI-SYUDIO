@@ -45,7 +45,7 @@ pub fn is_likely_binary_extension(rel_or_name: &str) -> bool {
     EXTS.iter().any(|ext| lower.ends_with(ext))
 }
 
-const MAX_INDEXED_FILES: usize = 400;
+const MAX_INDEXED_FILES: usize = 3000;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,7 +158,7 @@ pub fn load_workspace_from_disk(workspace_root: &Path) -> Result<Vec<WorkspaceFi
     let mut files = Vec::new();
 
     for entry in WalkDir::new(&canonical_root)
-        .max_depth(6)
+        .max_depth(10)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
@@ -211,6 +211,27 @@ pub fn load_workspace_from_disk(workspace_root: &Path) -> Result<Vec<WorkspaceFi
 
     files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok(files)
+}
+
+/// Refreshes workspace files from disk while keeping any existing unsaved/review-pending baseline diffs intact.
+pub fn merge_disk_refresh_preserving_dirty(
+    workspace_root: &Path,
+    existing: &[WorkspaceFile],
+) -> Result<Vec<WorkspaceFile>> {
+    let mut fresh = load_workspace_from_disk(workspace_root)?;
+    let dirty_map: std::collections::HashMap<&str, &WorkspaceFile> = existing
+        .iter()
+        .filter(|f| f.is_modified())
+        .map(|f| (f.relative_path.as_str(), f))
+        .collect();
+    for item in &mut fresh {
+        if let Some(prev) = dirty_map.get(item.relative_path.as_str()) {
+            item.original_content = prev.original_content.clone();
+            item.owner_agent = prev.owner_agent.clone();
+            item.worktree_branch = prev.worktree_branch.clone();
+        }
+    }
+    Ok(fresh)
 }
 
 /// Persists a single file safely inside the workspace root.

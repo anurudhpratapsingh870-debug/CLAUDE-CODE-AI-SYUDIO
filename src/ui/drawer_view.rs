@@ -1,11 +1,12 @@
 use super::ide_app::{CastforgeNativeApp, DrawerTab};
+use super::markdown_view::{build_highlighted_code_job, render_markdown_message};
 use super::theme::ThemePalette;
 use crate::engine::checkpoints::{create_checkpoint, restore_checkpoint, CheckpointTrigger};
 use crate::engine::diff_hunks::{
     accept_diff_hunk, compute_diff_hunks, reject_diff_hunk, HunkLineKind,
 };
 use crate::engine::sessions::{compile_inline_comments_prompt, InlineDiffComment};
-use crate::engine::workspace::write_confined_file;
+use crate::engine::workspace::{infer_language, write_confined_file, WorkspaceFile};
 use chrono::Utc;
 use eframe::egui;
 
@@ -34,7 +35,12 @@ impl CastforgeNativeApp {
                     ui.selectable_value(
                         &mut self.drawer_tab,
                         DrawerTab::FilesChecks,
-                        "Checks & Files",
+                        "Code & Checks",
+                    );
+                    ui.selectable_value(
+                        &mut self.drawer_tab,
+                        DrawerTab::Artifacts,
+                        "Artifacts",
                     );
                     ui.selectable_value(
                         &mut self.drawer_tab,
@@ -54,6 +60,7 @@ impl CastforgeNativeApp {
                     DrawerTab::Diff => self.render_drawer_diff(ui, p),
                     DrawerTab::Terminal => self.render_drawer_terminal(ui, p),
                     DrawerTab::FilesChecks => self.render_drawer_checks(ui, p),
+                    DrawerTab::Artifacts => self.render_drawer_artifacts(ui, p),
                     DrawerTab::Checkpoints => self.render_drawer_checkpoints(ui, p),
                 }
             });
@@ -459,29 +466,112 @@ impl CastforgeNativeApp {
             }
         }
 
-        egui::Frame::new()
+        let term_id = ui.make_persistent_id("cf_pty_surface");
+        let term_focused = ui.ctx().memory(|m| m.has_focus(term_id));
+
+        if term_focused {
+            if let Some(pty) = &self.pty_session {
+                let events = ui.input(|i| i.events.clone());
+                for ev in events {
+                    match ev {
+                        egui::Event::Text(txt) => {
+                            if !txt.is_empty() {
+                                let _ = pty.write_raw(txt.as_bytes());
+                            }
+                        }
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } => {
+                            if modifiers.ctrl && key == egui::Key::C {
+                                let _ = pty.send_ctrl_c();
+                            } else {
+                                let seq: Option<&[u8]> = match key {
+                                    egui::Key::Enter => Some(if cfg!(target_os = "windows") {
+                                        b"\r\n"
+                                    } else {
+                                        b"\n"
+                                    }),
+                                    egui::Key::Backspace => Some(&[0x7f]),
+                                    egui::Key::Tab => Some(b"\t"),
+                                    egui::Key::Escape => Some(b"\x1b"),
+                                    egui::Key::ArrowUp => Some(b"\x1b[A"),
+                                    egui::Key::ArrowDown => Some(b"\x1b[B"),
+                                    egui::Key::ArrowRight => Some(b"\x1b[C"),
+                                    egui::Key::ArrowLeft => Some(b"\x1b[D"),
+                                    _ => None,
+                                };
+                                if let Some(bytes) = seq {
+                                    let _ = pty.write_raw(bytes);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let term_frame_resp = egui::Frame::new()
             .fill(egui::Color32::from_rgb(16, 17, 20))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                if term_focused { p.accent } else { p.border },
+            ))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.set_height(ui.available_height());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(if term_focused {
+                            "Interactive PTY Focused (typing goes straight to shell · Ctrl+C supported)"
+                        } else {
+                            "Click terminal area to focus interactive keyboard input"
+                        })
+                        .small()
+                        .color(if term_focused {
+                            p.green_fg
+                        } else {
+                            egui::Color32::from_rgb(138, 146, 160)
+                        }),
+                    );
+                });
+                ui.add_space(4.0);
                 egui::ScrollArea::both()
                     .id_salt("cf_pty_rows")
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         if let Some(pty) = &self.pty_session {
-                            for row in pty.snapshot_rows() {
+                            let (cur_r, cur_c) = pty.cursor_position();
+                            let rows = pty.snapshot_rows();
+                            for (r_idx, row) in rows.iter().enumerate() {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
-                                    for span in row.spans {
+                                    for span in &row.spans {
                                         let (r, g, b) = span.fg_rgb;
+                                        let mut rt = egui::RichText::new(&span.text)
+                                            .small()
+                                            .monospace()
+                                            .color(egui::Color32::from_rgb(r, g, b));
+                                        if let Some((br, bg, bb)) = span.bg_rgb {
+                                            rt = rt.background_color(egui::Color32::from_rgb(
+                                                br, bg, bb,
+                                            ));
+                                        }
+                                        ui.label(rt);
+                                    }
+                                    if term_focused && r_idx == cur_r as usize {
+                                        let _ = cur_c;
                                         ui.label(
-                                            egui::RichText::new(span.text)
+                                            egui::RichText::new("_")
                                                 .small()
                                                 .monospace()
-                                                .color(egui::Color32::from_rgb(r, g, b)),
+                                                .color(p.accent),
                                         );
                                     }
                                 });
@@ -498,9 +588,21 @@ impl CastforgeNativeApp {
                         }
                     });
             });
+
+        let click_resp = ui.interact(
+            term_frame_resp.response.rect,
+            term_id,
+            egui::Sense::click(),
+        );
+        if click_resp.clicked() {
+            ui.ctx().memory_mut(|m| m.request_focus(term_id));
+        }
     }
 
     fn render_drawer_checks(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        let mut jump_file_line: Option<(String, usize)> = None;
+        let mut save_edited_path: Option<(usize, String)> = None;
+
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new(format!(
@@ -538,18 +640,32 @@ impl CastforgeNativeApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if !self.diagnostics_report.diagnostics.is_empty() {
-                    for d in &self.diagnostics_report.diagnostics {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}:{}:{} [{}] {}",
-                                d.file, d.line, d.column, d.code, d.message
-                            ))
+                    ui.label(
+                        egui::RichText::new("Diagnostics (click to jump to file:line):")
                             .small()
-                            .monospace()
-                            .color(p.red_fg),
-                        );
+                            .strong()
+                            .color(p.ink_muted),
+                    );
+                    for d in &self.diagnostics_report.diagnostics {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!(
+                                        "{}:{}:{} [{}] {}",
+                                        d.file, d.line, d.column, d.code, d.message
+                                    ))
+                                    .small()
+                                    .monospace()
+                                    .color(p.red_fg),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            jump_file_line = Some((d.file.clone(), d.line));
+                        }
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     ui.separator();
                 }
 
@@ -574,77 +690,340 @@ impl CastforgeNativeApp {
                         .clicked()
                     {
                         self.active_preview_file_idx = Some(idx);
+                        self.preview_highlight_line = None;
+                        self.editing_preview_file = false;
                     }
                 }
                 if let Some(idx) = self.active_preview_file_idx {
-                    if let Some(file) = self.files.get(idx).cloned() {
+                    if idx < self.files.len() {
+                        let rel_path = self.files[idx].relative_path.clone();
+                        let lang = self.files[idx].language.clone();
+                        let is_mod = self.files[idx].is_modified();
                         ui.add_space(8.0);
                         ui.separator();
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                egui::RichText::new(&file.relative_path)
+                                egui::RichText::new(&rel_path)
                                     .small()
                                     .strong()
                                     .color(p.ink),
                             );
-                            if ui.small_button("@ Attach to Prompt").clicked() {
+                            if ui.small_button("@ Attach").clicked() {
                                 if !self.composer_input.is_empty()
                                     && !self.composer_input.ends_with(' ')
                                 {
                                     self.composer_input.push(' ');
                                 }
-                                self.composer_input
-                                    .push_str(&format!("@{} ", file.relative_path));
+                                self.composer_input.push_str(&format!("@{} ", rel_path));
                             }
-                            if file.is_modified() && ui.small_button("Open Diff").clicked() {
+                            if ui
+                                .small_button(if self.editing_preview_file {
+                                    "Preview Mode"
+                                } else {
+                                    "Edit File"
+                                })
+                                .clicked()
+                            {
+                                self.editing_preview_file = !self.editing_preview_file;
+                            }
+                            if self.editing_preview_file {
+                                let save_btn = egui::Button::new(
+                                    egui::RichText::new("Save to Disk")
+                                        .small()
+                                        .color(egui::Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(p.accent);
+                                if ui.add(save_btn).clicked() {
+                                    save_edited_path =
+                                        Some((idx, self.files[idx].content.clone()));
+                                }
+                            }
+                            if is_mod && ui.small_button("Open Diff").clicked() {
                                 self.active_diff_file_idx = Some(idx);
                                 self.drawer_tab = DrawerTab::Diff;
                             }
                         });
-                        for (i, line) in file.content.lines().take(160).enumerate() {
-                            let trimmed = line.trim_start();
-                            let color = if trimmed.starts_with("//")
-                                || trimmed.starts_with('#')
-                                || trimmed.starts_with("--")
-                            {
-                                p.ink_muted
-                            } else if trimmed.starts_with("fn ")
-                                || trimmed.starts_with("pub fn ")
-                                || trimmed.starts_with("pub struct ")
-                                || trimmed.starts_with("struct ")
-                                || trimmed.starts_with("impl ")
-                                || trimmed.starts_with("def ")
-                                || trimmed.starts_with("class ")
-                                || trimmed.starts_with("export ")
-                                || trimmed.starts_with("function ")
-                            {
-                                p.blue_fg
-                            } else if trimmed.starts_with("use ")
-                                || trimmed.starts_with("import ")
-                                || trimmed.starts_with("mod ")
-                            {
-                                p.accent
-                            } else {
-                                p.ink
-                            };
-                            ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+
+                        if self.editing_preview_file {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.files[idx].content)
+                                    .code_editor()
+                                    .desired_rows(26)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        } else {
+                            let content_clone = self.files[idx].content.clone();
+                            let highlight_ln = self.preview_highlight_line;
+                            let mut rendered_count = 0usize;
+                            for (i, line) in content_clone.lines().take(2500).enumerate() {
+                                rendered_count = i + 1;
+                                let line_no = i + 1;
+                                let is_target = highlight_ln == Some(line_no);
+                                let row_resp = egui::Frame::new()
+                                    .fill(if is_target {
+                                        p.amber_bg
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!("{:4}", line_no))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(if is_target {
+                                                        p.amber_fg
+                                                    } else {
+                                                        p.ink_muted
+                                                    }),
+                                            );
+                                            let job = build_highlighted_code_job(
+                                                &lang,
+                                                line,
+                                                p,
+                                                12.0,
+                                            );
+                                            ui.add(egui::Label::new(job).selectable(true));
+                                        });
+                                    })
+                                    .response;
+                                if is_target && self.scroll_preview_to_highlight {
+                                    row_resp.scroll_to_me(Some(egui::Align::Center));
+                                    self.scroll_preview_to_highlight = false;
+                                }
+                            }
+                            let total_lines = content_clone.lines().count();
+                            if total_lines > rendered_count {
                                 ui.label(
-                                    egui::RichText::new(format!("{:4}", i + 1))
-                                        .small()
-                                        .monospace()
-                                        .color(p.ink_muted),
+                                    egui::RichText::new(format!(
+                                        "... ({} more lines omitted for display performance)",
+                                        total_lines - rendered_count
+                                    ))
+                                    .small()
+                                    .color(p.ink_muted),
                                 );
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(line).small().monospace().color(color),
-                                    )
-                                    .selectable(true),
-                                );
-                            });
+                            }
                         }
                     }
                 }
             });
+
+        if let Some((path, line)) = jump_file_line {
+            let normalized = path.replace('\\', "/");
+            let pos = if let Some(idx) = self
+                .files
+                .iter()
+                .position(|f| f.relative_path == normalized || f.relative_path.ends_with(&normalized))
+            {
+                Some(idx)
+            } else if let Some(root) = &self.workspace_root {
+                let full = root.join(&normalized);
+                if let Ok(text) = std::fs::read_to_string(&full) {
+                    self.files.push(WorkspaceFile {
+                        relative_path: normalized.clone(),
+                        language: infer_language(&normalized),
+                        content: text.clone(),
+                        original_content: text,
+                        owner_agent: None,
+                        worktree_branch: None,
+                    });
+                    Some(self.files.len() - 1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(idx) = pos {
+                self.active_preview_file_idx = Some(idx);
+                self.preview_highlight_line = Some(line);
+                self.scroll_preview_to_highlight = true;
+                self.editing_preview_file = false;
+            }
+        }
+
+        if let Some((idx, updated_text)) = save_edited_path {
+            if let Some(root) = &self.workspace_root {
+                let rel_path = self.files[idx].relative_path.clone();
+                match write_confined_file(root, &rel_path, &updated_text) {
+                    Ok(_) => {
+                        self.files[idx].original_content = updated_text;
+                        self.app_notice = Some((format!("Saved {}", rel_path), false));
+                        self.trigger_repo_index();
+                        self.trigger_diagnostics();
+                    }
+                    Err(e) => {
+                        self.app_notice = Some((format!("Save failed: {}", e), true));
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_drawer_artifacts(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        let mut execute_plan: Option<String> = None;
+        let mut open_diff_idx: Option<usize> = None;
+        let mut open_code_idx: Option<usize> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("cf_artifacts_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // 1. Engineering Plans produced in sessions
+                ui.label(
+                    egui::RichText::new("Generated Engineering Plans")
+                        .strong()
+                        .color(p.ink),
+                );
+                ui.add_space(4.0);
+                let mut plan_count = 0usize;
+                for sess in self.sessions.iter().take(6) {
+                    for msg in sess.messages.iter().rev() {
+                        if msg.is_plan {
+                            plan_count += 1;
+                            egui::Frame::new()
+                                .fill(p.canvas)
+                                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&sess.title)
+                                                .small()
+                                                .strong()
+                                                .color(p.accent),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("Copy MD").clicked() {
+                                                    ui.ctx().copy_text(msg.content.clone());
+                                                }
+                                                if !self.is_running_mission
+                                                    && ui.small_button("Execute ->").clicked()
+                                                {
+                                                    execute_plan = Some(format!(
+                                                        "Execute this approved engineering plan step-by-step using surgical edits and verification:\n\n{}",
+                                                        msg.content
+                                                    ));
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.separator();
+                                    render_markdown_message(
+                                        ui,
+                                        &msg.content.chars().take(1200).collect::<String>(),
+                                        p,
+                                        &format!("art_plan_{}", msg.id),
+                                    );
+                                });
+                            ui.add_space(6.0);
+                        }
+                    }
+                }
+                if plan_count == 0 {
+                    ui.label(
+                        egui::RichText::new("No plans generated yet. Use Plan mode or /plan <task> to capture structured architecture artifacts.")
+                            .small()
+                            .color(p.ink_muted),
+                    );
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // 2. Modified Workspace Files & Patch Summary
+                ui.label(
+                    egui::RichText::new("Modified Files & Patches")
+                        .strong()
+                        .color(p.ink),
+                );
+                ui.add_space(4.0);
+                let modified: Vec<(usize, String)> = self
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.is_modified())
+                    .map(|(i, f)| (i, f.relative_path.clone()))
+                    .collect();
+                if modified.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No uncommitted agent/editor changes in workspace.")
+                            .small()
+                            .color(p.ink_muted),
+                    );
+                } else {
+                    for (idx, rel_path) in modified {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(&rel_path)
+                                    .small()
+                                    .monospace()
+                                    .color(p.ink),
+                            );
+                            if ui.small_button("Diff").clicked() {
+                                open_diff_idx = Some(idx);
+                            }
+                            if ui.small_button("Code").clicked() {
+                                open_code_idx = Some(idx);
+                            }
+                        });
+                    }
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // 3. Documentation & Castforge Config Files
+                ui.label(
+                    egui::RichText::new("Repository Docs & Config Artifacts")
+                        .strong()
+                        .color(p.ink),
+                );
+                ui.add_space(4.0);
+                let docs: Vec<(usize, String)> = self
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| {
+                        let low = f.relative_path.to_lowercase();
+                        low.ends_with(".md")
+                            || low.starts_with(".castforge/")
+                            || low == "cargo.toml"
+                            || low == "package.json"
+                    })
+                    .take(20)
+                    .map(|(i, f)| (i, f.relative_path.clone()))
+                    .collect();
+                for (idx, path) in docs {
+                    if ui
+                        .selectable_label(false, egui::RichText::new(path).small().monospace())
+                        .clicked()
+                    {
+                        open_code_idx = Some(idx);
+                    }
+                }
+            });
+
+        if let Some(idx) = open_diff_idx {
+            self.active_diff_file_idx = Some(idx);
+            self.drawer_tab = DrawerTab::Diff;
+        }
+        if let Some(idx) = open_code_idx {
+            self.active_preview_file_idx = Some(idx);
+            self.drawer_tab = DrawerTab::FilesChecks;
+        }
+        if let Some(plan_prompt) = execute_plan {
+            self.permission_mode = crate::engine::sessions::PermissionMode::Ask;
+            self.handle_composer_submit(Some(plan_prompt));
+        }
     }
 
     fn render_drawer_checkpoints(&mut self, ui: &mut egui::Ui, p: ThemePalette) {

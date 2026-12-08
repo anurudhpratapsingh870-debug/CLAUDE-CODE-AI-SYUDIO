@@ -310,12 +310,33 @@ impl CastforgeNativeApp {
 
                                     // Visual DAG Node Cards
                                     let nodes_len = wf.nodes.len();
+                                    let node_targets: Vec<(String, String)> = wf
+                                        .nodes
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, nd)| {
+                                            (nd.id.clone(), format!("#{} {} ({})", i + 1, nd.title, nd.id))
+                                        })
+                                        .collect();
                                     for (n_idx, node) in wf.nodes.iter_mut().enumerate() {
+                                        let next_pass_label = if n_idx + 1 < nodes_len {
+                                            format!("PASS -> #{}", n_idx + 2)
+                                        } else {
+                                            "PASS -> END".to_string()
+                                        };
+                                        let fail_target_label = node
+                                            .on_false_node_id
+                                            .as_ref()
+                                            .map(|id| format!("FAIL/FALSE -> {}", id))
+                                            .unwrap_or_else(|| "FAIL/FALSE -> HALT".to_string());
                                         ui.label(
-                                            egui::RichText::new("      |\n      v")
-                                                .small()
-                                                .monospace()
-                                                .color(p.ink_muted),
+                                            egui::RichText::new(format!(
+                                                "      |   [{} | {}]",
+                                                next_pass_label, fail_target_label
+                                            ))
+                                            .small()
+                                            .monospace()
+                                            .color(p.ink_muted),
                                         );
 
                                         let badge_color = match node.kind.badge() {
@@ -626,6 +647,69 @@ impl CastforgeNativeApp {
                                                         });
                                                     }
                                                 }
+                                                ui.add_space(6.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new("Retries (0-3):")
+                                                            .small()
+                                                            .color(p.ink_muted),
+                                                    );
+                                                    let mut retries_i = node.retry_count as u8;
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut retries_i)
+                                                                .range(0..=3),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        node.retry_count = retries_i;
+                                                        wf_changed = true;
+                                                    }
+                                                    ui.label(
+                                                        egui::RichText::new("On Fail / False ->")
+                                                            .small()
+                                                            .color(p.ink_muted),
+                                                    );
+                                                    let cur_branch = node
+                                                        .on_false_node_id
+                                                        .as_deref()
+                                                        .unwrap_or("Halt pipeline");
+                                                    egui::ComboBox::from_id_salt(format!(
+                                                        "cf_wf_onfalse_{}_{}",
+                                                        sel_idx, n_idx
+                                                    ))
+                                                    .width(190.0)
+                                                    .selected_text(cur_branch)
+                                                    .show_ui(ui, |ui| {
+                                                        if ui
+                                                            .selectable_label(
+                                                                node.on_false_node_id.is_none(),
+                                                                "Halt pipeline (default)",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            node.on_false_node_id = None;
+                                                            wf_changed = true;
+                                                        }
+                                                        for (cand_id, cand_label) in &node_targets {
+                                                            if cand_id == &node.id {
+                                                                continue;
+                                                            }
+                                                            let active = node
+                                                                .on_false_node_id
+                                                                .as_deref()
+                                                                == Some(cand_id.as_str());
+                                                            if ui
+                                                                .selectable_label(active, cand_label)
+                                                                .clicked()
+                                                            {
+                                                                node.on_false_node_id =
+                                                                    Some(cand_id.clone());
+                                                                wf_changed = true;
+                                                            }
+                                                        }
+                                                    });
+                                                });
                                             });
                                     }
 
@@ -829,6 +913,7 @@ impl CastforgeNativeApp {
                                             enabled: true,
                                             last_run_at: None,
                                             last_status: "ready".to_string(),
+                                            last_run_epoch_secs: Some(Utc::now().timestamp()),
                                         },
                                     );
                                     self.new_auto_name.clear();
@@ -909,6 +994,8 @@ impl CastforgeNativeApp {
                     kind: WorkflowNodeKind::ShellVerification {
                         command_template: "cargo check".to_string(),
                     },
+                    on_false_node_id: None,
+                    retry_count: 0,
                 }],
                 last_run_at: None,
                 last_status: "ready".to_string(),
@@ -933,6 +1020,8 @@ impl CastforgeNativeApp {
                     id: format!("step_{}", next_num),
                     title: format!("Step {} ({})", next_num, kind.badge()),
                     kind,
+                    on_false_node_id: None,
+                    retry_count: 0,
                 });
                 wf_changed = true;
             }

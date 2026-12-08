@@ -235,6 +235,61 @@ pub fn create_agent_worktree(
     })
 }
 
+/// Commits staged/modified files inside an isolated agent worktree branch. Returns Ok(true) if a commit was created.
+pub fn commit_worktree_changes(worktree_dir: &Path, commit_message: &str) -> Result<bool> {
+    let mut status_cmd = Command::new("git");
+    status_cmd
+        .args(["status", "--porcelain"])
+        .current_dir(worktree_dir);
+    configure_hidden_window(&mut status_cmd);
+    let status_out = status_cmd.output()?;
+    if !status_out.status.success() {
+        bail!("git status failed in worktree {}", worktree_dir.display());
+    }
+    if String::from_utf8_lossy(&status_out.stdout).trim().is_empty() {
+        return Ok(false);
+    }
+
+    let mut add_cmd = Command::new("git");
+    add_cmd.args(["add", "-A"]).current_dir(worktree_dir);
+    configure_hidden_window(&mut add_cmd);
+    let add_out = add_cmd.output()?;
+    if !add_out.status.success() {
+        bail!(
+            "git add -A failed in worktree {}: {}",
+            worktree_dir.display(),
+            String::from_utf8_lossy(&add_out.stderr).trim()
+        );
+    }
+
+    let clean_msg: String = commit_message
+        .chars()
+        .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
+        .take(140)
+        .collect();
+    let msg = if clean_msg.trim().is_empty() {
+        "Castforge swarm agent patch".to_string()
+    } else {
+        clean_msg
+    };
+
+    let mut commit_cmd = Command::new("git");
+    commit_cmd
+        .args(["commit", "--no-gpg-sign", "-m", &msg])
+        .current_dir(worktree_dir);
+    configure_hidden_window(&mut commit_cmd);
+    let commit_out = commit_cmd.output()?;
+    if !commit_out.status.success() {
+        bail!(
+            "git commit failed in worktree {}: {}{}",
+            worktree_dir.display(),
+            String::from_utf8_lossy(&commit_out.stdout).trim(),
+            String::from_utf8_lossy(&commit_out.stderr).trim()
+        );
+    }
+    Ok(true)
+}
+
 /// Merges a verified agent worktree branch back into the active main branch using `--no-ff`.
 pub fn merge_agent_worktree(workspace_root: &Path, branch_name: &str) -> Result<String> {
     let safe_branch = sanitize_branch_name(branch_name)?;
@@ -252,9 +307,32 @@ pub fn merge_agent_worktree(workspace_root: &Path, branch_name: &str) -> Result<
     let output = cmd.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        // Abort conflicting merge cleanly so main working tree doesn't remain mid-conflict
+        let mut abort = Command::new("git");
+        abort.args(["merge", "--abort"]).current_dir(workspace_root);
+        configure_hidden_window(&mut abort);
+        let _ = abort.output();
         bail!("Git merge failed for '{}': {}", safe_branch, stderr.trim());
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Removes an isolated agent worktree directory cleanly after merge/cleanup.
+pub fn remove_agent_worktree(workspace_root: &Path, worktree_dir: &Path) -> Result<()> {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "worktree",
+        "remove",
+        "--force",
+        worktree_dir.to_string_lossy().as_ref(),
+    ])
+    .current_dir(workspace_root);
+    configure_hidden_window(&mut cmd);
+    let out = cmd.output()?;
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(worktree_dir);
+    }
+    Ok(())
 }
 
 /// Enforces Castforge's strict non-overlapping file ownership rule across parallel coding agents.

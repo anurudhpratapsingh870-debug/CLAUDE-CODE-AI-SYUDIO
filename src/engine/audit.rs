@@ -72,7 +72,7 @@ pub fn estimate_cost_usd(
         + (output_tokens as f64 / 1_000_000.0) * out_per_m
 }
 
-fn audit_log_path(workspace_root: &Path) -> PathBuf {
+pub fn audit_log_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(AUDIT_REL_PATH)
 }
 

@@ -1,4 +1,4 @@
-use crate::engine::audit::{load_recent_audit_events, AuditEvent, TokenUsage};
+use crate::engine::audit::{load_recent_audit_events, AuditEvent, RiskTier, TokenUsage};
 use crate::engine::autonomous_agent::{
     apply_edits_preserving_baseline, run_autonomous_v3_mission_with_control, AgentExecutionControl,
     AgentTodoItem, AgentTraceStep, ApprovalDecision, AutonomousMissionOutcome, PendingAgentApproval,
@@ -24,37 +24,39 @@ use crate::engine::hooks_memory::{
 };
 use crate::engine::llm_router::{
     default_model_routes, discover_live_cloud_models, discover_local_models,
-    estimated_context_window, ping_model_route, AutonomousFileEdit, ModelRoute, StreamDelta,
+    estimated_context_window, ping_model_route, route_has_credentials, AutonomousFileEdit,
+    ImageAttachment, ModelRoute, StreamDelta,
 };
 use crate::engine::mcp_client::{load_mcp_config, probe_all_mcp_servers, McpServerStatus};
 use crate::engine::pty_terminal::PersistentPtySession;
 use crate::engine::repo_index::LargeRepoIndex;
 use crate::engine::sandbox::{ApprovalItem, PolicyVerdict, ShellBackend};
 use crate::engine::sessions::{
-    derive_thread_title, load_automations, load_sessions, save_automations, save_sessions,
-    FileDiffStat, PermissionMode, ReasoningEffort, ScheduledAutomation, SessionThread, ThemeMode,
-    ThreadMessage,
+    derive_thread_title, is_automation_due, load_automations, load_sessions, save_automations,
+    save_sessions, FileDiffStat, PermissionMode, ReasoningEffort, ScheduledAutomation,
+    SessionThread, ThemeMode, ThreadMessage,
 };
 use crate::engine::workflows::{
-    default_workflow_pipelines, evaluate_due_background_workflows_with_git,
+    default_workflow_pipelines, evaluate_workspace_background_workflows,
     execute_workflow_pipeline, load_workflows, save_workflows, spawn_localhost_webhook_listener,
     WorkflowPipeline, WorkflowRunOutcome, WorkflowTriggerKind,
 };
 use crate::engine::workspace::{
     default_projects_parent_dir, is_generic_user_library_without_project, load_app_preferences,
-    load_workspace_from_disk, pick_local_folder, push_recent_workspace, save_app_preferences,
-    AppPreferences, WorkspaceFile,
+    load_workspace_from_disk, merge_disk_refresh_preserving_dirty, pick_local_folder,
+    push_recent_workspace, save_app_preferences, AppPreferences, WorkspaceFile,
 };
 use crate::platform::windows_shell::{detect_renderer_label, TrayAction, WindowsTrayHandle};
 use crate::ui::markdown_view::{render_inline_diff_preview, render_markdown_message};
 use crate::ui::theme::{apply_workbench_theme, install_system_fonts, ThemePalette};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use chrono::Utc;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
@@ -73,6 +75,7 @@ pub(super) enum DrawerTab {
     Diff,
     Terminal,
     FilesChecks,
+    Artifacts,
     Checkpoints,
 }
 
@@ -157,8 +160,10 @@ pub struct CastforgeNativeApp {
     pub(super) drawer_tab: DrawerTab,
     pub(super) customize_tab: CustomizeTab,
     pub(super) search_modal_open: bool,
+    pub(super) search_focus_requested: bool,
     pub(super) search_modal_query: String,
     pub(super) search_modal_tab: usize,
+    pub(super) search_selected_idx: usize,
     pub(super) app_notice: Option<(String, bool)>, // (message, is_error)
 
     // Active Workspace (None when launched from Windows install/System32 with no saved project)
@@ -170,6 +175,9 @@ pub struct CastforgeNativeApp {
     pub(super) worktrees: Vec<GitWorktreeInfo>,
     pub(super) active_diff_file_idx: Option<usize>,
     pub(super) active_preview_file_idx: Option<usize>,
+    pub(super) preview_highlight_line: Option<usize>,
+    pub(super) scroll_preview_to_highlight: bool,
+    pub(super) editing_preview_file: bool,
 
     // Persisted Sessions, Make/Integromat DAG Workflows & Automations
     pub(super) sessions: Vec<SessionThread>,
@@ -189,6 +197,9 @@ pub struct CastforgeNativeApp {
 
     // Composer & Agent Execution State
     pub(super) composer_input: String,
+    pub(super) composer_image_attachments: Vec<ImageAttachment>,
+    pub(super) slash_selected_idx: usize,
+    pub(super) at_selected_idx: usize,
     pub(super) permission_mode: PermissionMode,
     pub(super) effort: ReasoningEffort,
     pub(super) enable_web_grounding: bool,
@@ -228,6 +239,7 @@ pub struct CastforgeNativeApp {
 
     // Real Persistent Windows ConPTY / Unix PTY Terminal
     pub(super) pty_session: Option<PersistentPtySession>,
+    pub(super) last_pty_seq: u64,
     pub(super) pty_last_size: (u16, u16),
     pub(super) pty_use_wsl: bool,
     pub(super) pty_command_input: String,
@@ -264,6 +276,7 @@ pub struct CastforgeNativeApp {
     pub(super) checkpoint_label_input: String,
     pub(super) checkpoint_notice: Option<String>,
     pub(super) audit_events: Vec<AuditEvent>,
+    pub(super) audit_risk_filter: Option<RiskTier>,
 
     // Multi-Provider Router, Local Auto-Discovery, Windows Credential Manager (DPAPI) & 4-Digit PIN Git Sync Vault
     pub(super) routes: Vec<ModelRoute>,
@@ -286,6 +299,7 @@ pub struct CastforgeNativeApp {
     pub(super) pin_unlock_passphrase: String,
     pub(super) pin_unlock_error: Option<String>,
     pub(super) pin_failed_attempts: u32,
+    pub(super) pin_lockout_until: Option<Instant>,
 
     pub(super) bg_tx: mpsc::UnboundedSender<BgEvent>,
     pub(super) bg_rx: mpsc::UnboundedReceiver<BgEvent>,
@@ -337,8 +351,10 @@ impl CastforgeNativeApp {
             drawer_tab: DrawerTab::Diff,
             customize_tab: CustomizeTab::ModelsVault,
             search_modal_open: false,
+            search_focus_requested: false,
             search_modal_query: String::new(),
             search_modal_tab: 0,
+            search_selected_idx: 0,
             app_notice: None,
             workspace_root: initial_workspace.clone(),
             is_loading_workspace: initial_workspace.is_some(),
@@ -348,6 +364,9 @@ impl CastforgeNativeApp {
             worktrees: Vec::new(),
             active_diff_file_idx: None,
             active_preview_file_idx: None,
+            preview_highlight_line: None,
+            scroll_preview_to_highlight: false,
+            editing_preview_file: false,
             sessions: Vec::new(),
             automations: Vec::new(),
             workflows: default_workflow_pipelines(),
@@ -364,6 +383,9 @@ impl CastforgeNativeApp {
             new_auto_schedule: "Every morning 08:00".to_string(),
             new_auto_prompt: String::new(),
             composer_input: String::new(),
+            composer_image_attachments: Vec::new(),
+            slash_selected_idx: 0,
+            at_selected_idx: 0,
             permission_mode: PermissionMode::Ask,
             effort: ReasoningEffort::Medium,
             enable_web_grounding: false,
@@ -399,6 +421,7 @@ impl CastforgeNativeApp {
             is_indexing: false,
             index_query: String::new(),
             pty_session: None,
+            last_pty_seq: 0,
             pty_last_size: (26, 100),
             pty_use_wsl: false,
             pty_command_input: String::new(),
@@ -433,6 +456,7 @@ impl CastforgeNativeApp {
             checkpoint_label_input: String::new(),
             checkpoint_notice: None,
             audit_events: Vec::new(),
+            audit_risk_filter: None,
             routes,
             selected_route_idx,
             custom_model_slug: String::new(),
@@ -453,6 +477,7 @@ impl CastforgeNativeApp {
             pin_unlock_passphrase: String::new(),
             pin_unlock_error: None,
             pin_failed_attempts: 0,
+            pin_lockout_until: None,
             bg_tx: bg_tx.clone(),
             bg_rx,
         };
@@ -523,6 +548,50 @@ impl CastforgeNativeApp {
         self.vault_statuses
             .iter()
             .any(|v| v.provider == route.provider && v.configured)
+            || route_has_credentials(route)
+    }
+
+    pub(super) fn pick_and_attach_image(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images (PNG, JPEG, WebP)", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+        else {
+            return;
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                if bytes.len() > 8 * 1024 * 1024 {
+                    self.app_notice = Some((
+                        "Image exceeds 8 MB limit; choose a smaller screenshot or crop it.".to_string(),
+                        true,
+                    ));
+                    return;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let mime_type = match ext.as_str() {
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    _ => "image/png",
+                }
+                .to_string();
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "screenshot.png".to_string());
+                self.composer_image_attachments.push(ImageAttachment {
+                    label,
+                    mime_type,
+                    base64_data: BASE64_STANDARD.encode(&bytes),
+                });
+            }
+            Err(e) => {
+                self.app_notice = Some((format!("Could not read image: {}", e), true));
+            }
+        }
     }
 
     pub(super) fn trigger_local_model_discovery(&mut self) {
@@ -948,6 +1017,7 @@ impl CastforgeNativeApp {
         }
         if raw == "/clear" {
             self.composer_input.clear();
+            self.composer_image_attachments.clear();
             self.live_trace.clear();
             self.live_todos.clear();
             self.live_partial_texts.clear();
@@ -959,6 +1029,8 @@ impl CastforgeNativeApp {
         if let Some(search_q) = raw.strip_prefix("/search") {
             self.search_modal_query = search_q.trim().to_string();
             self.search_modal_open = true;
+            self.search_focus_requested = true;
+            self.search_selected_idx = 0;
             self.composer_input.clear();
             return;
         }
@@ -1247,24 +1319,26 @@ impl CastforgeNativeApp {
                 if t.messages.len() <= 1 {
                     effective_prompt.clone()
                 } else {
-                    let prior: Vec<String> = t
-                        .messages
-                        .iter()
-                        .rev()
-                        .skip(1)
-                        .take(4)
-                        .rev()
-                        .map(|m| {
-                            format!(
-                                "[{}] {}",
-                                m.role,
-                                m.content.chars().take(350).collect::<String>()
-                            )
-                        })
-                        .collect();
+                    let mut budget = 12_000usize;
+                    let mut prior: Vec<String> = Vec::new();
+                    for m in t.messages.iter().rev().skip(1).take(10) {
+                        let snippet: String = m.content.chars().take(1600).collect();
+                        let edits_note = if m.edited_paths.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (edited: {})", m.edited_paths.join(", "))
+                        };
+                        let entry = format!("[{}]{} {}", m.role, edits_note, snippet);
+                        if entry.len() > budget && !prior.is_empty() {
+                            break;
+                        }
+                        budget = budget.saturating_sub(entry.len());
+                        prior.push(entry);
+                    }
+                    prior.reverse();
                     format!(
                         "CONVERSATION HISTORY:\n{}\n\nLATEST USER MESSAGE:\n{}",
-                        prior.join("\n"),
+                        prior.join("\n\n"),
                         effective_prompt
                     )
                 }
@@ -1272,6 +1346,7 @@ impl CastforgeNativeApp {
             .unwrap_or_else(|| effective_prompt.clone());
 
         self.composer_input.clear();
+        let attached_images = std::mem::take(&mut self.composer_image_attachments);
         self.mission_error = None;
         self.live_trace.clear();
         self.live_todos.clear();
@@ -1363,6 +1438,7 @@ impl CastforgeNativeApp {
             assistant_text_tx: Some(partial_tx),
             stream_tx: Some(stream_tx),
             context_tokens_tx: Some(ctx_tx),
+            image_attachments: attached_images,
         };
 
         self.tokio_handle.spawn(async move {
@@ -1746,7 +1822,7 @@ impl CastforgeNativeApp {
                     }
                     self.persist_workflows();
                     if let Some(root) = &self.workspace_root {
-                        self.files = load_workspace_from_disk(root).unwrap_or_default();
+                        merge_disk_refresh_preserving_dirty(&mut self.files, root);
                     }
                     self.trigger_repo_index();
                     self.trigger_diagnostics();
@@ -1809,23 +1885,41 @@ impl CastforgeNativeApp {
             }
         }
 
-        if self.live_daemon_enabled && !self.is_running_workflow && self.workspace_root.is_some() {
-            let elapsed = self.last_daemon_tick.elapsed().as_secs();
-            if elapsed >= 15 {
-                self.last_daemon_tick = Instant::now();
-                let git_head = self
-                    .workspace_root
-                    .as_deref()
-                    .and_then(current_commit_head);
-                let due_ids = evaluate_due_background_workflows_with_git(
-                    &mut self.workflows,
-                    elapsed,
-                    self.repo_index.merkle_root_hash,
-                    git_head.as_deref(),
-                );
-                if let Some(first_id) = due_ids.first() {
-                    if let Some(pos) = self.workflows.iter().position(|w| w.id == *first_id) {
-                        self.launch_workflow_pipeline(pos, "DAEMON_AUTO_TRIGGER".to_string());
+        if self.live_daemon_enabled && !self.is_running_workflow {
+            if let Some(root) = self.workspace_root.clone() {
+                let elapsed = self.last_daemon_tick.elapsed().as_secs();
+                if elapsed >= 15 {
+                    self.last_daemon_tick = Instant::now();
+                    let git_head = current_commit_head(&root);
+                    let due_ids = evaluate_workspace_background_workflows(
+                        &root,
+                        &mut self.workflows,
+                        elapsed,
+                        self.repo_index.merkle_root_hash,
+                        git_head.as_deref(),
+                    );
+                    if let Some(first_id) = due_ids.first() {
+                        if let Some(pos) = self.workflows.iter().position(|w| w.id == *first_id) {
+                            self.launch_workflow_pipeline(pos, "DAEMON_AUTO_TRIGGER".to_string());
+                        }
+                    } else if !self.is_running_mission {
+                        let now_epoch = Utc::now().timestamp();
+                        let mut fired_auto: Option<(String, PermissionMode)> = None;
+                        for item in &mut self.automations {
+                            if is_automation_due(item, now_epoch) {
+                                item.last_run_epoch_secs = Some(now_epoch);
+                                item.last_run_at =
+                                    Some(Utc::now().format("%H:%M UTC").to_string());
+                                item.last_status = "running".to_string();
+                                fired_auto = Some((item.prompt.clone(), item.permission_mode));
+                                break;
+                            }
+                        }
+                        if let Some((prompt, mode)) = fired_auto {
+                            self.persist_automations();
+                            self.permission_mode = mode;
+                            self.handle_composer_submit(Some(prompt));
+                        }
                     }
                 }
             }
@@ -2125,6 +2219,8 @@ impl CastforgeNativeApp {
                 }
                 if rail_nav_item(ui, "🔍  Search  (Ctrl+K)", self.search_modal_open, p) {
                     self.search_modal_open = true;
+                    self.search_focus_requested = true;
+                    self.search_selected_idx = 0;
                 }
                 ui.horizontal(|ui| {
                     let row_w = ui.available_width() - 36.0;
@@ -2164,11 +2260,11 @@ impl CastforgeNativeApp {
                 if rail_nav_item(
                     ui,
                     "◈  Artifacts",
-                    self.drawer_open && self.drawer_tab == DrawerTab::FilesChecks,
+                    self.drawer_open && self.drawer_tab == DrawerTab::Artifacts,
                     p,
                 ) {
                     self.drawer_open = true;
-                    self.drawer_tab = DrawerTab::FilesChecks;
+                    self.drawer_tab = DrawerTab::Artifacts;
                 }
                 if rail_nav_item(
                     ui,
@@ -2452,8 +2548,13 @@ impl CastforgeNativeApp {
         let mut route_changed = false;
         let mut immediate_slash: Option<String> = None;
         let mut cancel_now = false;
+        let mut attach_image_now = false;
+        let mut remove_img_idx: Option<usize> = None;
 
-        // 1. Live `/` Slash Command Palette right above composer
+        let composer_editor_id = ui.make_persistent_id("cf_composer_editor");
+        let editor_has_focus = ui.ctx().memory(|m| m.has_focus(composer_editor_id));
+
+        // 1. Live `/` Slash Command Palette with ArrowUp/Down + Tab/Enter keyboard navigation
         if self.composer_input.starts_with('/') && !self.composer_input.contains('\n') {
             let typed = self.composer_input.trim().to_lowercase();
             let matches: Vec<(&str, &str)> = SLASH_COMMANDS
@@ -2463,6 +2564,30 @@ impl CastforgeNativeApp {
                 .take(8)
                 .collect();
             if !matches.is_empty() {
+                if self.slash_selected_idx >= matches.len() {
+                    self.slash_selected_idx = 0;
+                }
+                let mut picked_cmd: Option<&str> = None;
+                if editor_has_focus {
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                        self.slash_selected_idx = (self.slash_selected_idx + 1) % matches.len();
+                    }
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                        self.slash_selected_idx = if self.slash_selected_idx == 0 {
+                            matches.len() - 1
+                        } else {
+                            self.slash_selected_idx - 1
+                        };
+                    }
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+                        picked_cmd = Some(matches[self.slash_selected_idx].0);
+                    } else if typed == "/"
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                    {
+                        picked_cmd = Some(matches[self.slash_selected_idx].0);
+                    }
+                }
+
                 egui::Frame::new()
                     .fill(p.surface)
                     .stroke(egui::Stroke::new(1.0_f32, p.border))
@@ -2471,27 +2596,32 @@ impl CastforgeNativeApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            egui::RichText::new("Slash Commands (click to run or insert)")
+                            egui::RichText::new("Slash Commands (Up/Down + Tab/click)")
                                 .small()
                                 .strong()
                                 .color(p.ink_muted),
                         );
                         ui.add_space(4.0);
-                        for (cmd, desc) in matches {
-                            let resp = ui.selectable_label(false, format!("{}  —  {}", cmd, desc));
+                        for (idx, (cmd, desc)) in matches.iter().enumerate() {
+                            let selected = idx == self.slash_selected_idx;
+                            let resp =
+                                ui.selectable_label(selected, format!("{}  —  {}", cmd, desc));
                             if resp.clicked() {
-                                if cmd.ends_with(' ') {
-                                    self.composer_input = cmd.to_string();
-                                } else {
-                                    immediate_slash = Some(cmd.to_string());
-                                }
+                                picked_cmd = Some(cmd);
                             }
                         }
                     });
+                if let Some(cmd) = picked_cmd {
+                    if cmd.ends_with(' ') {
+                        self.composer_input = cmd.to_string();
+                    } else {
+                        immediate_slash = Some(cmd.to_string());
+                    }
+                }
                 ui.add_space(6.0);
             }
         } else if let Some(at_q) = extract_active_at_query(&self.composer_input) {
-            // 2. Live `@file` BM25 Autocomplete Popup right above composer
+            // 2. Live `@file` BM25 Autocomplete Popup with ArrowUp/Down + Tab/Enter keyboard navigation
             let candidates: Vec<(String, usize)> = if at_q.is_empty() {
                 self.repo_index
                     .files
@@ -2521,7 +2651,28 @@ impl CastforgeNativeApp {
             };
 
             if !candidates.is_empty() {
+                if self.at_selected_idx >= candidates.len() {
+                    self.at_selected_idx = 0;
+                }
                 let mut picked_file: Option<String> = None;
+                if editor_has_focus {
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                        self.at_selected_idx = (self.at_selected_idx + 1) % candidates.len();
+                    }
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                        self.at_selected_idx = if self.at_selected_idx == 0 {
+                            candidates.len() - 1
+                        } else {
+                            self.at_selected_idx - 1
+                        };
+                    }
+                    if ui.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                            || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    }) {
+                        picked_file = Some(candidates[self.at_selected_idx].0.clone());
+                    }
+                }
                 egui::Frame::new()
                     .fill(p.surface)
                     .stroke(egui::Stroke::new(1.0_f32, p.border))
@@ -2530,18 +2681,22 @@ impl CastforgeNativeApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            egui::RichText::new("@ File Context Picker (BM25)")
+                            egui::RichText::new("@ File Context Picker (BM25 · Up/Down + Tab/Enter)")
                                 .small()
                                 .strong()
                                 .color(p.ink_muted),
                         );
                         ui.add_space(4.0);
-                        for (rel_path, lines) in candidates {
+                        for (idx, (rel_path, lines)) in candidates.iter().enumerate() {
+                            let selected = idx == self.at_selected_idx;
                             if ui
-                                .selectable_label(false, format!("@{}  ({} lines)", rel_path, lines))
+                                .selectable_label(
+                                    selected,
+                                    format!("@{}  ({} lines)", rel_path, lines),
+                                )
                                 .clicked()
                             {
-                                picked_file = Some(rel_path);
+                                picked_file = Some(rel_path.clone());
                             }
                         }
                     });
@@ -2570,8 +2725,6 @@ impl CastforgeNativeApp {
         };
         let ctx_pct = ((ctx_used as f64 / ctx_window.max(1) as f64) * 100.0).min(100.0);
 
-        let composer_editor_id = ui.make_persistent_id("cf_composer_editor");
-        let editor_has_focus = ui.ctx().memory(|m| m.has_focus(composer_editor_id));
         if editor_has_focus
             && !self.is_running_mission
             && !self.composer_input.trim().is_empty()
@@ -2591,6 +2744,31 @@ impl CastforgeNativeApp {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
+                if !self.composer_image_attachments.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for (img_idx, img) in self.composer_image_attachments.iter().enumerate() {
+                            egui::Frame::new()
+                                .fill(p.surface_subtle)
+                                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("🖼 {}", img.label))
+                                                .small()
+                                                .color(p.ink),
+                                        );
+                                        if ui.small_button("×").clicked() {
+                                            remove_img_idx = Some(img_idx);
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+
                 ui.add(
                     egui::TextEdit::multiline(&mut self.composer_input)
                         .id(composer_editor_id)
@@ -2599,6 +2777,24 @@ impl CastforgeNativeApp {
                         .frame(false)
                         .hint_text(placeholder),
                 );
+
+                if !key_ready && !active_route.id.starts_with("local-") {
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Missing API key for {} — running this route will require a key in Customize.",
+                                active_route.provider.display_name()
+                            ))
+                            .small()
+                            .color(p.amber_fg),
+                        );
+                        if ui.small_button("Add Key Now ->").clicked() {
+                            self.navigate_to(PrimaryView::Customize);
+                            self.customize_tab = CustomizeTab::ModelsVault;
+                        }
+                    });
+                }
 
                 ui.add_space(6.0);
 
@@ -2619,7 +2815,23 @@ impl CastforgeNativeApp {
                             .clicked()
                         {
                             self.search_modal_open = true;
+                            self.search_focus_requested = true;
+                            self.search_selected_idx = 0;
                             self.search_modal_query.clear();
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("🖼").small().color(p.ink_muted),
+                                )
+                                .fill(p.surface_subtle)
+                                .corner_radius(egui::CornerRadius::same(6)),
+                            )
+                            .on_hover_text("Attach Screenshot / UI Mockup (PNG, JPEG, WebP)")
+                            .clicked()
+                        {
+                            attach_image_now = true;
                         }
 
                         egui::ComboBox::from_id_salt("cf_mode_select")
@@ -2653,19 +2865,65 @@ impl CastforgeNativeApp {
                             .on_hover_text("Include live web search grounding (DDG, SO, Wiki, Crates, npm)");
 
                         egui::ComboBox::from_id_salt("cf_model_route")
-                            .width(185.0)
+                            .width(195.0)
                             .selected_text(route_label)
                             .show_ui(ui, |ui| {
-                                for (idx, r) in self.routes.iter().enumerate() {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.selected_route_idx,
-                                            idx,
-                                            &r.display_name,
-                                        )
-                                        .changed()
-                                    {
-                                        route_changed = true;
+                                let ready_indices: Vec<usize> = self
+                                    .routes
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, r)| route_has_credentials(r))
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                let missing_indices: Vec<usize> = self
+                                    .routes
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, r)| !route_has_credentials(r))
+                                    .map(|(i, _)| i)
+                                    .collect();
+
+                                if !ready_indices.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("Ready (Configured / Local)")
+                                            .small()
+                                            .strong()
+                                            .color(p.green_fg),
+                                    );
+                                    for idx in ready_indices {
+                                        let r = &self.routes[idx];
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.selected_route_idx,
+                                                idx,
+                                                format!("● {}", r.display_name),
+                                            )
+                                            .changed()
+                                        {
+                                            route_changed = true;
+                                        }
+                                    }
+                                    ui.separator();
+                                }
+                                if !missing_indices.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("Needs API Key in Vault")
+                                            .small()
+                                            .strong()
+                                            .color(p.ink_muted),
+                                    );
+                                    for idx in missing_indices {
+                                        let r = &self.routes[idx];
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.selected_route_idx,
+                                                idx,
+                                                format!("○ {} [No Key]", r.display_name),
+                                            )
+                                            .changed()
+                                        {
+                                            route_changed = true;
+                                        }
                                     }
                                 }
                             });
@@ -2798,6 +3056,14 @@ impl CastforgeNativeApp {
                 });
             });
 
+        if let Some(rm_idx) = remove_img_idx {
+            if rm_idx < self.composer_image_attachments.len() {
+                self.composer_image_attachments.remove(rm_idx);
+            }
+        }
+        if attach_image_now {
+            self.pick_and_attach_image();
+        }
         if route_changed {
             self.custom_model_slug.clear();
             self.ping_status = None;
@@ -2832,31 +3098,6 @@ impl CastforgeNativeApp {
 
                 ui.add_space(top_pad);
                 render_centered_column(ui, 820.0, |ui| {
-                    if let Some((msg, is_err)) = self.app_notice.clone() {
-                        egui::Frame::new()
-                            .fill(if is_err { p.red_bg } else { p.green_bg })
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                if is_err { p.red_fg } else { p.green_fg },
-                            ))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(msg)
-                                            .small()
-                                            .color(if is_err { p.red_fg } else { p.green_fg }),
-                                    );
-                                    if ui.small_button("Dismiss").clicked() {
-                                        self.app_notice = None;
-                                    }
-                                });
-                            });
-                        ui.add_space(12.0);
-                    }
-
                     if self.workspace_root.is_none() {
                         // -------------------------------------------------
                         // First-Run / Offline-Ready Onboarding Screen
@@ -4231,14 +4472,16 @@ impl CastforgeNativeApp {
         }
         let mut jump_thread: Option<String> = None;
         let mut insert_at_file: Option<String> = None;
-        let mut open_preview_path: Option<String> = None;
+        let mut open_preview: Option<(String, Option<usize>)> = None;
         let mut launch_web_search = false;
+        let mut total_nav_items = 0usize;
+        let mut keyboard_actions: Vec<Box<dyn FnOnce(&mut Option<String>, &mut Option<(String, Option<usize>)>)>> = Vec::new();
 
         let modal = egui::Modal::new(egui::Id::new("cf_search_modal")).show(ctx, |ui| {
-            ui.set_width(640.0_f32.min(ctx.screen_rect().width() - 48.0));
+            ui.set_width(660.0_f32.min(ctx.screen_rect().width() - 48.0));
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Search Code, Symbols, Threads & Web (Ctrl+K)")
+                    egui::RichText::new("Search Code, Symbols, Threads & Web (Ctrl+K · ↑/↓/Enter)")
                         .strong()
                         .color(p.ink),
                 );
@@ -4255,8 +4498,12 @@ impl CastforgeNativeApp {
                     .desired_width(f32::INFINITY)
                     .hint_text("Type symbol, code snippet, filename, or thread keyword..."),
             );
-            if input_resp.gained_focus() || self.search_modal_query.is_empty() {
-                // Keep focus comfortable without fighting clicks
+            if self.search_focus_requested {
+                input_resp.request_focus();
+                self.search_focus_requested = false;
+            }
+            if input_resp.changed() {
+                self.search_selected_idx = 0;
             }
 
             ui.add_space(6.0);
@@ -4326,12 +4573,19 @@ impl CastforgeNativeApp {
                             };
                             if title_hit || body_hit.is_some() {
                                 shown_threads += 1;
+                                let row_idx = total_nav_items;
+                                total_nav_items += 1;
+                                let selected = self.search_selected_idx == row_idx;
+                                let tid_clone = s.id.clone();
+                                keyboard_actions.push(Box::new(move |jt, _op| {
+                                    *jt = Some(tid_clone);
+                                }));
                                 let label = if let Some(snippet) = body_hit {
                                     format!("{} — {}", s.title, snippet)
                                 } else {
                                     s.title.clone()
                                 };
-                                if ui.selectable_label(false, label).clicked() {
+                                if ui.selectable_label(selected, label).clicked() {
                                     jump_thread = Some(s.id.clone());
                                 }
                                 if shown_threads >= 8 {
@@ -4367,11 +4621,16 @@ impl CastforgeNativeApp {
                                 );
                             } else {
                                 for line_hit in grep_hits {
-                                    let path_part = line_hit
-                                        .split(':')
-                                        .next()
-                                        .unwrap_or("")
-                                        .to_string();
+                                    let (path_part, line_opt) = parse_search_path_and_line(&line_hit);
+                                    let row_idx = total_nav_items;
+                                    total_nav_items += 1;
+                                    let selected = self.search_selected_idx == row_idx;
+                                    let pc_kb = path_part.clone();
+                                    keyboard_actions.push(Box::new(move |_jt, op| {
+                                        if !pc_kb.is_empty() {
+                                            *op = Some((pc_kb, line_opt));
+                                        }
+                                    }));
                                     ui.horizontal(|ui| {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -4381,21 +4640,25 @@ impl CastforgeNativeApp {
                                                         insert_at_file = Some(path_part.clone());
                                                     }
                                                     if ui.small_button("Preview").clicked() {
-                                                        open_preview_path = Some(path_part.clone());
+                                                        open_preview = Some((path_part.clone(), line_opt));
                                                     }
                                                 }
                                                 ui.with_layout(
                                                     egui::Layout::left_to_right(egui::Align::Center),
                                                     |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
+                                                        if ui
+                                                            .selectable_label(
+                                                                selected,
                                                                 egui::RichText::new(&line_hit)
                                                                     .small()
                                                                     .monospace()
                                                                     .color(p.ink),
                                                             )
-                                                            .truncate(),
-                                                        );
+                                                            .clicked()
+                                                            && !path_part.is_empty()
+                                                        {
+                                                            open_preview = Some((path_part.clone(), line_opt));
+                                                        }
                                                     },
                                                 );
                                             },
@@ -4423,6 +4686,13 @@ impl CastforgeNativeApp {
                         );
                         let bm25_hits = self.repo_index.query_bm25(&q_raw, 8);
                         for hit in &bm25_hits {
+                            let row_idx = total_nav_items;
+                            total_nav_items += 1;
+                            let selected = self.search_selected_idx == row_idx;
+                            let path_kb = hit.relative_path.clone();
+                            keyboard_actions.push(Box::new(move |_jt, op| {
+                                *op = Some((path_kb, None));
+                            }));
                             ui.horizontal(|ui| {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -4431,13 +4701,14 @@ impl CastforgeNativeApp {
                                             insert_at_file = Some(hit.relative_path.clone());
                                         }
                                         if ui.small_button("Preview").clicked() {
-                                            open_preview_path = Some(hit.relative_path.clone());
+                                            open_preview = Some((hit.relative_path.clone(), None));
                                         }
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
+                                                if ui
+                                                    .selectable_label(
+                                                        selected,
                                                         egui::RichText::new(format!(
                                                             "{} ({}L)",
                                                             hit.relative_path, hit.line_count
@@ -4446,8 +4717,10 @@ impl CastforgeNativeApp {
                                                         .monospace()
                                                         .color(p.ink),
                                                     )
-                                                    .truncate(),
-                                                );
+                                                    .clicked()
+                                                {
+                                                    open_preview = Some((hit.relative_path.clone(), None));
+                                                }
                                             },
                                         );
                                     },
@@ -4457,6 +4730,14 @@ impl CastforgeNativeApp {
 
                         let sym_hits = self.repo_index.search_symbols(&q_raw, 8);
                         for (path, sym) in sym_hits {
+                            let row_idx = total_nav_items;
+                            total_nav_items += 1;
+                            let selected = self.search_selected_idx == row_idx;
+                            let path_kb = path.clone();
+                            let sym_ln = sym.line;
+                            keyboard_actions.push(Box::new(move |_jt, op| {
+                                *op = Some((path_kb, Some(sym_ln)));
+                            }));
                             ui.horizontal(|ui| {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -4465,13 +4746,14 @@ impl CastforgeNativeApp {
                                             insert_at_file = Some(path.clone());
                                         }
                                         if ui.small_button("Preview").clicked() {
-                                            open_preview_path = Some(path.clone());
+                                            open_preview = Some((path.clone(), Some(sym.line)));
                                         }
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
+                                                if ui
+                                                    .selectable_label(
+                                                        selected,
                                                         egui::RichText::new(format!(
                                                             "{} {}  —  {}:{}",
                                                             sym.kind, sym.name, path, sym.line
@@ -4480,8 +4762,10 @@ impl CastforgeNativeApp {
                                                         .monospace()
                                                         .color(p.blue_fg),
                                                     )
-                                                    .truncate(),
-                                                );
+                                                    .clicked()
+                                                {
+                                                    open_preview = Some((path.clone(), Some(sym.line)));
+                                                }
                                             },
                                         );
                                     },
@@ -4490,7 +4774,6 @@ impl CastforgeNativeApp {
                         }
 
                         if bm25_hits.is_empty() {
-                            // Memory buffer fallback when workspace was just opened
                             let mem_hits: Vec<String> = self
                                 .files
                                 .iter()
@@ -4499,6 +4782,13 @@ impl CastforgeNativeApp {
                                 .map(|f| f.relative_path.clone())
                                 .collect();
                             for path in mem_hits {
+                                let row_idx = total_nav_items;
+                                total_nav_items += 1;
+                                let selected = self.search_selected_idx == row_idx;
+                                let path_kb = path.clone();
+                                keyboard_actions.push(Box::new(move |_jt, op| {
+                                    *op = Some((path_kb, None));
+                                }));
                                 ui.horizontal(|ui| {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -4507,20 +4797,23 @@ impl CastforgeNativeApp {
                                                 insert_at_file = Some(path.clone());
                                             }
                                             if ui.small_button("Preview").clicked() {
-                                                open_preview_path = Some(path.clone());
+                                                open_preview = Some((path.clone(), None));
                                             }
                                             ui.with_layout(
                                                 egui::Layout::left_to_right(egui::Align::Center),
                                                 |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
+                                                    if ui
+                                                        .selectable_label(
+                                                            selected,
                                                             egui::RichText::new(&path)
                                                                 .small()
                                                                 .monospace()
                                                                 .color(p.ink),
                                                         )
-                                                        .truncate(),
-                                                    );
+                                                        .clicked()
+                                                    {
+                                                        open_preview = Some((path.clone(), None));
+                                                    }
                                                 },
                                             );
                                         },
@@ -4531,6 +4824,27 @@ impl CastforgeNativeApp {
                     }
                 });
         });
+
+        if total_nav_items > 0 {
+            if self.search_selected_idx >= total_nav_items {
+                self.search_selected_idx = 0;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                self.search_selected_idx = (self.search_selected_idx + 1) % total_nav_items;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                self.search_selected_idx = if self.search_selected_idx == 0 {
+                    total_nav_items - 1
+                } else {
+                    self.search_selected_idx - 1
+                };
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                if let Some(act) = keyboard_actions.into_iter().nth(self.search_selected_idx) {
+                    act(&mut jump_thread, &mut open_preview);
+                }
+            }
+        }
 
         if modal.should_close() {
             self.search_modal_open = false;
@@ -4544,7 +4858,7 @@ impl CastforgeNativeApp {
             self.navigate_to(PrimaryView::Thread(tid));
             self.search_modal_open = false;
         }
-        if let Some(preview_path) = open_preview_path {
+        if let Some((preview_path, line_opt)) = open_preview {
             let pos = if let Some(idx) = self
                 .files
                 .iter()
@@ -4571,6 +4885,9 @@ impl CastforgeNativeApp {
             };
             if let Some(idx) = pos {
                 self.active_preview_file_idx = Some(idx);
+                self.preview_highlight_line = line_opt;
+                self.scroll_preview_to_highlight = line_opt.is_some();
+                self.editing_preview_file = false;
             }
             self.drawer_open = true;
             self.drawer_tab = DrawerTab::FilesChecks;
@@ -4738,13 +5055,29 @@ impl CastforgeNativeApp {
                 ui.colored_label(p.red_fg, err);
             }
 
+            if let Some(until) = self.pin_lockout_until {
+                if Instant::now() >= until {
+                    self.pin_lockout_until = None;
+                    self.pin_failed_attempts = 0;
+                    self.pin_unlock_error = None;
+                }
+            }
+            let lockout_remaining = self
+                .pin_lockout_until
+                .and_then(|u| u.checked_duration_since(Instant::now()))
+                .map(|d| d.as_secs().max(1));
+
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let locked_out = self.pin_failed_attempts >= 8;
+                let locked_out = lockout_remaining.is_some();
                 let unlock_btn = egui::Button::new(
-                    egui::RichText::new("Unlock Keys")
-                        .color(egui::Color32::WHITE)
-                        .strong(),
+                    egui::RichText::new(if let Some(secs) = lockout_remaining {
+                        format!("Wait {}s...", secs)
+                    } else {
+                        "Unlock Keys".to_string()
+                    })
+                    .color(egui::Color32::WHITE)
+                    .strong(),
                 )
                 .fill(p.accent);
                 if ui
@@ -4766,7 +5099,11 @@ impl CastforgeNativeApp {
             close_now = true;
         }
 
-        if try_unlock && self.pin_failed_attempts < 8 {
+        let still_locked_out = self
+            .pin_lockout_until
+            .map(|u| Instant::now() < u)
+            .unwrap_or(false);
+        if try_unlock && !still_locked_out {
             match unlock_encrypted_git_vault_with_pin(
                 &root,
                 &self.pin_unlock_input,
@@ -4774,6 +5111,7 @@ impl CastforgeNativeApp {
             ) {
                 Ok(unlocked) => {
                     self.pin_failed_attempts = 0;
+                    self.pin_lockout_until = None;
                     self.pin_unlock_input.clear();
                     self.pin_unlock_passphrase.clear();
                     self.pin_unlock_error = None;
@@ -4789,11 +5127,18 @@ impl CastforgeNativeApp {
                 }
                 Err(err) => {
                     self.pin_failed_attempts += 1;
-                    self.pin_unlock_error = Some(if self.pin_failed_attempts >= 8 {
-                        "Too many failed PIN attempts. Restart app to retry.".to_string()
+                    if self.pin_failed_attempts >= 8 {
+                        self.pin_lockout_until = Some(Instant::now() + Duration::from_secs(30));
+                        self.pin_unlock_error = Some(
+                            "Too many failed PIN attempts. Cooldown active for 30 seconds."
+                                .to_string(),
+                        );
                     } else {
-                        format!("{} (attempt {}/8)", err, self.pin_failed_attempts)
-                    });
+                        self.pin_unlock_error = Some(format!(
+                            "{} (attempt {}/8)",
+                            err, self.pin_failed_attempts
+                        ));
+                    }
                 }
             }
         }
@@ -4810,6 +5155,10 @@ impl eframe::App for CastforgeNativeApp {
 
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
             self.search_modal_open = !self.search_modal_open;
+            if self.search_modal_open {
+                self.search_focus_requested = true;
+                self.search_selected_idx = 0;
+            }
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
             self.permission_mode = match self.permission_mode {
@@ -4835,20 +5184,56 @@ impl eframe::App for CastforgeNativeApp {
                     .fill(palette.canvas)
                     .inner_margin(egui::Margin::same(10)),
             )
-            .show(ctx, |ui| match view {
-                PrimaryView::Home => self.render_home_view(ui, palette),
-                PrimaryView::Thread(tid) => self.render_thread_view(ui, palette, tid),
-                PrimaryView::Projects => self.render_projects_view(ui, palette),
-                PrimaryView::Scheduled => self.render_scheduled_view(ui, palette),
-                PrimaryView::Benchmarks => self.render_benchmarks_view(ui, palette),
-                PrimaryView::Customize => self.render_customize_view(ui, palette),
+            .show(ctx, |ui| {
+                if let Some((msg, is_err)) = self.app_notice.clone() {
+                    egui::Frame::new()
+                        .fill(if is_err { palette.red_bg } else { palette.green_bg })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if is_err { palette.red_fg } else { palette.green_fg },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(msg)
+                                        .small()
+                                        .color(if is_err { palette.red_fg } else { palette.green_fg }),
+                                );
+                                if ui.small_button("Dismiss").clicked() {
+                                    self.app_notice = None;
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+                match view {
+                    PrimaryView::Home => self.render_home_view(ui, palette),
+                    PrimaryView::Thread(tid) => self.render_thread_view(ui, palette, tid),
+                    PrimaryView::Projects => self.render_projects_view(ui, palette),
+                    PrimaryView::Scheduled => self.render_scheduled_view(ui, palette),
+                    PrimaryView::Benchmarks => self.render_benchmarks_view(ui, palette),
+                    PrimaryView::Customize => self.render_customize_view(ui, palette),
+                }
             });
 
         self.render_search_modal(ctx, palette);
         self.render_clone_modal(ctx, palette);
         self.render_pin_unlock_modal(ctx, palette);
 
-        if (self.drawer_open && self.drawer_tab == DrawerTab::Terminal)
+        let cur_pty_seq = self
+            .pty_session
+            .as_ref()
+            .map(|p| p.output_sequence())
+            .unwrap_or(0);
+        let pty_active_output = self.drawer_open
+            && self.drawer_tab == DrawerTab::Terminal
+            && cur_pty_seq != self.last_pty_seq;
+        self.last_pty_seq = cur_pty_seq;
+
+        if pty_active_output
             || self.is_running_mission
             || self.is_running_workflow
             || self.is_indexing
@@ -4861,9 +5246,13 @@ impl eframe::App for CastforgeNativeApp {
             || self.is_scanning_local
             || self.is_scanning_cloud
         {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.drawer_open && self.drawer_tab == DrawerTab::Terminal {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        } else if self.pin_lockout_until.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(1));
         } else if self.live_daemon_enabled && self.workspace_root.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_secs(5));
+            ctx.request_repaint_after(Duration::from_secs(5));
         }
     }
 }
@@ -5002,6 +5391,13 @@ fn extract_active_at_query(input: &str) -> Option<&str> {
     }
     let last_token = input.split_whitespace().last()?;
     last_token.strip_prefix('@')
+}
+
+fn parse_search_path_and_line(raw: &str) -> (String, Option<usize>) {
+    let mut parts = raw.splitn(3, ':');
+    let p = parts.next().unwrap_or("").trim().to_string();
+    let ln = parts.next().and_then(|s| s.trim().parse::<usize>().ok());
+    (p, ln)
 }
 
 fn rail_nav_item(ui: &mut egui::Ui, label: &str, active: bool, p: ThemePalette) -> bool {

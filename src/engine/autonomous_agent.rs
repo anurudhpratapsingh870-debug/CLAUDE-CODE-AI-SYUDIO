@@ -1,14 +1,15 @@
 use crate::engine::audit::{record_event, RiskTier, TokenUsage};
-use crate::engine::diagnostics::{run_workspace_diagnostics, DiagnosticsReport};
+use crate::engine::diagnostics::{run_workspace_diagnostics_async, DiagnosticsReport};
 use crate::engine::git_worktree::{
-    create_agent_worktree, detect_file_lock_conflicts, GitWorktreeInfo,
+    commit_worktree_changes, create_agent_worktree, detect_file_lock_conflicts,
+    merge_agent_worktree, remove_agent_worktree, GitWorktreeInfo,
 };
 use crate::engine::hooks_memory::{
     evaluate_pre_tool_hooks, load_agents_md, run_post_tool_hooks, run_stop_hooks,
 };
 use crate::engine::llm_router::{
-    call_provider_with_tools_stream, AutonomousFileEdit, ConversationTurn, ModelRoute,
-    PlannedAgentTask, StreamDelta, ToolResultEntry, ToolSpec,
+    call_provider_with_tools_stream, AutonomousFileEdit, ConversationTurn, ImageAttachment,
+    ModelRoute, NativeToolCall, PlannedAgentTask, StreamDelta, ToolResultEntry, ToolSpec,
 };
 use crate::engine::mcp_client::{invoke_workspace_mcp_tool, probe_all_mcp_servers, McpToolInfo};
 use crate::engine::patch_engine::{
@@ -16,7 +17,7 @@ use crate::engine::patch_engine::{
 };
 use crate::engine::repo_index::{glob_match, LargeRepoIndex};
 use crate::engine::sandbox::{
-    evaluate_command_policy, execute_workspace_command, PolicyVerdict, ShellBackend,
+    evaluate_command_policy, execute_workspace_command_async, PolicyVerdict, ShellBackend,
 };
 use crate::engine::sessions::{expand_at_file_mentions, PermissionMode, ReasoningEffort};
 use crate::engine::web_search::{fetch_public_webpage_clean, search_live_web};
@@ -70,6 +71,7 @@ pub struct AgentExecutionControl {
     pub assistant_text_tx: Option<mpsc::UnboundedSender<String>>,
     pub stream_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
     pub context_tokens_tx: Option<mpsc::UnboundedSender<u64>>,
+    pub image_attachments: Vec<ImageAttachment>,
 }
 
 impl Default for AgentExecutionControl {
@@ -84,6 +86,7 @@ impl Default for AgentExecutionControl {
             assistant_text_tx: None,
             stream_tx: None,
             context_tokens_tx: None,
+            image_attachments: Vec::new(),
         }
     }
 }
@@ -621,6 +624,7 @@ pub async fn run_autonomous_v3_mission_with_control(
                 &mcp_tools,
                 &trace_tx,
                 true,
+                true,
                 &control,
             )
             .await?;
@@ -741,8 +745,49 @@ CRITICAL: Assign strictly non-overlapping owned_files so parallel agents never c
                     sr.edited_files.len(),
                     sr.diagnostics.raw_summary
                 ));
+                if !sr.worktree_branch.starts_with("local/") && !sr.edited_files.is_empty() {
+                    match merge_agent_worktree(workspace_root, &sr.worktree_branch) {
+                        Ok(merge_msg) => {
+                            verification_notes.push(format!(
+                                "Merged worktree '{}' into workspace ({}).",
+                                sr.worktree_branch,
+                                if merge_msg.is_empty() { "clean merge" } else { &merge_msg }
+                            ));
+                            emit_trace(
+                                &trace_tx,
+                                &sr.agent_name,
+                                Some(sr.worktree_branch.clone()),
+                                0,
+                                "merge_worktree",
+                                "done",
+                                format!("Merged worktree '{}' back into main repo", sr.worktree_branch),
+                                None,
+                                None,
+                            );
+                            let _ = remove_agent_worktree(workspace_root, Path::new(&sr.worktree_path));
+                        }
+                        Err(merge_err) => {
+                            verification_notes.push(format!(
+                                "Merge conflict/warning on '{}' (aborted safely; worktree preserved): {}",
+                                sr.worktree_branch, merge_err
+                            ));
+                            emit_trace(
+                                &trace_tx,
+                                &sr.agent_name,
+                                Some(sr.worktree_branch.clone()),
+                                0,
+                                "merge_worktree",
+                                "error",
+                                format!("Merge aborted cleanly on '{}': {}", sr.worktree_branch, merge_err),
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                }
             }
-            let diagnostics = run_workspace_diagnostics(workspace_root);
+            let diagnostics =
+                run_workspace_diagnostics_async(workspace_root, Some(&control.cancel)).await;
             return Ok(AutonomousMissionOutcome {
                 model_used,
                 architecture_summary,
@@ -775,6 +820,7 @@ CRITICAL: Assign strictly non-overlapping owned_files so parallel agents never c
             &mcp_tools,
             &trace_tx,
             false,
+            true,
             &control,
         )
         .await?;
@@ -871,6 +917,8 @@ async fn run_parallel_worktree_swarm(
         let mcp_cloned = mcp_tools.to_vec();
         let tx_cloned = trace_tx.clone();
         let ctrl_cloned = control.clone();
+        let used_isolated_wt = wt_info.is_some();
+        let task_title = task.title.clone();
 
         join_set.spawn(async move {
             let local_index = LargeRepoIndex::build(&target_dir, None);
@@ -886,26 +934,39 @@ async fn run_parallel_worktree_swarm(
                 &mcp_cloned,
                 &tx_cloned,
                 false,
+                false,
                 &ctrl_cloned,
             )
             .await
             {
-                Ok((summary, edits, _notes, diags, usage, _heals, _model, _reasoning)) => SwarmAgentResult {
-                    agent_name,
-                    worktree_branch: wt_branch_label,
-                    worktree_path: target_dir.to_string_lossy().to_string(),
-                    summary,
-                    edited_files: edits,
-                    diagnostics: diags,
-                    usage,
-                },
+                Ok((summary, edits, _notes, diags, usage, _heals, _model, _reasoning)) => {
+                    if used_isolated_wt && !edits.is_empty() {
+                        let _ = commit_worktree_changes(
+                            &target_dir,
+                            &format!("Swarm [{}]: {}", agent_name, task_title),
+                        );
+                    }
+                    SwarmAgentResult {
+                        agent_name,
+                        worktree_branch: wt_branch_label,
+                        worktree_path: target_dir.to_string_lossy().to_string(),
+                        summary,
+                        edited_files: edits,
+                        diagnostics: diags,
+                        usage,
+                    }
+                }
                 Err(err) => SwarmAgentResult {
                     agent_name,
                     worktree_branch: wt_branch_label,
                     worktree_path: target_dir.to_string_lossy().to_string(),
                     summary: format!("Agent stopped: {}", err),
                     edited_files: Vec::new(),
-                    diagnostics: run_workspace_diagnostics(&target_dir),
+                    diagnostics: run_workspace_diagnostics_async(
+                        &target_dir,
+                        Some(&ctrl_cloned.cancel),
+                    )
+                    .await,
                     usage: TokenUsage::default(),
                 },
             }
@@ -921,6 +982,13 @@ async fn run_parallel_worktree_swarm(
     results
 }
 
+fn is_pure_readonly_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file_lines" | "list_dir" | "web_search" | "web_fetch"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_native_tool_agent_loop(
     workspace_root: &Path,
@@ -934,6 +1002,7 @@ async fn run_native_tool_agent_loop(
     mcp_tools: &[McpToolInfo],
     trace_tx: &mpsc::UnboundedSender<AgentTraceStep>,
     read_only_plan: bool,
+    allow_subagent: bool,
     control: &AgentExecutionControl,
 ) -> Result<(
     String,
@@ -945,11 +1014,14 @@ async fn run_native_tool_agent_loop(
     String,
     Option<String>,
 )> {
-    let tools = if read_only_plan {
+    let mut tools = if read_only_plan {
         build_read_only_tool_specs(mcp_tools)
     } else {
         build_native_tool_specs(mcp_tools)
     };
+    if !allow_subagent {
+        tools.retain(|t| t.name != "spawn_subagent");
+    }
     let repo_map = repo_index.build_repo_map_for_prompt(workspace_root, brief, 9_000);
     let scope_rule = match owned_files_scope {
         Some(list) => format!(
@@ -1018,10 +1090,16 @@ WORKFLOW:\n\
         )
     };
 
-    let mut conversation: Vec<ConversationTurn> = vec![ConversationTurn::UserText(format!(
-        "TASK:\n{}\n\n{}",
-        brief, repo_map
-    ))];
+    let initial_prompt = format!("TASK:\n{}\n\n{}", brief, repo_map);
+    let mut conversation: Vec<ConversationTurn> =
+        if allow_subagent && !control.image_attachments.is_empty() {
+            vec![ConversationTurn::UserWithImages {
+                text: initial_prompt,
+                images: control.image_attachments.clone(),
+            }]
+        } else {
+            vec![ConversationTurn::UserText(initial_prompt)]
+        };
 
     let mut total_usage = TokenUsage::default();
     let mut edited_files: Vec<AutonomousFileEdit> = Vec::new();
@@ -1099,32 +1177,23 @@ WORKFLOW:\n\
             break;
         }
 
-        let mut tool_results = Vec::with_capacity(response.tool_calls.len());
-        for tc in &response.tool_calls {
-            if control.is_cancelled() {
-                bail!("Mission cancelled by user.");
-            }
-            let obs = dispatch_native_tool(
-                workspace_root,
-                repo_index,
-                agent_name,
-                worktree_branch.clone(),
-                turn,
-                &tc.name,
-                &tc.arguments,
-                owned_files_scope,
-                read_only_plan,
-                control,
-                &mut edited_files,
-                trace_tx,
-            )
-            .await;
-            tool_results.push(ToolResultEntry {
-                tool_call_id: tc.id.clone(),
-                tool_name: tc.name.clone(),
-                output: obs,
-            });
-        }
+        let tool_results = dispatch_tool_calls_turn(
+            workspace_root,
+            repo_index,
+            agent_name,
+            worktree_branch.clone(),
+            turn,
+            &response.tool_calls,
+            owned_files_scope,
+            route,
+            mcp_tools,
+            read_only_plan,
+            control,
+            &mut edited_files,
+            &mut total_usage,
+            trace_tx,
+        )
+        .await?;
 
         conversation.push(ConversationTurn::AssistantTurn {
             text: response.text.clone(),
@@ -1134,7 +1203,8 @@ WORKFLOW:\n\
     }
 
     if read_only_plan {
-        let diagnostics = run_workspace_diagnostics(workspace_root);
+        let diagnostics =
+            run_workspace_diagnostics_async(workspace_root, Some(&control.cancel)).await;
         let reasoning_opt = if reasoning_acc.trim().is_empty() {
             None
         } else {
@@ -1153,7 +1223,8 @@ WORKFLOW:\n\
     }
 
     // Automatic Self-Healing Compiler Verification Loop
-    let mut diagnostics = run_workspace_diagnostics(workspace_root);
+    let mut diagnostics =
+        run_workspace_diagnostics_async(workspace_root, Some(&control.cancel)).await;
     let mut heal_attempts = 0usize;
 
     emit_trace(
@@ -1224,38 +1295,30 @@ WORKFLOW:\n\
                     }
                     break;
                 }
-                let mut tool_results = Vec::with_capacity(resp.tool_calls.len());
-                for tc in &resp.tool_calls {
-                    if control.is_cancelled() {
-                        bail!("Mission cancelled by user.");
-                    }
-                    let obs = dispatch_native_tool(
-                        workspace_root,
-                        repo_index,
-                        agent_name,
-                        worktree_branch.clone(),
-                        max_turns + 1 + heal_attempts,
-                        &tc.name,
-                        &tc.arguments,
-                        owned_files_scope,
-                        false,
-                        control,
-                        &mut edited_files,
-                        trace_tx,
-                    )
-                    .await;
-                    tool_results.push(ToolResultEntry {
-                        tool_call_id: tc.id.clone(),
-                        tool_name: tc.name.clone(),
-                        output: obs,
-                    });
-                }
+                let tool_results = dispatch_tool_calls_turn(
+                    workspace_root,
+                    repo_index,
+                    agent_name,
+                    worktree_branch.clone(),
+                    max_turns + 1 + heal_attempts,
+                    &resp.tool_calls,
+                    owned_files_scope,
+                    route,
+                    mcp_tools,
+                    false,
+                    control,
+                    &mut edited_files,
+                    &mut total_usage,
+                    trace_tx,
+                )
+                .await?;
                 conversation.push(ConversationTurn::AssistantTurn {
                     text: resp.text,
                     tool_calls: resp.tool_calls,
                 });
                 conversation.push(ConversationTurn::ToolResults(tool_results));
-                diagnostics = run_workspace_diagnostics(workspace_root);
+                diagnostics =
+                    run_workspace_diagnostics_async(workspace_root, Some(&control.cancel)).await;
                 notes.push(format!(
                     "Self-heal #{}: {}",
                     heal_attempts, diagnostics.raw_summary
@@ -1364,38 +1427,30 @@ WORKFLOW:\n\
                     }
                     break;
                 }
-                let mut tool_results = Vec::with_capacity(resp.tool_calls.len());
-                for tc in &resp.tool_calls {
-                    if control.is_cancelled() {
-                        bail!("Mission cancelled by user.");
-                    }
-                    let obs = dispatch_native_tool(
-                        workspace_root,
-                        repo_index,
-                        agent_name,
-                        worktree_branch.clone(),
-                        max_turns + 4 + heal_attempts,
-                        &tc.name,
-                        &tc.arguments,
-                        owned_files_scope,
-                        false,
-                        control,
-                        &mut edited_files,
-                        trace_tx,
-                    )
-                    .await;
-                    tool_results.push(ToolResultEntry {
-                        tool_call_id: tc.id.clone(),
-                        tool_name: tc.name.clone(),
-                        output: obs,
-                    });
-                }
+                let tool_results = dispatch_tool_calls_turn(
+                    workspace_root,
+                    repo_index,
+                    agent_name,
+                    worktree_branch.clone(),
+                    max_turns + 4 + heal_attempts,
+                    &resp.tool_calls,
+                    owned_files_scope,
+                    route,
+                    mcp_tools,
+                    false,
+                    control,
+                    &mut edited_files,
+                    &mut total_usage,
+                    trace_tx,
+                )
+                .await?;
                 conversation.push(ConversationTurn::AssistantTurn {
                     text: resp.text,
                     tool_calls: resp.tool_calls,
                 });
                 conversation.push(ConversationTurn::ToolResults(tool_results));
-                diagnostics = run_workspace_diagnostics(workspace_root);
+                diagnostics =
+                    run_workspace_diagnostics_async(workspace_root, Some(&control.cancel)).await;
             }
             Err(e) => {
                 if control.is_cancelled() {
@@ -1512,6 +1567,236 @@ async fn request_operator_approval(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn dispatch_tool_calls_turn(
+    workspace_root: &Path,
+    repo_index: &LargeRepoIndex,
+    agent_name: &str,
+    worktree_branch: Option<String>,
+    turn: usize,
+    tool_calls: &[NativeToolCall],
+    owned_files_scope: Option<&[String]>,
+    route: &ModelRoute,
+    mcp_tools: &[McpToolInfo],
+    read_only_plan: bool,
+    control: &AgentExecutionControl,
+    edited_files: &mut Vec<AutonomousFileEdit>,
+    total_usage: &mut TokenUsage,
+    trace_tx: &mpsc::UnboundedSender<AgentTraceStep>,
+) -> Result<Vec<ToolResultEntry>> {
+    if tool_calls.len() > 1 && tool_calls.iter().all(|tc| is_pure_readonly_tool(&tc.name)) {
+        // Execute multi-file / web read-only batch concurrently via JoinSet while preserving exact call order
+        let mut set: JoinSet<(usize, ToolResultEntry)> = JoinSet::new();
+        for (idx, tc) in tool_calls.iter().enumerate() {
+            let root = workspace_root.to_path_buf();
+            let agent = agent_name.to_string();
+            let branch = worktree_branch.clone();
+            let call = tc.clone();
+            let tx = trace_tx.clone();
+            set.spawn(async move {
+                let target = call.arguments["path"]
+                    .as_str()
+                    .or_else(|| call.arguments["query"].as_str())
+                    .or_else(|| call.arguments["url"].as_str())
+                    .unwrap_or("");
+                for hook_res in evaluate_pre_tool_hooks(&root, &call.name, target) {
+                    if hook_res.blocked {
+                        let out = format!(
+                            "BLOCKED BY PRE_TOOL_USE HOOK ({}): {}",
+                            hook_res.rule_name, hook_res.output
+                        );
+                        return (
+                            idx,
+                            ToolResultEntry {
+                                tool_call_id: call.id,
+                                tool_name: call.name,
+                                output: out,
+                            },
+                        );
+                    }
+                }
+                let output = match call.name.as_str() {
+                    "read_file_lines" => {
+                        let path = call.arguments["path"].as_str().unwrap_or("");
+                        let start = call.arguments["start_line"].as_u64().unwrap_or(1) as usize;
+                        let max_lines = call.arguments["max_lines"].as_u64().unwrap_or(160) as usize;
+                        match read_file_line_slice(&root, path, start, max_lines) {
+                            Ok(slice) => {
+                                emit_trace(
+                                    &tx,
+                                    &agent,
+                                    branch,
+                                    turn,
+                                    "read_file_lines",
+                                    "done",
+                                    format!("Read {} (from line {})", path, start),
+                                    Some(path.to_string()),
+                                    None,
+                                );
+                                slice
+                            }
+                            Err(e) => format!("ERROR: {}", e),
+                        }
+                    }
+                    "list_dir" => {
+                        let rel_dir = call.arguments["path"].as_str().unwrap_or(".").trim();
+                        let target_dir = if rel_dir.is_empty() || rel_dir == "." {
+                            Ok(root.clone())
+                        } else {
+                            resolve_confined_path(&root, rel_dir)
+                        };
+                        match target_dir.and_then(|d| Ok(fs::read_dir(d)?)) {
+                            Ok(rd) => {
+                                let mut rows = Vec::new();
+                                for entry in rd.flatten().take(100) {
+                                    let name = entry.file_name().to_string_lossy().to_string();
+                                    if name == ".env" || name.starts_with(".env.") {
+                                        continue;
+                                    }
+                                    if let Ok(meta) = entry.metadata() {
+                                        if meta.is_dir() {
+                                            rows.push(format!("[DIR]  {}/", name));
+                                        } else {
+                                            rows.push(format!("[FILE] {} ({} bytes)", name, meta.len()));
+                                        }
+                                    }
+                                }
+                                rows.sort();
+                                emit_trace(
+                                    &tx,
+                                    &agent,
+                                    branch,
+                                    turn,
+                                    "list_dir",
+                                    "done",
+                                    format!("Listed '{}' ({} entries)", rel_dir, rows.len()),
+                                    Some(rel_dir.to_string()),
+                                    None,
+                                );
+                                rows.join("\n")
+                            }
+                            Err(e) => format!("ERROR listing '{}': {}", rel_dir, e),
+                        }
+                    }
+                    "web_search" => {
+                        let query = call.arguments["query"].as_str().unwrap_or("").trim();
+                        match search_live_web(query, None).await {
+                            Ok(res) => {
+                                emit_trace(
+                                    &tx,
+                                    &agent,
+                                    branch,
+                                    turn,
+                                    "web_search",
+                                    "done",
+                                    format!(
+                                        "Web search '{}' -> {} reference(s)",
+                                        query,
+                                        res.citations.len()
+                                    ),
+                                    None,
+                                    Some(res.summary.clone()),
+                                );
+                                let refs = res
+                                    .citations
+                                    .iter()
+                                    .take(5)
+                                    .map(|c| format!("- {} ({}): {}", c.title, c.uri, c.snippet))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                format!("SUMMARY:\n{}\nREFERENCES:\n{}", res.summary, refs)
+                            }
+                            Err(e) => format!("WEB SEARCH ERROR: {}", e),
+                        }
+                    }
+                    "web_fetch" => {
+                        let raw_url = call.arguments["url"].as_str().unwrap_or("").trim();
+                        match fetch_public_webpage_clean(raw_url, 6_000).await {
+                            Ok((status, clean)) => {
+                                emit_trace(
+                                    &tx,
+                                    &agent,
+                                    branch,
+                                    turn,
+                                    "web_fetch",
+                                    "done",
+                                    format!("Fetched {} (HTTP {})", raw_url, status),
+                                    None,
+                                    None,
+                                );
+                                format!("HTTP {}\n{}", status, clean)
+                            }
+                            Err(e) => format!("WEB FETCH ERROR: {}", e),
+                        }
+                    }
+                    other => format!("Unknown readonly tool '{}'", other),
+                };
+                (
+                    idx,
+                    ToolResultEntry {
+                        tool_call_id: call.id,
+                        tool_name: call.name,
+                        output,
+                    },
+                )
+            });
+        }
+        let mut ordered: Vec<Option<ToolResultEntry>> = vec![None; tool_calls.len()];
+        while let Some(res) = set.join_next().await {
+            if control.is_cancelled() {
+                bail!("Mission cancelled by user.");
+            }
+            if let Ok((idx, entry)) = res {
+                if idx < ordered.len() {
+                    ordered[idx] = Some(entry);
+                }
+            }
+        }
+        return Ok(ordered
+            .into_iter()
+            .enumerate()
+            .map(|(i, opt)| {
+                opt.unwrap_or_else(|| ToolResultEntry {
+                    tool_call_id: tool_calls[i].id.clone(),
+                    tool_name: tool_calls[i].name.clone(),
+                    output: "ERROR: Read-only task cancelled or panicked.".to_string(),
+                })
+            })
+            .collect());
+    }
+
+    let mut tool_results = Vec::with_capacity(tool_calls.len());
+    for tc in tool_calls {
+        if control.is_cancelled() {
+            bail!("Mission cancelled by user.");
+        }
+        let obs = dispatch_native_tool(
+            workspace_root,
+            repo_index,
+            agent_name,
+            worktree_branch.clone(),
+            turn,
+            &tc.name,
+            &tc.arguments,
+            owned_files_scope,
+            route,
+            mcp_tools,
+            read_only_plan,
+            control,
+            edited_files,
+            total_usage,
+            trace_tx,
+        )
+        .await;
+        tool_results.push(ToolResultEntry {
+            tool_call_id: tc.id.clone(),
+            tool_name: tc.name.clone(),
+            output: obs,
+        });
+    }
+    Ok(tool_results)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_native_tool(
     workspace_root: &Path,
     repo_index: &LargeRepoIndex,
@@ -1521,9 +1806,12 @@ async fn dispatch_native_tool(
     tool_name: &str,
     args: &serde_json::Value,
     owned_files_scope: Option<&[String]>,
+    route: &ModelRoute,
+    mcp_tools: &[McpToolInfo],
     read_only_plan: bool,
     control: &AgentExecutionControl,
     edited_files: &mut Vec<AutonomousFileEdit>,
+    total_usage: &mut TokenUsage,
     trace_tx: &mpsc::UnboundedSender<AgentTraceStep>,
 ) -> String {
     if read_only_plan
@@ -2054,7 +2342,8 @@ async fn dispatch_native_tool(
             }
         }
         "run_diagnostics" => {
-            let report = run_workspace_diagnostics(workspace_root);
+            let report =
+                run_workspace_diagnostics_async(workspace_root, Some(&control.cancel)).await;
             emit_trace(
                 trace_tx,
                 agent_name,
@@ -2123,12 +2412,15 @@ async fn dispatch_native_tool(
                 }
             }
 
-            let res = execute_workspace_command(
+            let res = execute_workspace_command_async(
                 workspace_root,
                 cmd,
                 ShellBackend::DirectTool,
                 approved_override,
-            );
+                120,
+                Some(&control.cancel),
+            )
+            .await;
             record_event(
                 workspace_root,
                 agent_name,
@@ -2194,8 +2486,15 @@ async fn dispatch_native_tool(
                 "branches" => "git branch -a".to_string(),
                 _ => "git status --short".to_string(),
             };
-            let res =
-                execute_workspace_command(workspace_root, &git_cmd, ShellBackend::DirectTool, false);
+            let res = execute_workspace_command_async(
+                workspace_root,
+                &git_cmd,
+                ShellBackend::DirectTool,
+                false,
+                45,
+                Some(&control.cancel),
+            )
+            .await;
             emit_trace(
                 trace_tx,
                 agent_name,
@@ -2305,29 +2604,82 @@ async fn dispatch_native_tool(
         "spawn_subagent" => {
             let role = args["role"].as_str().unwrap_or("Subagent Explorer");
             let question = args["question"].as_str().unwrap_or("");
-            let hits = repo_index.query_bm25(question, 6);
-            let mut report_lines = vec![format!("Subagent [{}] findings for '{}':", role, question)];
-            for h in &hits {
-                report_lines.push(format!(
-                    "- {} (BM25 {:.2}, {} lines, symbols: {:?})",
-                    h.relative_path, h.score, h.line_count, h.matched_symbols
-                ));
-                if let Ok(slice) = read_file_line_slice(workspace_root, &h.relative_path, 1, 35) {
-                    report_lines.push(slice);
-                }
-            }
             emit_trace(
                 trace_tx,
                 agent_name,
-                worktree_branch,
+                worktree_branch.clone(),
                 turn,
                 "spawn_subagent",
-                "done",
-                format!("Subagent [{}] inspected {} relevant file(s)", role, hits.len()),
-                hits.first().map(|h| h.relative_path.clone()),
+                "running",
+                format!("Delegating read-only subagent [{}]: {}", role, question),
+                None,
                 None,
             );
-            report_lines.join("\n")
+            let sub_control = AgentExecutionControl {
+                cancel: control.cancel.clone(),
+                permission_mode: PermissionMode::Plan,
+                session_allowlist: control.session_allowlist.clone(),
+                ..Default::default()
+            };
+            let sub_agent_label = format!("Subagent ({})", role);
+            match Box::pin(run_native_tool_agent_loop(
+                workspace_root,
+                repo_index,
+                &sub_agent_label,
+                worktree_branch.clone(),
+                question,
+                None,
+                route,
+                ReasoningEffort::Low,
+                mcp_tools,
+                trace_tx,
+                true,
+                false,
+                &sub_control,
+            ))
+            .await
+            {
+                Ok((summary, _edits, _notes, _diags, sub_usage, _heals, _model, _reasoning)) => {
+                    total_usage.accumulate(&sub_usage);
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "spawn_subagent",
+                        "done",
+                        format!("Subagent [{}] completed deep inspection", role),
+                        None,
+                        None,
+                    );
+                    format!("Subagent [{}] answer:\n{}", role, summary)
+                }
+                Err(sub_err) => {
+                    let hits = repo_index.query_bm25(question, 6);
+                    let mut report_lines = vec![format!(
+                        "Subagent [{}] fallback (reason: {}):",
+                        role, sub_err
+                    )];
+                    for h in &hits {
+                        report_lines.push(format!(
+                            "- {} (BM25 {:.2}, {} lines, symbols: {:?})",
+                            h.relative_path, h.score, h.line_count, h.matched_symbols
+                        ));
+                    }
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "spawn_subagent",
+                        "error",
+                        format!("Subagent [{}] fell back to BM25 ({})", role, sub_err),
+                        None,
+                        None,
+                    );
+                    report_lines.join("\n")
+                }
+            }
         }
         "mcp_call" => {
             let server = args["server"].as_str().unwrap_or("");
@@ -2457,6 +2809,10 @@ pub fn compact_conversation_turns(conversation: &mut Vec<ConversationTurn>) {
             ConversationTurn::UserText(txt) => {
                 let s: String = txt.chars().take(180).collect();
                 format!("[user] {}", s.replace('\n', " "))
+            }
+            ConversationTurn::UserWithImages { text, images } => {
+                let s: String = text.chars().take(180).collect();
+                format!("[user +{} image(s)] {}", images.len(), s.replace('\n', " "))
             }
             ConversationTurn::AssistantTurn { text, tool_calls } => {
                 let names: Vec<&str> = tool_calls.iter().map(|c| c.name.as_str()).collect();

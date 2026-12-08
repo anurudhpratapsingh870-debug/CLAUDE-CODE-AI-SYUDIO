@@ -1,8 +1,11 @@
-use super::theme::ThemePalette;
+use super::theme::{bold_font_id, ThemePalette};
 use eframe::egui;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
-/// Renders Markdown (fenced code blocks with Copy button, headings, lists, blockquotes,
-/// horizontal rules, inline `code` and **bold**) cleanly inside egui 0.31.
+/// Renders Markdown (syntax-highlighted fenced code blocks with Copy button, GFM pipe tables,
+/// headings with real bold font weight, lists, blockquotes, horizontal rules, inline `code`,
+/// **bold**, *italic*, ~~strikethrough~~, and clickable `[label](url)` links) cleanly in egui 0.31.
 pub fn render_markdown_message(ui: &mut egui::Ui, text: &str, p: ThemePalette, id_prefix: &str) {
     let blocks = parse_markdown_blocks(text);
     for (idx, block) in blocks.iter().enumerate() {
@@ -43,15 +46,48 @@ pub fn render_markdown_message(ui: &mut egui::Ui, text: &str, p: ThemePalette, i
                             .id_salt(format!("{}_code_{}", id_prefix, idx))
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(code)
-                                            .monospace()
-                                            .size(12.5)
-                                            .color(p.ink),
-                                    )
-                                    .selectable(true),
-                                );
+                                let job = build_highlighted_code_job(lang, code, p, 12.5);
+                                ui.add(egui::Label::new(job).selectable(true));
+                            });
+                    });
+                ui.add_space(4.0);
+            }
+            MdBlock::Table { headers, rows } => {
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::horizontal()
+                            .id_salt(format!("{}_tbl_scroll_{}", id_prefix, idx))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                egui::Grid::new(format!("{}_tbl_{}", id_prefix, idx))
+                                    .striped(true)
+                                    .spacing([14.0, 6.0])
+                                    .show(ui, |ui| {
+                                        for h in headers {
+                                            ui.label(
+                                                egui::RichText::new(h)
+                                                    .font(bold_font_id(13.0))
+                                                    .color(p.ink),
+                                            );
+                                        }
+                                        ui.end_row();
+                                        for row in rows {
+                                            for col_i in 0..headers.len() {
+                                                let cell = row
+                                                    .get(col_i)
+                                                    .map(|s| s.as_str())
+                                                    .unwrap_or("");
+                                                render_inline_text(ui, cell, p, 12.5, false, p.ink);
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
                             });
                     });
                 ui.add_space(4.0);
@@ -59,7 +95,7 @@ pub fn render_markdown_message(ui: &mut egui::Ui, text: &str, p: ThemePalette, i
             MdBlock::Heading { level, text } => {
                 ui.add_space(if *level <= 2 { 6.0 } else { 4.0 });
                 let size = match level {
-                    1 => 18.0,
+                    1 => 18.5,
                     2 => 16.0,
                     3 => 14.5,
                     _ => 13.5,
@@ -88,8 +124,7 @@ pub fn render_markdown_message(ui: &mut egui::Ui, text: &str, p: ThemePalette, i
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(prefix)
-                            .size(13.5)
-                            .strong()
+                            .font(bold_font_id(13.5))
                             .color(p.accent),
                     );
                     let body_w = ui.available_width().max(60.0);
@@ -111,8 +146,17 @@ pub fn render_markdown_message(ui: &mut egui::Ui, text: &str, p: ThemePalette, i
     }
 }
 
-/// Renders unified diff hunks (`+`, `-`, `@@`) with semantic coloring inside tool trace cards or drawers.
+/// Renders unified diff hunks (`+`, `-`, `@@`) with semantic coloring and stateful expand/collapse toggle.
 pub fn render_inline_diff_preview(ui: &mut egui::Ui, diff_text: &str, p: ThemePalette) {
+    let mut hasher = DefaultHasher::new();
+    diff_text.hash(&mut hasher);
+    let diff_id = egui::Id::new(("cf_inline_diff_exp", hasher.finish()));
+    let total_lines = diff_text.lines().count();
+    let expanded = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(diff_id).unwrap_or(false));
+    let limit = if expanded { total_lines } else { 32 };
+
     egui::Frame::new()
         .fill(p.rail)
         .stroke(egui::Stroke::new(1.0_f32, p.border))
@@ -120,7 +164,7 @@ pub fn render_inline_diff_preview(ui: &mut egui::Ui, diff_text: &str, p: ThemePa
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            for line in diff_text.lines().take(32) {
+            for line in diff_text.lines().take(limit) {
                 let (fg, bg) = if line.starts_with('+') && !line.starts_with("+++") {
                     (p.green_fg, p.green_bg)
                 } else if line.starts_with('-') && !line.starts_with("---") {
@@ -143,16 +187,50 @@ pub fn render_inline_diff_preview(ui: &mut egui::Ui, diff_text: &str, p: ThemePa
                         );
                     });
             }
+            if total_lines > 32 {
+                ui.add_space(4.0);
+                let btn_label = if expanded {
+                    "Collapse diff"
+                } else {
+                    &format!("Show all {} lines (+{} hidden)", total_lines, total_lines - 32)
+                };
+                if ui.small_button(btn_label).clicked() {
+                    ui.ctx().data_mut(|d| d.insert_temp(diff_id, !expanded));
+                }
+            }
         });
 }
 
 enum MdBlock {
     CodeBlock { lang: String, code: String },
+    Table { headers: Vec<String>, rows: Vec<Vec<String>> },
     Heading { level: u8, text: String },
     Divider,
     Blockquote(String),
     Bullet { prefix: String, body: String },
     Paragraph(String),
+}
+
+fn is_table_separator(line: &str) -> bool {
+    let t = line.trim();
+    if !t.contains('|') || !t.contains('-') {
+        return false;
+    }
+    t.chars()
+        .all(|c| c == '|' || c == '-' || c == ':' || c == ' ' || c == '\t')
+}
+
+fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed.strip_prefix('|').unwrap_or(trimmed));
+    inner
+        .split('|')
+        .map(|c| c.trim().to_string())
+        .collect()
 }
 
 fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
@@ -161,6 +239,7 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
     let mut code_lang = String::new();
     let mut code_lines: Vec<String> = Vec::new();
     let mut para_lines: Vec<String> = Vec::new();
+    let lines: Vec<&str> = input.lines().collect();
 
     let flush_para = |para_lines: &mut Vec<String>, blocks: &mut Vec<MdBlock>| {
         if !para_lines.is_empty() {
@@ -169,7 +248,9 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
         }
     };
 
-    for raw_line in input.lines() {
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw_line = lines[i];
         let trimmed = raw_line.trim_end();
         if let Some(rest) = trimmed.trim_start().strip_prefix("```") {
             if in_code {
@@ -184,35 +265,62 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
                 in_code = true;
                 code_lang = rest.trim().to_string();
             }
+            i += 1;
             continue;
         }
 
         if in_code {
             code_lines.push(raw_line.to_string());
+            i += 1;
             continue;
         }
 
         let t = trimmed.trim();
         if t.is_empty() {
             flush_para(&mut para_lines, &mut blocks);
+            i += 1;
+            continue;
+        }
+
+        // GFM pipe table detection (`| col1 | col2 |` followed by `| --- | --- |`)
+        if t.contains('|')
+            && i + 1 < lines.len()
+            && is_table_separator(lines[i + 1])
+        {
+            flush_para(&mut para_lines, &mut blocks);
+            let headers = split_table_row(t);
+            let mut rows = Vec::new();
+            i += 2;
+            while i < lines.len() {
+                let rt = lines[i].trim();
+                if rt.is_empty() || !rt.contains('|') {
+                    break;
+                }
+                rows.push(split_table_row(rt));
+                i += 1;
+            }
+            blocks.push(MdBlock::Table { headers, rows });
             continue;
         }
 
         if t == "---" || t == "***" || t == "___" {
             flush_para(&mut para_lines, &mut blocks);
             blocks.push(MdBlock::Divider);
+            i += 1;
             continue;
         }
 
         if let Some(h) = parse_heading_line(t) {
             flush_para(&mut para_lines, &mut blocks);
             blocks.push(h);
+            i += 1;
             continue;
         }
 
         if let Some(q) = t.strip_prefix("> ") {
             flush_para(&mut para_lines, &mut blocks);
             blocks.push(MdBlock::Blockquote(q.trim().to_string()));
+            i += 1;
             continue;
         }
 
@@ -222,6 +330,7 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
                 prefix: "•".to_string(),
                 body: item.trim().to_string(),
             });
+            i += 1;
             continue;
         }
 
@@ -231,10 +340,12 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
                 prefix: num_prefix,
                 body,
             });
+            i += 1;
             continue;
         }
 
         para_lines.push(t.to_string());
+        i += 1;
     }
 
     if in_code {
@@ -275,6 +386,7 @@ fn parse_numbered_list_item(line: &str) -> Option<(String, String)> {
     }
 }
 
+/// Renders inline Markdown formatting (`code`, **bold**, *italic*, ~~strike~~) and clickable `[label](url)` links.
 fn render_inline_text(
     ui: &mut egui::Ui,
     text: &str,
@@ -283,19 +395,90 @@ fn render_inline_text(
     all_bold: bool,
     base_color: egui::Color32,
 ) {
+    if contains_markdown_http_link(text) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let mut rest = text;
+            while !rest.is_empty() {
+                if let Some((start, label, url, consumed_len)) = find_next_markdown_link(rest) {
+                    if start > 0 {
+                        let job = build_inline_layout_job(
+                            &rest[..start],
+                            p,
+                            size,
+                            all_bold,
+                            base_color,
+                        );
+                        ui.add(egui::Label::new(job).selectable(true));
+                    }
+                    ui.hyperlink_to(
+                        egui::RichText::new(label).size(size).color(p.blue_fg),
+                        url,
+                    );
+                    rest = &rest[consumed_len..];
+                } else {
+                    let job = build_inline_layout_job(rest, p, size, all_bold, base_color);
+                    ui.add(egui::Label::new(job).selectable(true));
+                    break;
+                }
+            }
+        });
+        return;
+    }
+
+    let job = build_inline_layout_job(text, p, size, all_bold, base_color);
+    ui.add(egui::Label::new(job).wrap().selectable(true));
+}
+
+fn contains_markdown_http_link(text: &str) -> bool {
+    find_next_markdown_link(text).is_some()
+}
+
+fn find_next_markdown_link(text: &str) -> Option<(usize, &str, &str, usize)> {
+    let mut offset = 0usize;
+    while let Some(open_b) = text[offset..].find('[') {
+        let start = offset + open_b;
+        let after_b = &text[start + 1..];
+        if let Some(close_b) = after_b.find("](") {
+            let label = &after_b[..close_b];
+            let url_start = start + 1 + close_b + 2;
+            if let Some(close_p) = text[url_start..].find(')') {
+                let url = text[url_start..url_start + close_p].trim();
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    return Some((start, label, url, url_start + close_p + 1));
+                }
+            }
+        }
+        offset = start + 1;
+    }
+    None
+}
+
+fn build_inline_layout_job(
+    text: &str,
+    p: ThemePalette,
+    size: f32,
+    all_bold: bool,
+    base_color: egui::Color32,
+) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let mut rest = text;
 
     while !rest.is_empty() {
-        let next_tick = rest.find('`');
-        let next_bold = rest.find("**");
+        let cand_tick = rest.find('`').map(|i| (i, 0u8));
+        let cand_bold = rest.find("**").map(|i| (i, 1u8));
+        let cand_strike = rest.find("~~").map(|i| (i, 2u8));
+        let cand_italic = find_single_asterisk(rest).map(|i| (i, 3u8));
 
-        match (next_tick, next_bold) {
-            (Some(t_idx), b_opt) if b_opt.map(|b| t_idx < b).unwrap_or(true) => {
-                if t_idx > 0 {
-                    append_plain_segment(&mut job, &rest[..t_idx], size, base_color);
-                }
-                let after = &rest[t_idx + 1..];
+        let next = [cand_tick, cand_bold, cand_strike, cand_italic]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(idx, prio)| (*idx, *prio));
+
+        match next {
+            Some((idx, 0)) => {
+                append_styled_segment(&mut job, &rest[..idx], size, all_bold, false, false, base_color);
+                let after = &rest[idx + 1..];
                 if let Some(end) = after.find('`') {
                     job.append(
                         &format!(" {} ", &after[..end]),
@@ -309,46 +492,96 @@ fn render_inline_text(
                     );
                     rest = &after[end + 1..];
                 } else {
-                    append_plain_segment(&mut job, rest, size, base_color);
+                    append_styled_segment(&mut job, rest, size, all_bold, false, false, base_color);
                     break;
                 }
             }
-            (_, Some(b_idx)) => {
-                if b_idx > 0 {
-                    append_plain_segment(&mut job, &rest[..b_idx], size, base_color);
-                }
-                let after = &rest[b_idx + 2..];
+            Some((idx, 1)) => {
+                append_styled_segment(&mut job, &rest[..idx], size, all_bold, false, false, base_color);
+                let after = &rest[idx + 2..];
                 if let Some(end) = after.find("**") {
-                    job.append(
+                    append_styled_segment(&mut job, &after[..end], size + 0.2, true, false, false, p.ink);
+                    rest = &after[end + 2..];
+                } else {
+                    append_styled_segment(&mut job, rest, size, all_bold, false, false, base_color);
+                    break;
+                }
+            }
+            Some((idx, 2)) => {
+                append_styled_segment(&mut job, &rest[..idx], size, all_bold, false, false, base_color);
+                let after = &rest[idx + 2..];
+                if let Some(end) = after.find("~~") {
+                    append_styled_segment(
+                        &mut job,
                         &after[..end],
-                        0.0,
-                        egui::TextFormat {
-                            font_id: egui::FontId::proportional(size + 0.3),
-                            color: p.ink,
-                            ..Default::default()
-                        },
+                        size,
+                        all_bold,
+                        false,
+                        true,
+                        p.ink_muted,
                     );
                     rest = &after[end + 2..];
                 } else {
-                    append_plain_segment(&mut job, rest, size, base_color);
+                    append_styled_segment(&mut job, rest, size, all_bold, false, false, base_color);
+                    break;
+                }
+            }
+            Some((idx, 3)) => {
+                append_styled_segment(&mut job, &rest[..idx], size, all_bold, false, false, base_color);
+                let after = &rest[idx + 1..];
+                if let Some(end) = after.find('*') {
+                    append_styled_segment(
+                        &mut job,
+                        &after[..end],
+                        size,
+                        all_bold,
+                        true,
+                        false,
+                        base_color,
+                    );
+                    rest = &after[end + 1..];
+                } else {
+                    append_styled_segment(&mut job, rest, size, all_bold, false, false, base_color);
                     break;
                 }
             }
             _ => {
-                let sz = if all_bold { size + 0.3 } else { size };
-                append_plain_segment(&mut job, rest, sz, base_color);
+                append_styled_segment(&mut job, rest, size, all_bold, false, false, base_color);
                 break;
             }
         }
     }
 
-    ui.add(egui::Label::new(job).wrap().selectable(true));
+    job
 }
 
-fn append_plain_segment(
+fn find_single_asterisk(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            let next_star = bytes.get(i + 1) == Some(&b'*');
+            let prev_star = i > 0 && bytes[i - 1] == b'*';
+            if !next_star && !prev_star {
+                return Some(i);
+            }
+            while i < bytes.len() && bytes[i] == b'*' {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn append_styled_segment(
     job: &mut egui::text::LayoutJob,
     segment: &str,
     size: f32,
+    bold: bool,
+    italic: bool,
+    strikethrough: bool,
     color: egui::Color32,
 ) {
     if segment.is_empty() {
@@ -358,9 +591,193 @@ fn append_plain_segment(
         segment,
         0.0,
         egui::TextFormat {
-            font_id: egui::FontId::proportional(size),
+            font_id: if bold {
+                bold_font_id(size)
+            } else {
+                egui::FontId::proportional(size)
+            },
             color,
+            italics: italic,
+            strikethrough: if strikethrough {
+                egui::Stroke::new(1.0, color)
+            } else {
+                egui::Stroke::NONE
+            },
             ..Default::default()
         },
     );
+}
+
+/// Lightweight deterministic syntax highlighter for fenced code blocks and file previews.
+pub fn build_highlighted_code_job(
+    lang: &str,
+    code: &str,
+    p: ThemePalette,
+    size: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font_id = egui::FontId::monospace(size);
+    let low_lang = lang.trim().to_lowercase();
+    let hash_comments = matches!(
+        low_lang.as_str(),
+        "py" | "python" | "bash" | "sh" | "zsh" | "toml" | "yaml" | "yml" | "ps1" | "powershell"
+    );
+
+    let total_lines = code.lines().count();
+    for (line_idx, line) in code.split('\n').enumerate() {
+        let mut i = 0usize;
+        let bytes = line.as_bytes();
+        while i < bytes.len() {
+            // Line comments
+            if (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/'))
+                || (bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-'))
+                || (hash_comments && bytes[i] == b'#')
+            {
+                job.append(
+                    &line[i..],
+                    0.0,
+                    egui::TextFormat {
+                        font_id: font_id.clone(),
+                        color: p.ink_muted,
+                        italics: true,
+                        ..Default::default()
+                    },
+                );
+                i = bytes.len();
+                break;
+            }
+
+            // String literals
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                job.append(
+                    &line[start..i],
+                    0.0,
+                    egui::TextFormat {
+                        font_id: font_id.clone(),
+                        color: p.green_fg,
+                        ..Default::default()
+                    },
+                );
+                continue;
+            }
+
+            // Identifiers / Keywords / Numbers
+            if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let tok = &line[start..i];
+                let color = if tok.chars().all(|c| c.is_ascii_digit() || c == '_') {
+                    p.amber_fg
+                } else if is_code_keyword(tok) {
+                    p.blue_fg
+                } else if tok.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+                    p.accent
+                } else {
+                    p.ink
+                };
+                job.append(
+                    tok,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: font_id.clone(),
+                        color,
+                        ..Default::default()
+                    },
+                );
+                continue;
+            }
+
+            // Single non-ASCII or punctuation char step cleanly at UTF-8 char boundary
+            let ch_len = line[i..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
+            let next_i = i + ch_len;
+            job.append(
+                &line[i..next_i],
+                0.0,
+                egui::TextFormat {
+                    font_id: font_id.clone(),
+                    color: p.ink_muted,
+                    ..Default::default()
+                },
+            );
+            i = next_i;
+        }
+
+        if line_idx + 1 < total_lines.max(1) {
+            job.append(
+                "\n",
+                0.0,
+                egui::TextFormat {
+                    font_id: font_id.clone(),
+                    color: p.ink,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    job
+}
+
+fn is_code_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "fn" | "pub"
+            | "let"
+            | "mut"
+            | "const"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "use"
+            | "mod"
+            | "match"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "loop"
+            | "return"
+            | "async"
+            | "await"
+            | "move"
+            | "where"
+            | "type"
+            | "self"
+            | "Self"
+            | "true"
+            | "false"
+            | "function"
+            | "export"
+            | "import"
+            | "from"
+            | "interface"
+            | "class"
+            | "def"
+            | "None"
+            | "True"
+            | "False"
+            | "func"
+            | "package"
+            | "select"
+    )
 }
