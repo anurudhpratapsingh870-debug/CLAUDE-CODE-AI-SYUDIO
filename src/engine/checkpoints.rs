@@ -67,7 +67,10 @@ pub fn save_checkpoints(workspace_root: &Path, checkpoints: &[WorkspaceCheckpoin
     let serialized = serde_json::to_string_pretty(&trimmed)?;
     let tmp = store.with_extension("json.tmp");
     fs::write(&tmp, serialized)?;
-    fs::rename(&tmp, &store)?;
+    if fs::rename(&tmp, &store).is_err() {
+        let _ = fs::remove_file(&store);
+        fs::rename(&tmp, &store)?;
+    }
     Ok(())
 }
 

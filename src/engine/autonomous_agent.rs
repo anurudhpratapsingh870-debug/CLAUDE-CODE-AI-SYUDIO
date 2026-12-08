@@ -7,19 +7,19 @@ use crate::engine::hooks_memory::{
     evaluate_pre_tool_hooks, load_agents_md, run_post_tool_hooks, run_stop_hooks,
 };
 use crate::engine::llm_router::{
-    call_provider_with_tools, AutonomousFileEdit, ConversationTurn, ModelRoute, PlannedAgentTask,
-    ToolResultEntry, ToolSpec,
+    call_provider_with_tools_stream, AutonomousFileEdit, ConversationTurn, ModelRoute,
+    PlannedAgentTask, StreamDelta, ToolResultEntry, ToolSpec,
 };
 use crate::engine::mcp_client::{invoke_workspace_mcp_tool, probe_all_mcp_servers, McpToolInfo};
 use crate::engine::patch_engine::{
     apply_line_range_edit, apply_surgical_edit, read_file_line_slice, SurgicalPatchRequest,
 };
-use crate::engine::repo_index::LargeRepoIndex;
+use crate::engine::repo_index::{glob_match, LargeRepoIndex};
 use crate::engine::sandbox::{
     evaluate_command_policy, execute_workspace_command, PolicyVerdict, ShellBackend,
 };
 use crate::engine::sessions::{expand_at_file_mentions, PermissionMode, ReasoningEffort};
-use crate::engine::web_search::{search_live_web, validate_public_url};
+use crate::engine::web_search::{fetch_public_webpage_clean, search_live_web};
 use crate::engine::workspace::{resolve_confined_path, write_confined_file, WorkspaceFile};
 use anyhow::{bail, Result};
 use chrono::Utc;
@@ -68,6 +68,8 @@ pub struct AgentExecutionControl {
     pub todo_tx: Option<mpsc::UnboundedSender<Vec<AgentTodoItem>>>,
     pub live_edit_tx: Option<mpsc::UnboundedSender<AutonomousFileEdit>>,
     pub assistant_text_tx: Option<mpsc::UnboundedSender<String>>,
+    pub stream_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
+    pub context_tokens_tx: Option<mpsc::UnboundedSender<u64>>,
 }
 
 impl Default for AgentExecutionControl {
@@ -80,6 +82,8 @@ impl Default for AgentExecutionControl {
             todo_tx: None,
             live_edit_tx: None,
             assistant_text_tx: None,
+            stream_tx: None,
+            context_tokens_tx: None,
         }
     }
 }
@@ -129,6 +133,8 @@ pub struct AutonomousMissionOutcome {
     pub web_citations_count: usize,
     pub mcp_tools_available: usize,
     pub plan_only: bool,
+    #[serde(default)]
+    pub reasoning_trace: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -602,7 +608,7 @@ pub async fn run_autonomous_v3_mission_with_control(
             None,
             None,
         );
-        let (summary, _edits, mut notes, diagnostics, agent_usage, _heals, model_used) =
+        let (summary, _edits, mut notes, diagnostics, agent_usage, _heals, model_used, reasoning_trace) =
             run_native_tool_agent_loop(
                 workspace_root,
                 repo_index,
@@ -639,6 +645,7 @@ pub async fn run_autonomous_v3_mission_with_control(
             web_citations_count,
             mcp_tools_available,
             plan_only: true,
+            reasoning_trace,
         });
     }
 
@@ -749,12 +756,13 @@ CRITICAL: Assign strictly non-overlapping owned_files so parallel agents never c
                 web_citations_count,
                 mcp_tools_available,
                 plan_only: false,
+                reasoning_trace: None,
             });
         }
     }
 
     // 3. Single-Agent Deep Native Tool-Calling Loop (Surgical Patching + Interactive Ask + Context Compaction + Self-Healing)
-    let (summary, edited_files, mut notes, diagnostics, agent_usage, heal_count, model_used) =
+    let (summary, edited_files, mut notes, diagnostics, agent_usage, heal_count, model_used, reasoning_trace) =
         run_native_tool_agent_loop(
             workspace_root,
             repo_index,
@@ -792,6 +800,7 @@ CRITICAL: Assign strictly non-overlapping owned_files so parallel agents never c
         web_citations_count,
         mcp_tools_available,
         plan_only: false,
+        reasoning_trace,
     })
 }
 
@@ -881,7 +890,7 @@ async fn run_parallel_worktree_swarm(
             )
             .await
             {
-                Ok((summary, edits, _notes, diags, usage, _heals, _model)) => SwarmAgentResult {
+                Ok((summary, edits, _notes, diags, usage, _heals, _model, _reasoning)) => SwarmAgentResult {
                     agent_name,
                     worktree_branch: wt_branch_label,
                     worktree_path: target_dir.to_string_lossy().to_string(),
@@ -934,6 +943,7 @@ async fn run_native_tool_agent_loop(
     TokenUsage,
     usize,
     String,
+    Option<String>,
 )> {
     let tools = if read_only_plan {
         build_read_only_tool_specs(mcp_tools)
@@ -995,11 +1005,12 @@ WORKFLOW:\n\
             "You are {}, a Principal Systems Engineer inside Castforge v3.5 (100% Pure Rust Claude Code + Codex workbench).\n\
 {}\n\
 WORKFLOW:\n\
-1. Use search_repo / grep_files / read_file_lines to inspect exact code lines before editing.\n\
-2. Use todo_write on multi-step tasks to track progress live.\n\
-3. Always prefer surgical edit_file (exact old_str -> new_str) or edit_lines instead of rewriting whole files.\n\
-4. After patching, call run_diagnostics and/or run_command to verify tests and compiler health.\n\
-5. When everything is clean and verified, respond with a clear Markdown engineering summary citing changed files and test results, with NO tool calls.{}{}",
+1. If the user asks a simple greeting or general question unrelated to editing files, answer concisely and directly with NO unnecessary tool calls.\n\
+2. For engineering, debugging, or repo questions, use search_repo / grep_files / read_file_lines to inspect exact code lines before replying or editing.\n\
+3. Use todo_write on multi-step coding tasks to track progress live.\n\
+4. Always prefer surgical edit_file (exact old_str -> new_str) or edit_lines instead of rewriting whole files.\n\
+5. After editing files, call run_diagnostics and/or run_command to verify tests and compiler health.\n\
+6. When finished, respond with a clear Markdown engineering summary citing exact files, symbols, and verification results, with NO tool calls.{}{}",
             agent_name,
             effort.prompt_directive(),
             scope_rule,
@@ -1021,7 +1032,9 @@ WORKFLOW:\n\
         String::from("Autonomous patching complete.")
     };
     let mut last_model_used = route.model_slug.clone();
+    let mut reasoning_acc = String::new();
 
+    let mut empty_retry_used = false;
     for turn in 1..=max_turns {
         if control.is_cancelled() {
             bail!("Mission cancelled by user.");
@@ -1044,11 +1057,27 @@ WORKFLOW:\n\
 
         let response = run_cancellable(
             &control.cancel,
-            call_provider_with_tools(route, &system_prompt, &conversation, &tools),
+            call_provider_with_tools_stream(
+                route,
+                &system_prompt,
+                &conversation,
+                &tools,
+                control.stream_tx.clone(),
+            ),
         )
         .await?;
         total_usage.accumulate(&response.usage);
         last_model_used = response.model_used.clone();
+        if let Some(tx) = &control.context_tokens_tx {
+            let ctx_tok = response.usage.input_tokens + response.usage.output_tokens;
+            let _ = tx.send(ctx_tok);
+        }
+        if !response.reasoning.trim().is_empty() {
+            if !reasoning_acc.is_empty() {
+                reasoning_acc.push_str("\n---\n");
+            }
+            reasoning_acc.push_str(response.reasoning.trim());
+        }
 
         if !response.text.trim().is_empty() {
             if let Some(tx) = &control.assistant_text_tx {
@@ -1057,6 +1086,13 @@ WORKFLOW:\n\
         }
 
         if response.tool_calls.is_empty() {
+            if response.text.trim().is_empty() && !empty_retry_used {
+                empty_retry_used = true;
+                conversation.push(ConversationTurn::UserText(
+                    "Your previous response returned empty content and no tool calls. Please inspect/verify or provide your complete answer now.".to_string(),
+                ));
+                continue;
+            }
             if !response.text.trim().is_empty() {
                 final_summary = response.text.trim().to_string();
             }
@@ -1099,6 +1135,11 @@ WORKFLOW:\n\
 
     if read_only_plan {
         let diagnostics = run_workspace_diagnostics(workspace_root);
+        let reasoning_opt = if reasoning_acc.trim().is_empty() {
+            None
+        } else {
+            Some(reasoning_acc)
+        };
         return Ok((
             final_summary,
             edited_files,
@@ -1107,6 +1148,7 @@ WORKFLOW:\n\
             total_usage,
             0,
             last_model_used,
+            reasoning_opt,
         ));
     }
 
@@ -1158,12 +1200,24 @@ WORKFLOW:\n\
 
         match run_cancellable(
             &control.cancel,
-            call_provider_with_tools(route, &system_prompt, &conversation, &tools),
+            call_provider_with_tools_stream(
+                route,
+                &system_prompt,
+                &conversation,
+                &tools,
+                control.stream_tx.clone(),
+            ),
         )
         .await
         {
             Ok(resp) => {
                 total_usage.accumulate(&resp.usage);
+                if !resp.reasoning.trim().is_empty() {
+                    if !reasoning_acc.is_empty() {
+                        reasoning_acc.push_str("\n---\n");
+                    }
+                    reasoning_acc.push_str(resp.reasoning.trim());
+                }
                 if resp.tool_calls.is_empty() {
                     if !resp.text.trim().is_empty() {
                         final_summary = resp.text.trim().to_string();
@@ -1286,13 +1340,28 @@ WORKFLOW:\n\
 
         match run_cancellable(
             &control.cancel,
-            call_provider_with_tools(route, &system_prompt, &conversation, &tools),
+            call_provider_with_tools_stream(
+                route,
+                &system_prompt,
+                &conversation,
+                &tools,
+                control.stream_tx.clone(),
+            ),
         )
         .await
         {
             Ok(resp) => {
                 total_usage.accumulate(&resp.usage);
+                if !resp.reasoning.trim().is_empty() {
+                    if !reasoning_acc.is_empty() {
+                        reasoning_acc.push_str("\n---\n");
+                    }
+                    reasoning_acc.push_str(resp.reasoning.trim());
+                }
                 if resp.tool_calls.is_empty() {
+                    if !resp.text.trim().is_empty() {
+                        final_summary = resp.text.trim().to_string();
+                    }
                     break;
                 }
                 let mut tool_results = Vec::with_capacity(resp.tool_calls.len());
@@ -1338,6 +1407,12 @@ WORKFLOW:\n\
         }
     }
 
+    let reasoning_opt = if reasoning_acc.trim().is_empty() {
+        None
+    } else {
+        Some(reasoning_acc)
+    };
+
     Ok((
         final_summary,
         edited_files,
@@ -1346,6 +1421,7 @@ WORKFLOW:\n\
         total_usage,
         heal_attempts,
         last_model_used,
+        reasoning_opt,
     ))
 }
 
@@ -1522,7 +1598,7 @@ async fn dispatch_native_tool(
     let tool_output = match tool_name {
         "search_repo" => {
             let q = args["query"].as_str().unwrap_or("");
-            let hits = repo_index.query_bm25(q, 10);
+            let hits = repo_index.query_bm25(q, 12);
             emit_trace(
                 trace_tx,
                 agent_name,
@@ -1534,19 +1610,39 @@ async fn dispatch_native_tool(
                 hits.first().map(|h| h.relative_path.clone()),
                 None,
             );
-            hits.iter()
-                .map(|h| {
-                    format!(
-                        "{} (score {:.2}, {} lines) {:?}",
-                        h.relative_path, h.score, h.line_count, h.matched_symbols
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+            if hits.is_empty() {
+                format!(
+                    "No indexed matches found for '{}'. Try `glob_files` (e.g. '**/*') or `grep_files`.",
+                    q
+                )
+            } else {
+                hits.iter()
+                    .map(|h| {
+                        format!(
+                            "{} (score {:.2}, {} lines) {:?}",
+                            h.relative_path, h.score, h.line_count, h.matched_symbols
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
         }
         "grep_files" => {
             let pat = args["pattern"].as_str().unwrap_or("");
-            let matches = repo_index.grep_on_disk(workspace_root, pat, 30);
+            let glob_filter = args["glob"].as_str().unwrap_or("").trim();
+            let raw_matches = repo_index.grep_on_disk(workspace_root, pat, 60);
+            let matches: Vec<String> = if glob_filter.is_empty() {
+                raw_matches.into_iter().take(40).collect()
+            } else {
+                raw_matches
+                    .into_iter()
+                    .filter(|line| {
+                        let path_part = line.split(':').next().unwrap_or("");
+                        glob_match(glob_filter, path_part)
+                    })
+                    .take(40)
+                    .collect()
+            };
             emit_trace(
                 trace_tx,
                 agent_name,
@@ -1555,22 +1651,30 @@ async fn dispatch_native_tool(
                 "grep_files",
                 "done",
                 format!("Grep '{}' -> {} match(es)", pat, matches.len()),
-                None,
+                matches
+                    .first()
+                    .and_then(|l| l.split(':').next())
+                    .map(|s| s.to_string()),
                 None,
             );
-            matches.join("\n")
+            if matches.is_empty() {
+                format!("No content matches found for '{}'.", pat)
+            } else {
+                format!(
+                    "Found {} match(es) for '{}':\n{}",
+                    matches.len(),
+                    pat,
+                    matches.join("\n")
+                )
+            }
         }
         "glob_files" => {
-            let pat = args["pattern"].as_str().unwrap_or("").trim().to_lowercase();
-            let clean_pat = pat.replace('*', "");
+            let pat = args["pattern"].as_str().unwrap_or("").trim();
             let matched: Vec<String> = repo_index
                 .files
                 .iter()
-                .filter(|f| {
-                    let rel = f.relative_path.to_lowercase();
-                    clean_pat.is_empty() || rel.contains(&clean_pat) || rel.ends_with(&clean_pat)
-                })
-                .take(60)
+                .filter(|f| glob_match(pat, &f.relative_path))
+                .take(80)
                 .map(|f| format!("{} ({} lines)", f.relative_path, f.line_count))
                 .collect();
             emit_trace(
@@ -1585,7 +1689,7 @@ async fn dispatch_native_tool(
                 None,
             );
             if matched.is_empty() {
-                "No files matched pattern.".to_string()
+                format!("No files matched glob pattern '{}'.", pat)
             } else {
                 matched.join("\n")
             }
@@ -2140,37 +2244,22 @@ async fn dispatch_native_tool(
         }
         "web_fetch" => {
             let raw_url = args["url"].as_str().unwrap_or("").trim();
-            match validate_public_url(raw_url) {
-                Ok(safe_url) => {
-                    let client = reqwest::Client::builder()
-                        .user_agent("Castforge-Native-Rust/3.5")
-                        .timeout(Duration::from_secs(8))
-                        .build();
-                    match client {
-                        Ok(c) => match c.get(&safe_url).send().await {
-                            Ok(resp) => {
-                                let status = resp.status();
-                                let body = resp.text().await.unwrap_or_default();
-                                let clean: String = body.chars().take(4_000).collect();
-                                emit_trace(
-                                    trace_tx,
-                                    agent_name,
-                                    worktree_branch,
-                                    turn,
-                                    "web_fetch",
-                                    "done",
-                                    format!("Fetched {} ({})", safe_url, status),
-                                    None,
-                                    None,
-                                );
-                                format!("HTTP {}\n{}", status, clean)
-                            }
-                            Err(e) => format!("WEB FETCH ERROR: {}", e),
-                        },
-                        Err(e) => format!("HTTP CLIENT ERROR: {}", e),
-                    }
+            match fetch_public_webpage_clean(raw_url, 6_000).await {
+                Ok((status, clean)) => {
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "web_fetch",
+                        "done",
+                        format!("Fetched {} (HTTP {})", raw_url, status),
+                        None,
+                        None,
+                    );
+                    format!("HTTP {}\n{}", status, clean)
                 }
-                Err(e) => format!("SSRF POLICY BLOCKED URL: {}", e),
+                Err(e) => format!("WEB FETCH ERROR: {}", e),
             }
         }
         "todo_write" => {

@@ -164,6 +164,8 @@ pub struct WorkflowPipeline {
     pub interval_elapsed_secs: u64,
     #[serde(default)]
     pub last_observed_merkle: u64,
+    #[serde(default)]
+    pub last_observed_commit: String,
 }
 
 fn workflows_store_path(workspace_root: &Path) -> PathBuf {
@@ -203,6 +205,7 @@ pub fn default_workflow_pipelines() -> Vec<WorkflowPipeline> {
             last_run_trace: Vec::new(),
             interval_elapsed_secs: 0,
             last_observed_merkle: 0,
+            last_observed_commit: String::new(),
         },
         WorkflowPipeline {
             id: "wf-webhook-pr-reviewer".to_string(),
@@ -237,6 +240,7 @@ pub fn default_workflow_pipelines() -> Vec<WorkflowPipeline> {
             last_run_trace: Vec::new(),
             interval_elapsed_secs: 0,
             last_observed_merkle: 0,
+            last_observed_commit: String::new(),
         },
     ]
 }
@@ -655,12 +659,13 @@ async fn execute_ssrf_safe_http_action(method: &str, url: &str, body_json: &str)
     Ok(text.chars().take(1200).collect())
 }
 
-/// Evaluates which enabled workflows are due to fire right now based on elapsed cron seconds or FNV-1a Merkle root changes.
-/// Returns a list of workflow IDs that should be triggered.
-pub fn evaluate_due_background_workflows(
+/// Evaluates which enabled workflows are due to fire right now based on elapsed cron seconds,
+/// FNV-1a Merkle root changes, or Git HEAD commit hash changes.
+pub fn evaluate_due_background_workflows_with_git(
     workflows: &mut [WorkflowPipeline],
     elapsed_tick_secs: u64,
     current_repo_merkle: u64,
+    current_git_head: Option<&str>,
 ) -> Vec<String> {
     let mut due_ids: Vec<String> = Vec::new();
     for wf in workflows.iter_mut() {
@@ -685,10 +690,28 @@ pub fn evaluate_due_background_workflows(
                     due_ids.push(wf.id.clone());
                 }
             }
-            _ => {}
+            WorkflowTriggerKind::OnGitCommit => {
+                if let Some(head) = current_git_head.map(|h| h.trim()).filter(|h| !h.is_empty()) {
+                    if wf.last_observed_commit.is_empty() {
+                        wf.last_observed_commit = head.to_string();
+                    } else if wf.last_observed_commit != head {
+                        wf.last_observed_commit = head.to_string();
+                        due_ids.push(wf.id.clone());
+                    }
+                }
+            }
+            WorkflowTriggerKind::ManualOnly | WorkflowTriggerKind::LocalWebhook { .. } => {}
         }
     }
     due_ids
+}
+
+pub fn evaluate_due_background_workflows(
+    workflows: &mut [WorkflowPipeline],
+    elapsed_tick_secs: u64,
+    current_repo_merkle: u64,
+) -> Vec<String> {
+    evaluate_due_background_workflows_with_git(workflows, elapsed_tick_secs, current_repo_merkle, None)
 }
 
 /// Spawns a lightweight localhost-only (`127.0.0.1:<port>`) HTTP webhook receiver in Tokio.
@@ -807,6 +830,7 @@ mod tests {
             last_run_trace: Vec::new(),
             interval_elapsed_secs: 0,
             last_observed_merkle: 0,
+            last_observed_commit: String::new(),
         };
 
         // 1. When payload lacks RELEASE_READY, Node 1 halts cleanly and Node 2 is skipped

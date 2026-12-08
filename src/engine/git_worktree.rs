@@ -99,6 +99,19 @@ pub fn clone_public_repo(repo_url: &str, destination_parent: &Path) -> Result<Pa
     Ok(target_dir)
 }
 
+/// Returns the short HEAD commit SHA if `workspace_root` is a Git repository.
+pub fn current_commit_head(workspace_root: &Path) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["rev-parse", "HEAD"]).current_dir(workspace_root);
+    configure_hidden_window(&mut cmd);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
 pub fn current_branch(workspace_root: &Path) -> String {
     let mut cmd = Command::new("git");
     cmd.args(["rev-parse", "--abbrev-ref", "HEAD"])

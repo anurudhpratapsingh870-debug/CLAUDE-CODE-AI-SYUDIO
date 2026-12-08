@@ -75,20 +75,9 @@ impl LargeRepoIndex {
             .filter_entry(|entry| {
                 let name = entry.file_name().to_string_lossy();
                 if entry.depth() > 0 && entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    return !matches!(
-                        name.as_ref(),
-                        ".git"
-                            | ".castforge"
-                            | ".castforge-checkpoints"
-                            | ".castforge-worktrees"
-                            | "node_modules"
-                            | "target"
-                            | "dist"
-                            | "build"
-                            | ".next"
-                            | ".venv"
-                            | "__pycache__"
-                    );
+                    return !crate::engine::workspace::IGNORED_DIRS
+                        .iter()
+                        .any(|ignored| *ignored == name.as_ref());
                 }
                 true
             })
@@ -120,6 +109,9 @@ impl LargeRepoIndex {
 
             if is_secret_path(&rel) {
                 skipped_secret_files += 1;
+                continue;
+            }
+            if crate::engine::workspace::is_likely_binary_extension(&rel) {
                 continue;
             }
 
@@ -191,10 +183,15 @@ impl LargeRepoIndex {
         }
     }
 
-    /// Ranks the most relevant files in a 50,000+ file repo using Okapi BM25 + symbol/filename boosts.
+    /// Ranks the most relevant files in a 50,000+ file repo using Okapi BM25 + symbol/filename boosts,
+    /// with a smart partial-path & symbol substring fallback so queries always surface matching files.
     pub fn query_bm25(&self, query: &str, top_k: usize) -> Vec<RankedRepoHit> {
         let query_terms = tokenize_query(query);
-        if query_terms.is_empty() || self.files.is_empty() {
+        if self.files.is_empty() {
+            return Vec::new();
+        }
+        let raw_lower = query.trim().to_lowercase();
+        if query_terms.is_empty() && raw_lower.is_empty() {
             return Vec::new();
         }
 
@@ -217,21 +214,35 @@ impl LargeRepoIndex {
                 }
             }
 
-            if score > 0.0 {
-                let matched_symbols: Vec<String> = entry
-                    .symbols
-                    .iter()
-                    .filter(|s| {
-                        let low = s.name.to_lowercase();
-                        query_terms.iter().any(|qt| low.contains(qt))
-                    })
-                    .map(|s| format!("{} {}:{}", s.kind, s.name, s.line))
-                    .take(6)
-                    .collect();
+            let path_low = entry.relative_path.to_lowercase();
+            let path_sub_boost = if !raw_lower.is_empty() && path_low.contains(&raw_lower) {
+                3.5
+            } else if !query_terms.is_empty()
+                && query_terms.iter().all(|qt| path_low.contains(qt))
+            {
+                2.5
+            } else {
+                0.0
+            };
+            score += path_sub_boost;
 
-                // Strong boost if query matches symbol names directly
+            let matched_symbols: Vec<String> = entry
+                .symbols
+                .iter()
+                .filter(|s| {
+                    let low = s.name.to_lowercase();
+                    (!raw_lower.is_empty() && low.contains(&raw_lower))
+                        || query_terms.iter().any(|qt| low.contains(qt))
+                })
+                .map(|s| format!("{} {}:{}", s.kind, s.name, s.line))
+                .take(6)
+                .collect();
+
+            if !matched_symbols.is_empty() {
                 score += (matched_symbols.len() as f64) * 2.5;
+            }
 
+            if score > 0.0 {
                 hits.push(RankedRepoHit {
                     relative_path: entry.relative_path.clone(),
                     score,
@@ -245,9 +256,46 @@ impl LargeRepoIndex {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.relative_path.cmp(&b.relative_path))
         });
         hits.truncate(top_k);
         hits
+    }
+
+    /// Searches indexed functions, structs, classes, traits, and types across all files.
+    pub fn search_symbols(&self, query: &str, top_k: usize) -> Vec<(String, IndexedSymbol)> {
+        let q = query.trim().to_lowercase();
+        let terms = tokenize_query(query);
+        let mut out: Vec<(i32, String, IndexedSymbol)> = Vec::new();
+        for entry in &self.files {
+            for sym in &entry.symbols {
+                let low = sym.name.to_lowercase();
+                let mut rank = 0;
+                if q.is_empty() {
+                    rank = 1;
+                } else if low == q {
+                    rank = 100;
+                } else if low.starts_with(&q) {
+                    rank = 60;
+                } else if low.contains(&q) {
+                    rank = 40;
+                } else if !terms.is_empty() && terms.iter().all(|t| low.contains(t)) {
+                    rank = 25;
+                }
+                if rank > 0 {
+                    out.push((rank, entry.relative_path.clone(), sym.clone()));
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.2.name.len().cmp(&b.2.name.len()))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        out.into_iter()
+            .take(top_k)
+            .map(|(_r, p, s)| (p, s))
+            .collect()
     }
 
     /// Packs the highest-ranked files + symbol map within a strict character budget for LLM prompts.
@@ -295,26 +343,90 @@ impl LargeRepoIndex {
         out
     }
 
-    /// Streams fast `.gitignore`-aware substring grep across all indexed files on disk.
+    /// Streams fast `.gitignore`-aware substring grep across all indexed files on disk
+    /// (automatically walks workspace disk if background index has not finished yet).
     pub fn grep_on_disk(&self, workspace_root: &Path, needle: &str, max_matches: usize) -> Vec<String> {
         let q = needle.trim().to_lowercase();
         if q.is_empty() {
             return Vec::new();
         }
         let mut results = Vec::new();
-        for entry in &self.files {
+
+        if !self.files.is_empty() {
+            for entry in &self.files {
+                if results.len() >= max_matches {
+                    break;
+                }
+                let full = workspace_root.join(&entry.relative_path);
+                let Ok(text) = fs::read_to_string(full) else {
+                    continue;
+                };
+                for (idx, line) in text.lines().enumerate() {
+                    if line.to_lowercase().contains(&q) {
+                        results.push(format!(
+                            "{}:{}: {}",
+                            entry.relative_path,
+                            idx + 1,
+                            line.trim().chars().take(160).collect::<String>()
+                        ));
+                        if results.len() >= max_matches {
+                            break;
+                        }
+                    }
+                }
+            }
+            return results;
+        }
+
+        // Direct .gitignore-aware walk fallback before background index finishes
+        let Ok(canonical_root) = fs::canonicalize(workspace_root) else {
+            return results;
+        };
+        let walker = WalkBuilder::new(&canonical_root)
+            .hidden(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(true)
+            .max_depth(Some(12))
+            .filter_entry(|entry| {
+                let name = entry.file_name().to_string_lossy();
+                if entry.depth() > 0 && entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    return !crate::engine::workspace::IGNORED_DIRS
+                        .iter()
+                        .any(|ignored| *ignored == name.as_ref());
+                }
+                true
+            })
+            .build();
+
+        for dent in walker.flatten() {
             if results.len() >= max_matches {
                 break;
             }
-            let full = workspace_root.join(&entry.relative_path);
-            let Ok(text) = fs::read_to_string(full) else {
+            if !dent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let Ok(meta) = dent.metadata() else {
+                continue;
+            };
+            if meta.len() == 0 || meta.len() > MAX_SINGLE_FILE_BYTES {
+                continue;
+            }
+            let Ok(rel_path) = dent.path().strip_prefix(&canonical_root) else {
+                continue;
+            };
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            if is_secret_path(&rel) || crate::engine::workspace::is_likely_binary_extension(&rel) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(dent.path()) else {
                 continue;
             };
             for (idx, line) in text.lines().enumerate() {
                 if line.to_lowercase().contains(&q) {
                     results.push(format!(
                         "{}:{}: {}",
-                        entry.relative_path,
+                        rel,
                         idx + 1,
                         line.trim().chars().take(160).collect::<String>()
                     ));
@@ -324,8 +436,79 @@ impl LargeRepoIndex {
                 }
             }
         }
+
         results
     }
+}
+
+/// Real glob matcher supporting `*`, `**`, `?`, case-insensitive normalized forward-slashes.
+/// Patterns without `/` match either full relative path or basename (e.g. `*.rs` matches `src/main.rs`).
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let pat = pattern.trim().replace('\\', "/").to_lowercase();
+    let norm = path.trim().replace('\\', "/").to_lowercase();
+    if pat.is_empty() || pat == "*" || pat == "**" || pat == "**/*" {
+        return true;
+    }
+    if !pat.contains('/') && !pat.contains("**") {
+        let base = norm.rsplit('/').next().unwrap_or(&norm);
+        if glob_match_chars(&pat.chars().collect::<Vec<_>>(), &base.chars().collect::<Vec<_>>(), false)
+        {
+            return true;
+        }
+    }
+    let pat_clean = pat.strip_prefix("./").unwrap_or(&pat);
+    let norm_clean = norm.strip_prefix("./").unwrap_or(&norm);
+    glob_match_segments(pat_clean, norm_clean)
+}
+
+fn glob_match_segments(pat: &str, path: &str) -> bool {
+    let p_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+    let t_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    glob_seg_dp(&p_segs, &t_segs)
+}
+
+fn glob_seg_dp(p: &[&str], t: &[&str]) -> bool {
+    let (m, n) = (p.len(), t.len());
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        if p[i - 1] == "**" {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            if p[i - 1] == "**" {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else {
+                let pc: Vec<char> = p[i - 1].chars().collect();
+                let tc: Vec<char> = t[j - 1].chars().collect();
+                dp[i][j] = dp[i - 1][j - 1] && glob_match_chars(&pc, &tc, true);
+            }
+        }
+    }
+    dp[m][n]
+}
+
+fn glob_match_chars(pat: &[char], text: &[char], _single_seg: bool) -> bool {
+    let (m, n) = (pat.len(), text.len());
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        if pat[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            match pat[i - 1] {
+                '*' => dp[i][j] = dp[i - 1][j] || dp[i][j - 1],
+                '?' => dp[i][j] = dp[i - 1][j - 1],
+                ch => dp[i][j] = dp[i - 1][j - 1] && ch == text[j - 1],
+            }
+        }
+    }
+    dp[m][n]
 }
 
 fn is_secret_path(rel: &str) -> bool {
@@ -498,6 +681,30 @@ mod tests {
         let idx2 = LargeRepoIndex::build(&dir, Some(&idx));
         assert_eq!(idx.merkle_root_hash, idx2.merkle_root_hash);
 
+        // Symbol search and partial path BM25 fallback
+        let syms = idx.search_symbols("invoice_tax", 5);
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].1.name, "calculate_invoice_tax");
+
+        let partial = idx.query_bm25("billi", 5);
+        assert_eq!(partial[0].relative_path, "src/billing.rs");
+
+        // Disk walk grep fallback even before index is built
+        let empty_idx = LargeRepoIndex::default();
+        let disk_hits = empty_idx.grep_on_disk(&dir, "draw_triangle", 5);
+        assert_eq!(disk_hits.len(), 1);
+        assert!(disk_hits[0].contains("src/render.rs:1:"));
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_match_handles_wildcards_double_star_and_question_mark() {
+        assert!(glob_match("*.rs", "src/main.rs"));
+        assert!(glob_match("src/**/*.rs", "src/ui/ide_app.rs"));
+        assert!(glob_match("src/**/*.rs", "src/main.rs"));
+        assert!(!glob_match("*.toml", "src/main.rs"));
+        assert!(glob_match("Cargo.?oml", "Cargo.toml"));
+        assert!(glob_match("tests/**/mod_*.rs", "tests/unit/mod_auth.rs"));
     }
 }

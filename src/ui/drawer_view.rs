@@ -365,9 +365,30 @@ impl CastforgeNativeApp {
             if ui.checkbox(&mut self.pty_use_wsl, "WSL").changed() {
                 self.restart_pty();
             }
+            if ui.small_button("git status").clicked() {
+                self.send_pty_command("git status".to_string(), false);
+            }
             if ui.small_button("Ctrl+C").clicked() {
                 if let Some(pty) = &self.pty_session {
                     let _ = pty.send_ctrl_c();
+                }
+            }
+            if ui.small_button("Copy").clicked() {
+                if let Some(pty) = &self.pty_session {
+                    let text: String = pty
+                        .snapshot_rows()
+                        .into_iter()
+                        .map(|r| {
+                            r.spans
+                                .into_iter()
+                                .map(|s| s.text)
+                                .collect::<Vec<_>>()
+                                .join("")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(text);
+                    self.pty_status_notice = Some("Copied terminal buffer to clipboard.".to_string());
                 }
             }
             if ui.small_button("Restart").clicked() {
@@ -403,6 +424,20 @@ impl CastforgeNativeApp {
                         };
                         self.pty_history_idx = Some(next);
                         self.pty_command_input = self.pty_history[next].clone();
+                    } else if input_resp.has_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::ArrowDown))
+                        && !self.pty_history.is_empty()
+                    {
+                        if let Some(i) = self.pty_history_idx {
+                            if i + 1 < self.pty_history.len() {
+                                let next = i + 1;
+                                self.pty_history_idx = Some(next);
+                                self.pty_command_input = self.pty_history[next].clone();
+                            } else {
+                                self.pty_history_idx = None;
+                                self.pty_command_input.clear();
+                            }
+                        }
                     }
                     let enter = (input_resp.has_focus() || input_resp.lost_focus())
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -542,24 +577,71 @@ impl CastforgeNativeApp {
                     }
                 }
                 if let Some(idx) = self.active_preview_file_idx {
-                    if let Some(file) = self.files.get(idx) {
+                    if let Some(file) = self.files.get(idx).cloned() {
                         ui.add_space(8.0);
                         ui.separator();
-                        ui.label(
-                            egui::RichText::new(&file.relative_path)
-                                .small()
-                                .strong()
-                                .color(p.ink),
-                        );
-                        let excerpt: String = file
-                            .content
-                            .lines()
-                            .take(120)
-                            .enumerate()
-                            .map(|(i, l)| format!("{:4} | {}", i + 1, l))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        ui.label(egui::RichText::new(excerpt).small().monospace().color(p.ink));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(&file.relative_path)
+                                    .small()
+                                    .strong()
+                                    .color(p.ink),
+                            );
+                            if ui.small_button("@ Attach to Prompt").clicked() {
+                                if !self.composer_input.is_empty()
+                                    && !self.composer_input.ends_with(' ')
+                                {
+                                    self.composer_input.push(' ');
+                                }
+                                self.composer_input
+                                    .push_str(&format!("@{} ", file.relative_path));
+                            }
+                            if file.is_modified() && ui.small_button("Open Diff").clicked() {
+                                self.active_diff_file_idx = Some(idx);
+                                self.drawer_tab = DrawerTab::Diff;
+                            }
+                        });
+                        for (i, line) in file.content.lines().take(160).enumerate() {
+                            let trimmed = line.trim_start();
+                            let color = if trimmed.starts_with("//")
+                                || trimmed.starts_with('#')
+                                || trimmed.starts_with("--")
+                            {
+                                p.ink_muted
+                            } else if trimmed.starts_with("fn ")
+                                || trimmed.starts_with("pub fn ")
+                                || trimmed.starts_with("pub struct ")
+                                || trimmed.starts_with("struct ")
+                                || trimmed.starts_with("impl ")
+                                || trimmed.starts_with("def ")
+                                || trimmed.starts_with("class ")
+                                || trimmed.starts_with("export ")
+                                || trimmed.starts_with("function ")
+                            {
+                                p.blue_fg
+                            } else if trimmed.starts_with("use ")
+                                || trimmed.starts_with("import ")
+                                || trimmed.starts_with("mod ")
+                            {
+                                p.accent
+                            } else {
+                                p.ink
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{:4}", i + 1))
+                                        .small()
+                                        .monospace()
+                                        .color(p.ink_muted),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(line).small().monospace().color(color),
+                                    )
+                                    .selectable(true),
+                                );
+                            });
+                        }
                     }
                 }
             });
@@ -627,16 +709,11 @@ impl CastforgeNativeApp {
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(egui::RichText::new(&cp.label).strong().color(p.ink));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button("Restore").clicked() {
-                                                restore_id = Some(cp.id.clone());
-                                            }
-                                        },
-                                    );
+                                    if ui.small_button("Restore").clicked() {
+                                        restore_id = Some(cp.id.clone());
+                                    }
                                 });
                                 ui.label(
                                     egui::RichText::new(format!(

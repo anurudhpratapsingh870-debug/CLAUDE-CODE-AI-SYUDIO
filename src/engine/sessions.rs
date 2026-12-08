@@ -50,6 +50,7 @@ pub enum ReasoningEffort {
     Low,
     Medium,
     High,
+    ExtraHigh,
 }
 
 impl ReasoningEffort {
@@ -58,6 +59,7 @@ impl ReasoningEffort {
             ReasoningEffort::Low => "Low",
             ReasoningEffort::Medium => "Medium",
             ReasoningEffort::High => "High",
+            ReasoningEffort::ExtraHigh => "Extra high",
         }
     }
 
@@ -66,6 +68,7 @@ impl ReasoningEffort {
             ReasoningEffort::Low => 7,
             ReasoningEffort::Medium => 12,
             ReasoningEffort::High => 18,
+            ReasoningEffort::ExtraHigh => 26,
         }
     }
 
@@ -80,6 +83,9 @@ impl ReasoningEffort {
             ReasoningEffort::High => {
                 "EFFORT=HIGH: Perform deep architectural verification, inspect edge cases and tests thoroughly, and self-heal every compiler/test issue."
             }
+            ReasoningEffort::ExtraHigh => {
+                "EFFORT=EXTRA_HIGH: Exhaustively trace callers, invariants, concurrency, edge cases, and build full regression tests with complete end-to-end verification."
+            }
         }
     }
 
@@ -87,7 +93,10 @@ impl ReasoningEffort {
         match raw.trim().to_lowercase().as_str() {
             "low" | "fast" => Some(ReasoningEffort::Low),
             "medium" | "med" | "default" | "balanced" => Some(ReasoningEffort::Medium),
-            "high" | "deep" | "max" => Some(ReasoningEffort::High),
+            "high" | "deep" => Some(ReasoningEffort::High),
+            "extra_high" | "extra-high" | "extra high" | "max" | "ultra" => {
+                Some(ReasoningEffort::ExtraHigh)
+            }
             _ => None,
         }
     }
@@ -110,6 +119,13 @@ pub struct InlineDiffComment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileDiffStat {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadMessage {
     pub id: String,
     pub role: String, // "user" | "assistant" | "system"
@@ -117,10 +133,14 @@ pub struct ThreadMessage {
     pub timestamp: String,
     pub model_used: Option<String>,
     pub edited_paths: Vec<String>,
+    #[serde(default)]
+    pub edited_stats: Vec<FileDiffStat>,
     pub trace_steps: Vec<AgentTraceStep>,
     pub usage: Option<TokenUsage>,
     #[serde(default)]
     pub is_plan: bool,
+    #[serde(default)]
+    pub reasoning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +154,8 @@ pub struct SessionThread {
     pub model_route_id: String,
     pub status: String, // "idle" | "running" | "review_ready" | "error"
     pub updated_at: String,
+    #[serde(default)]
+    pub pinned: bool,
     pub messages: Vec<ThreadMessage>,
     pub inline_comments: Vec<InlineDiffComment>,
 }
@@ -157,6 +179,7 @@ impl SessionThread {
             model_route_id: model_route_id.to_string(),
             status: "idle".to_string(),
             updated_at: Utc::now().format("%H:%M UTC").to_string(),
+            pinned: false,
             messages: Vec::new(),
             inline_comments: Vec::new(),
         }

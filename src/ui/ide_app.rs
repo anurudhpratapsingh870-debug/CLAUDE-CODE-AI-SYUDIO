@@ -13,16 +13,18 @@ use crate::engine::credentials::{
     workspace_needs_pin_unlock, ProviderId, VaultStatus,
 };
 use crate::engine::diagnostics::{run_workspace_diagnostics, DiagnosticsReport};
+use crate::engine::diff_hunks::{compute_diff_hunks, HunkLineKind};
 use crate::engine::git_worktree::{
-    clone_public_repo, create_agent_worktree, current_branch, list_worktrees, merge_agent_worktree,
-    GitWorktreeInfo,
+    clone_public_repo, create_agent_worktree, current_branch, current_commit_head, list_worktrees,
+    merge_agent_worktree, GitWorktreeInfo,
 };
 use crate::engine::hooks_memory::{
     default_agents_md_template, load_agents_md, load_hooks_config, save_agents_md, AgentsMdDocument,
     HookAction, HookEvent, LifecycleHookRule,
 };
 use crate::engine::llm_router::{
-    default_model_routes, ping_model_route, AutonomousFileEdit, ModelRoute,
+    default_model_routes, discover_live_cloud_models, discover_local_models,
+    estimated_context_window, ping_model_route, AutonomousFileEdit, ModelRoute, StreamDelta,
 };
 use crate::engine::mcp_client::{load_mcp_config, probe_all_mcp_servers, McpServerStatus};
 use crate::engine::pty_terminal::PersistentPtySession;
@@ -30,16 +32,18 @@ use crate::engine::repo_index::LargeRepoIndex;
 use crate::engine::sandbox::{ApprovalItem, PolicyVerdict, ShellBackend};
 use crate::engine::sessions::{
     derive_thread_title, load_automations, load_sessions, save_automations, save_sessions,
-    PermissionMode, ReasoningEffort, ScheduledAutomation, SessionThread, ThemeMode, ThreadMessage,
+    FileDiffStat, PermissionMode, ReasoningEffort, ScheduledAutomation, SessionThread, ThemeMode,
+    ThreadMessage,
 };
 use crate::engine::workflows::{
-    default_workflow_pipelines, evaluate_due_background_workflows, execute_workflow_pipeline,
-    load_workflows, save_workflows, spawn_localhost_webhook_listener, WorkflowPipeline,
-    WorkflowRunOutcome, WorkflowTriggerKind,
+    default_workflow_pipelines, evaluate_due_background_workflows_with_git,
+    execute_workflow_pipeline, load_workflows, save_workflows, spawn_localhost_webhook_listener,
+    WorkflowPipeline, WorkflowRunOutcome, WorkflowTriggerKind,
 };
 use crate::engine::workspace::{
-    default_projects_parent_dir, load_app_preferences, load_workspace_from_disk, pick_local_folder,
-    push_recent_workspace, save_app_preferences, AppPreferences, WorkspaceFile,
+    default_projects_parent_dir, is_generic_user_library_without_project, load_app_preferences,
+    load_workspace_from_disk, pick_local_folder, push_recent_workspace, save_app_preferences,
+    AppPreferences, WorkspaceFile,
 };
 use crate::platform::windows_shell::{detect_renderer_label, TrayAction, WindowsTrayHandle};
 use crate::ui::markdown_view::{render_inline_diff_preview, render_markdown_message};
@@ -110,6 +114,10 @@ pub(super) enum BgEvent {
     LiveFileEdited(AutonomousFileEdit),
     AgentApprovalRequested(PendingAgentApproval),
     AgentPartialText(String),
+    AgentStreamDelta(StreamDelta),
+    AgentContextTokens(u64),
+    LocalModelsDiscovered(Vec<ModelRoute>),
+    CloudModelsDiscovered(Vec<ModelRoute>),
     MissionDone {
         thread_id: String,
         result: Result<AutonomousMissionOutcome, String>,
@@ -141,12 +149,16 @@ pub struct CastforgeNativeApp {
     // Appearance & Navigation
     pub(super) theme_mode: ThemeMode,
     pub(super) rail_open: bool,
+    pub(super) rail_more_open: bool,
     pub(super) primary_view: PrimaryView,
+    pub(super) nav_history: Vec<PrimaryView>,
+    pub(super) nav_future: Vec<PrimaryView>,
     pub(super) drawer_open: bool,
     pub(super) drawer_tab: DrawerTab,
     pub(super) customize_tab: CustomizeTab,
     pub(super) search_modal_open: bool,
     pub(super) search_modal_query: String,
+    pub(super) search_modal_tab: usize,
     pub(super) app_notice: Option<(String, bool)>, // (message, is_error)
 
     // Active Workspace (None when launched from Windows install/System32 with no saved project)
@@ -181,12 +193,16 @@ pub struct CastforgeNativeApp {
     pub(super) effort: ReasoningEffort,
     pub(super) enable_web_grounding: bool,
     pub(super) is_running_mission: bool,
+    pub(super) mission_started_at: Option<Instant>,
     pub(super) running_thread_id: Option<String>,
     pub(super) mission_cancel: Option<Arc<AtomicBool>>,
     pub(super) mission_error: Option<String>,
     pub(super) live_trace: Vec<AgentTraceStep>,
     pub(super) live_todos: Vec<AgentTodoItem>,
     pub(super) live_partial_texts: Vec<String>,
+    pub(super) live_streaming_text: String,
+    pub(super) live_streaming_reasoning: String,
+    pub(super) context_tokens_used: u64,
     pub(super) pending_agent_approvals: Vec<PendingAgentApproval>,
     pub(super) session_usage: TokenUsage,
 
@@ -249,10 +265,14 @@ pub struct CastforgeNativeApp {
     pub(super) checkpoint_notice: Option<String>,
     pub(super) audit_events: Vec<AuditEvent>,
 
-    // Multi-Provider Router, Windows Credential Manager (DPAPI) & 4-Digit PIN Git Sync Vault
+    // Multi-Provider Router, Local Auto-Discovery, Windows Credential Manager (DPAPI) & 4-Digit PIN Git Sync Vault
     pub(super) routes: Vec<ModelRoute>,
     pub(super) selected_route_idx: usize,
     pub(super) custom_model_slug: String,
+    pub(super) local_routes_count: usize,
+    pub(super) cloud_routes_count: usize,
+    pub(super) is_scanning_local: bool,
+    pub(super) is_scanning_cloud: bool,
     pub(super) ping_status: Option<(String, bool)>,
     pub(super) is_pinging_model: bool,
     pub(super) vault_statuses: Vec<VaultStatus>,
@@ -279,8 +299,8 @@ impl CastforgeNativeApp {
     ) -> Self {
         let prefs = load_app_preferences();
         let theme_mode = match prefs.theme_mode.as_deref() {
-            Some("light") => ThemeMode::Light,
-            _ => ThemeMode::Dark,
+            Some("dark") => ThemeMode::Dark,
+            _ => ThemeMode::Light,
         };
         install_system_fonts(&cc.egui_ctx);
         apply_workbench_theme(&cc.egui_ctx, theme_mode);
@@ -291,7 +311,13 @@ impl CastforgeNativeApp {
         let selected_route_idx = prefs
             .selected_route_id
             .as_deref()
-            .and_then(|id| routes.iter().position(|r| r.id == id))
+            .and_then(|id| {
+                if id == "nvidia-qwen-coder-32b" {
+                    routes.iter().position(|r| r.id == "nvidia-llama-3.3-70b")
+                } else {
+                    routes.iter().position(|r| r.id == id)
+                }
+            })
             .unwrap_or(0);
 
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
@@ -303,12 +329,16 @@ impl CastforgeNativeApp {
             prefs,
             theme_mode,
             rail_open: true,
+            rail_more_open: false,
             primary_view: PrimaryView::Home,
+            nav_history: Vec::new(),
+            nav_future: Vec::new(),
             drawer_open: false,
             drawer_tab: DrawerTab::Diff,
             customize_tab: CustomizeTab::ModelsVault,
             search_modal_open: false,
             search_modal_query: String::new(),
+            search_modal_tab: 0,
             app_notice: None,
             workspace_root: initial_workspace.clone(),
             is_loading_workspace: initial_workspace.is_some(),
@@ -338,12 +368,16 @@ impl CastforgeNativeApp {
             effort: ReasoningEffort::Medium,
             enable_web_grounding: false,
             is_running_mission: false,
+            mission_started_at: None,
             running_thread_id: None,
             mission_cancel: None,
             mission_error: None,
             live_trace: Vec::new(),
             live_todos: Vec::new(),
             live_partial_texts: Vec::new(),
+            live_streaming_text: String::new(),
+            live_streaming_reasoning: String::new(),
+            context_tokens_used: 0,
             pending_agent_approvals: Vec::new(),
             session_usage: TokenUsage::default(),
             comment_target_line: None,
@@ -402,6 +436,10 @@ impl CastforgeNativeApp {
             routes,
             selected_route_idx,
             custom_model_slug: String::new(),
+            local_routes_count: 0,
+            cloud_routes_count: 0,
+            is_scanning_local: false,
+            is_scanning_cloud: false,
             ping_status: None,
             is_pinging_model: false,
             vault_statuses: Vec::new(),
@@ -425,6 +463,10 @@ impl CastforgeNativeApp {
             let statuses = inspect_vault_status();
             let _ = tx_vault.send(BgEvent::VaultStatusesLoaded(statuses));
         });
+
+        // Probe local Ollama / LM Studio / llama.cpp AND configured cloud /v1/models in background
+        app.trigger_local_model_discovery();
+        app.trigger_cloud_model_discovery();
 
         if let Some(dir) = initial_workspace {
             app.reload_workspace(dir);
@@ -459,7 +501,11 @@ impl CastforgeNativeApp {
     }
 
     pub(super) fn effective_active_route(&self) -> ModelRoute {
-        let mut r = self.routes[self.selected_route_idx].clone();
+        let mut r = self
+            .routes
+            .get(self.selected_route_idx)
+            .cloned()
+            .unwrap_or_else(|| default_model_routes()[0].clone());
         let slug = self.custom_model_slug.trim();
         if !slug.is_empty() {
             r.model_slug = slug.to_string();
@@ -468,13 +514,155 @@ impl CastforgeNativeApp {
     }
 
     pub(super) fn active_route_has_key(&self) -> bool {
-        let prov = self.routes[self.selected_route_idx].provider;
-        if prov == ProviderId::OllamaUrl {
+        let Some(route) = self.routes.get(self.selected_route_idx) else {
+            return false;
+        };
+        if route.provider == ProviderId::OllamaUrl {
             return true;
         }
         self.vault_statuses
             .iter()
-            .any(|v| v.provider == prov && v.configured)
+            .any(|v| v.provider == route.provider && v.configured)
+    }
+
+    pub(super) fn trigger_local_model_discovery(&mut self) {
+        if self.is_scanning_local {
+            return;
+        }
+        self.is_scanning_local = true;
+        let tx = self.bg_tx.clone();
+        self.tokio_handle.spawn(async move {
+            let found = discover_local_models().await;
+            let _ = tx.send(BgEvent::LocalModelsDiscovered(found));
+        });
+    }
+
+    pub(super) fn trigger_cloud_model_discovery(&mut self) {
+        if self.is_scanning_cloud {
+            return;
+        }
+        self.is_scanning_cloud = true;
+        let tx = self.bg_tx.clone();
+        self.tokio_handle.spawn(async move {
+            let found = discover_live_cloud_models().await;
+            let _ = tx.send(BgEvent::CloudModelsDiscovered(found));
+        });
+    }
+
+    pub(super) fn navigate_to(&mut self, next: PrimaryView) {
+        if self.primary_view != next {
+            self.nav_history.push(self.primary_view.clone());
+            if self.nav_history.len() > 30 {
+                self.nav_history.remove(0);
+            }
+            self.nav_future.clear();
+            self.primary_view = next;
+        }
+    }
+
+    pub(super) fn navigate_back(&mut self) {
+        if let Some(prev) = self.nav_history.pop() {
+            self.nav_future.push(self.primary_view.clone());
+            self.primary_view = prev;
+        }
+    }
+
+    pub(super) fn navigate_forward(&mut self) {
+        if let Some(next) = self.nav_future.pop() {
+            self.nav_history.push(self.primary_view.clone());
+            self.primary_view = next;
+        }
+    }
+
+    pub(super) fn total_workspace_diff_counts(&self) -> (usize, usize) {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for f in &self.files {
+            if f.is_modified() {
+                for hunk in compute_diff_hunks(&f.original_content, &f.content) {
+                    for line in hunk.lines {
+                        match line.kind {
+                            HunkLineKind::Added => added += 1,
+                            HunkLineKind::Removed => removed += 1,
+                            HunkLineKind::Context => {}
+                        }
+                    }
+                }
+            }
+        }
+        (added, removed)
+    }
+
+    pub(super) fn retry_last_user_prompt(&mut self, thread_id: &str) {
+        if self.is_running_mission {
+            return;
+        }
+        let prompt = self
+            .sessions
+            .iter()
+            .find(|s| s.id == thread_id)
+            .and_then(|s| s.messages.iter().rev().find(|m| m.role == "user"))
+            .map(|m| m.content.clone());
+        if let Some(p) = prompt {
+            self.navigate_to(PrimaryView::Thread(thread_id.to_string()));
+            self.handle_composer_submit(Some(p));
+        }
+    }
+
+    pub(super) fn switch_to_nvidia_fallback_and_retry(&mut self, thread_id: &str) {
+        if let Some(pos) = self
+            .routes
+            .iter()
+            .position(|r| r.id == "nvidia-llama-3.3-70b")
+            .or_else(|| {
+                self.routes
+                    .iter()
+                    .position(|r| r.provider == ProviderId::Nvidia && !r.model_slug.contains("qwen2.5-coder-32b"))
+            })
+        {
+            self.selected_route_idx = pos;
+            self.custom_model_slug.clear();
+            self.prefs.selected_route_id = Some(self.routes[pos].id.clone());
+            self.save_prefs();
+        }
+        self.retry_last_user_prompt(thread_id);
+    }
+
+    pub(super) fn fork_thread_up_to(&mut self, source_id: &str, msg_idx: usize) {
+        let Some(src) = self.sessions.iter().find(|s| s.id == source_id).cloned() else {
+            return;
+        };
+        let end = (msg_idx + 1).min(src.messages.len());
+        let mut forked = SessionThread::new(
+            format!("Fork · {}", src.title),
+            std::path::Path::new(&src.workspace_path),
+            &src.worktree_branch,
+            src.permission_mode,
+            src.effort,
+            &src.model_route_id,
+        );
+        forked.messages = src.messages[..end].to_vec();
+        forked.status = "idle".to_string();
+        let new_id = forked.id.clone();
+        self.sessions.insert(0, forked);
+        self.persist_sessions();
+        self.navigate_to(PrimaryView::Thread(new_id));
+    }
+
+    pub(super) fn open_offline_scratch_workspace(&mut self) {
+        let scratch = default_projects_parent_dir().join("Scratch");
+        match std::fs::create_dir_all(&scratch) {
+            Ok(_) => {
+                self.reload_workspace(scratch);
+                self.app_notice = Some((
+                    "Opened local offline Scratch workspace ready for immediate coding.".to_string(),
+                    false,
+                ));
+            }
+            Err(e) => {
+                self.app_notice = Some((format!("Could not create Scratch workspace: {}", e), true));
+            }
+        }
     }
 
     pub(super) fn trigger_model_ping(&mut self) {
@@ -768,6 +956,12 @@ impl CastforgeNativeApp {
             self.app_notice = Some(("Started a fresh agent session.".to_string(), false));
             return;
         }
+        if let Some(search_q) = raw.strip_prefix("/search") {
+            self.search_modal_query = search_q.trim().to_string();
+            self.search_modal_open = true;
+            self.composer_input.clear();
+            return;
+        }
         if raw == "/compact" {
             self.composer_input.clear();
             if let Some(tid) = self.active_thread_id() {
@@ -793,9 +987,11 @@ impl CastforgeNativeApp {
                             timestamp: Utc::now().format("%H:%M").to_string(),
                             model_used: None,
                             edited_paths: Vec::new(),
+                            edited_stats: Vec::new(),
                             trace_steps: Vec::new(),
                             usage: None,
                             is_plan: false,
+                            reasoning: None,
                         });
                         thread.messages.extend(tail);
                         self.persist_sessions();
@@ -1002,7 +1198,7 @@ impl CastforgeNativeApp {
                 );
                 let id = new_thread.id.clone();
                 self.sessions.insert(0, new_thread);
-                self.primary_view = PrimaryView::Thread(id.clone());
+                self.navigate_to(PrimaryView::Thread(id.clone()));
                 id
             }
         };
@@ -1015,9 +1211,11 @@ impl CastforgeNativeApp {
                 timestamp: Utc::now().format("%H:%M").to_string(),
                 model_used: None,
                 edited_paths: Vec::new(),
+                edited_stats: Vec::new(),
                 trace_steps: Vec::new(),
                 usage: None,
                 is_plan: false,
+                reasoning: None,
             });
             thread.status = "running".to_string();
             thread.permission_mode = self.permission_mode;
@@ -1078,8 +1276,12 @@ impl CastforgeNativeApp {
         self.live_trace.clear();
         self.live_todos.clear();
         self.live_partial_texts.clear();
+        self.live_streaming_text.clear();
+        self.live_streaming_reasoning.clear();
+        self.context_tokens_used = 0;
         self.pending_agent_approvals.clear();
         self.is_running_mission = true;
+        self.mission_started_at = Some(Instant::now());
         self.running_thread_id = Some(thread_id.clone());
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1135,6 +1337,22 @@ impl CastforgeNativeApp {
             }
         });
 
+        let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
+        let bg_tx_stream = bg_tx.clone();
+        self.tokio_handle.spawn(async move {
+            while let Some(delta) = stream_rx.recv().await {
+                let _ = bg_tx_stream.send(BgEvent::AgentStreamDelta(delta));
+            }
+        });
+
+        let (ctx_tx, mut ctx_rx) = mpsc::unbounded_channel();
+        let bg_tx_ctx = bg_tx.clone();
+        self.tokio_handle.spawn(async move {
+            while let Some(tokens) = ctx_rx.recv().await {
+                let _ = bg_tx_ctx.send(BgEvent::AgentContextTokens(tokens));
+            }
+        });
+
         let control = AgentExecutionControl {
             cancel: cancel_flag,
             permission_mode: perm_mode,
@@ -1143,6 +1361,8 @@ impl CastforgeNativeApp {
             todo_tx: Some(todo_tx),
             live_edit_tx: Some(edit_tx),
             assistant_text_tx: Some(partial_tx),
+            stream_tx: Some(stream_tx),
+            context_tokens_tx: Some(ctx_tx),
         };
 
         self.tokio_handle.spawn(async move {
@@ -1253,6 +1473,18 @@ impl CastforgeNativeApp {
                         if matches!(self.primary_view, PrimaryView::Thread(_)) {
                             self.primary_view = PrimaryView::Home;
                         }
+                        if self.workflows.iter().any(|w| {
+                            w.enabled
+                                && matches!(w.trigger, WorkflowTriggerKind::LocalWebhook { .. })
+                        }) {
+                            self.ensure_webhook_listener();
+                        }
+                        if is_generic_user_library_without_project(&boot.root) {
+                            self.app_notice = Some((
+                                "Opened a general Windows folder without a project manifest — open a specific repo or Start Offline Scratch for fast indexing.".to_string(),
+                                false,
+                            ));
+                        }
                     }
                 }
                 BgEvent::PtySpawned {
@@ -1268,7 +1500,64 @@ impl CastforgeNativeApp {
                 BgEvent::VaultStatusesLoaded(statuses) => {
                     self.vault_statuses = statuses;
                 }
-                BgEvent::MissionTrace(step) => self.live_trace.push(step),
+                BgEvent::LocalModelsDiscovered(discovered) => {
+                    self.is_scanning_local = false;
+                    self.local_routes_count = discovered.len();
+                    let active_id = self
+                        .routes
+                        .get(self.selected_route_idx)
+                        .map(|r| r.id.clone());
+                    self.routes.retain(|r| !r.id.starts_with("local-"));
+                    for r in discovered {
+                        if !self.routes.iter().any(|ex| ex.id == r.id) {
+                            self.routes.push(r);
+                        }
+                    }
+                    if let Some(id) = active_id {
+                        if let Some(pos) = self.routes.iter().position(|r| r.id == id) {
+                            self.selected_route_idx = pos;
+                        }
+                    }
+                    // If offline (no cloud API keys configured) and no explicit local model selected yet,
+                    // auto-select the first discovered local Ollama / LM Studio / llama.cpp model!
+                    if !self.has_any_configured_key() && self.local_routes_count > 0 {
+                        if let Some(local_idx) =
+                            self.routes.iter().position(|r| r.id.starts_with("local-"))
+                        {
+                            self.selected_route_idx = local_idx;
+                        }
+                    }
+                }
+                BgEvent::CloudModelsDiscovered(discovered) => {
+                    self.is_scanning_cloud = false;
+                    self.cloud_routes_count = discovered.len();
+                    let active_id = self
+                        .routes
+                        .get(self.selected_route_idx)
+                        .map(|r| r.id.clone());
+                    self.routes.retain(|r| !r.id.starts_with("cloud-"));
+                    for r in discovered {
+                        if !self.routes.iter().any(|ex| ex.model_slug == r.model_slug && ex.provider == r.provider) {
+                            self.routes.push(r);
+                        }
+                    }
+                    if let Some(id) = active_id {
+                        if let Some(pos) = self.routes.iter().position(|r| r.id == id) {
+                            self.selected_route_idx = pos;
+                        }
+                    }
+                }
+                BgEvent::MissionTrace(step) => {
+                    if step.turn > 0 {
+                        // Separate turn streaming buffer cleanly when tool execution starts
+                        if !self.live_streaming_text.is_empty()
+                            && !self.live_streaming_text.ends_with("\n\n")
+                        {
+                            self.live_streaming_text.push_str("\n\n");
+                        }
+                    }
+                    self.live_trace.push(step);
+                }
                 BgEvent::AgentTodosUpdated(todos) => {
                     self.live_todos = todos;
                 }
@@ -1288,11 +1577,25 @@ impl CastforgeNativeApp {
                         self.live_partial_texts.remove(0);
                     }
                 }
+                BgEvent::AgentStreamDelta(delta) => match delta {
+                    StreamDelta::Text(chunk) => {
+                        self.live_streaming_text.push_str(&chunk);
+                    }
+                    StreamDelta::Reasoning(chunk) => {
+                        self.live_streaming_reasoning.push_str(&chunk);
+                    }
+                },
+                BgEvent::AgentContextTokens(tokens) => {
+                    self.context_tokens_used = tokens;
+                }
                 BgEvent::MissionDone { thread_id, result } => {
                     self.is_running_mission = false;
+                    self.mission_started_at = None;
                     self.running_thread_id = None;
                     self.mission_cancel = None;
                     self.pending_agent_approvals.clear();
+                    self.live_streaming_text.clear();
+                    let streamed_reasoning = std::mem::take(&mut self.live_streaming_reasoning);
                     if let Some(root) = &self.workspace_root {
                         self.audit_events = load_recent_audit_events(root, 80);
                     }
@@ -1321,6 +1624,29 @@ impl CastforgeNativeApp {
                                     self.drawer_tab = DrawerTab::Diff;
                                 }
                             }
+                            let edited_stats: Vec<FileDiffStat> = edited_paths
+                                .iter()
+                                .map(|path| {
+                                    let (mut added, mut removed) = (0usize, 0usize);
+                                    if let Some(wf) = self.files.iter().find(|f| &f.relative_path == path) {
+                                        for h in compute_diff_hunks(&wf.original_content, &wf.content) {
+                                            for l in h.lines {
+                                                match l.kind {
+                                                    HunkLineKind::Added => added += 1,
+                                                    HunkLineKind::Removed => removed += 1,
+                                                    HunkLineKind::Context => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                    FileDiffStat {
+                                        path: path.clone(),
+                                        added,
+                                        removed,
+                                    }
+                                })
+                                .collect();
+
                             self.diagnostics_report = outcome.diagnostics.clone();
                             if let Some(root) = &self.workspace_root {
                                 self.worktrees = list_worktrees(root).unwrap_or_default();
@@ -1341,6 +1667,15 @@ impl CastforgeNativeApp {
                                 body.push_str(&outcome.verification_notes.join("\n"));
                             }
 
+                            let reasoning = outcome.reasoning_trace.clone().or_else(|| {
+                                let t = streamed_reasoning.trim();
+                                if t.is_empty() {
+                                    None
+                                } else {
+                                    Some(t.to_string())
+                                }
+                            });
+
                             if let Some(thread) =
                                 self.sessions.iter_mut().find(|s| s.id == thread_id)
                             {
@@ -1354,9 +1689,11 @@ impl CastforgeNativeApp {
                                     timestamp: Utc::now().format("%H:%M").to_string(),
                                     model_used: Some(outcome.model_used.clone()),
                                     edited_paths: edited_paths.clone(),
+                                    edited_stats,
                                     trace_steps: captured_trace,
                                     usage: Some(outcome.total_usage.clone()),
                                     is_plan: outcome.plan_only,
+                                    reasoning,
                                 });
                                 thread.status = if edited_paths.is_empty() {
                                     "idle".to_string()
@@ -1383,9 +1720,11 @@ impl CastforgeNativeApp {
                                     timestamp: Utc::now().format("%H:%M").to_string(),
                                     model_used: None,
                                     edited_paths: Vec::new(),
+                                    edited_stats: Vec::new(),
                                     trace_steps: captured_trace,
                                     usage: None,
                                     is_plan: false,
+                                    reasoning: None,
                                 });
                                 thread.status = "error".to_string();
                                 thread.updated_at = Utc::now().format("%H:%M UTC").to_string();
@@ -1474,10 +1813,15 @@ impl CastforgeNativeApp {
             let elapsed = self.last_daemon_tick.elapsed().as_secs();
             if elapsed >= 15 {
                 self.last_daemon_tick = Instant::now();
-                let due_ids = evaluate_due_background_workflows(
+                let git_head = self
+                    .workspace_root
+                    .as_deref()
+                    .and_then(current_commit_head);
+                let due_ids = evaluate_due_background_workflows_with_git(
                     &mut self.workflows,
                     elapsed,
                     self.repo_index.merkle_root_hash,
+                    git_head.as_deref(),
                 );
                 if let Some(first_id) = due_ids.first() {
                     if let Some(pos) = self.workflows.iter().position(|w| w.id == *first_id) {
@@ -1490,10 +1834,11 @@ impl CastforgeNativeApp {
 
     fn render_top_chrome(&mut self, ctx: &egui::Context, p: ThemePalette) {
         let mod_count = self.modified_file_count();
+        let (tot_add, tot_rem) = self.total_workspace_diff_counts();
         let active_title = match &self.primary_view {
             PrimaryView::Home => {
                 if self.workspace_root.is_some() {
-                    "Agent Workspace"
+                    "New Session"
                 } else {
                     "Welcome"
                 }
@@ -1505,9 +1850,9 @@ impl CastforgeNativeApp {
                 .map(|s| s.title.as_str())
                 .unwrap_or("Session"),
             PrimaryView::Projects => "Projects & Worktrees",
-            PrimaryView::Scheduled => "DAG Workflows & Automation",
+            PrimaryView::Scheduled => "Scheduled & DAG Workflows",
             PrimaryView::Benchmarks => "Evaluation Suite",
-            PrimaryView::Customize => "Settings & Keys",
+            PrimaryView::Customize => "Customize & Keys",
         }
         .to_string();
 
@@ -1524,29 +1869,51 @@ impl CastforgeNativeApp {
                 egui::Frame::new()
                     .fill(p.canvas)
                     .stroke(egui::Stroke::new(1.0_f32, p.border))
-                    .inner_margin(egui::Margin::symmetric(12, 7)),
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui
-                        .button(if self.rail_open { "Hide Sidebar" } else { "Sidebar" })
-                        .clicked()
-                    {
-                        self.rail_open = !self.rail_open;
+                    if !self.rail_open {
+                        if ui
+                            .button("◫")
+                            .on_hover_text("Show Sidebar")
+                            .clicked()
+                        {
+                            self.rail_open = true;
+                        }
+                        if ui
+                            .add_enabled(!self.nav_history.is_empty(), egui::Button::new("<"))
+                            .clicked()
+                        {
+                            self.navigate_back();
+                        }
+                        if ui
+                            .add_enabled(!self.nav_future.is_empty(), egui::Button::new(">"))
+                            .clicked()
+                        {
+                            self.navigate_forward();
+                        }
                     }
 
-                    ui.separator();
-
-                    ui.label(
-                        egui::RichText::new(&active_title)
-                            .strong()
-                            .color(p.ink),
-                    );
+                    // Claude Code breadcrumb: `repo-name  /  Thread Title`
                     if self.workspace_root.is_some() {
                         ui.label(
-                            egui::RichText::new(format!("({} · {})", self.workspace_name(), self.branch))
+                            egui::RichText::new(self.workspace_name())
+                                .strong()
+                                .color(p.ink),
+                        );
+                        ui.label(egui::RichText::new("/").color(p.ink_muted));
+                        ui.label(egui::RichText::new(&active_title).color(p.ink));
+                        ui.label(
+                            egui::RichText::new(format!("({})", self.branch))
                                 .small()
                                 .color(p.ink_muted),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(&active_title)
+                                .strong()
+                                .color(p.ink),
                         );
                     }
                     if self.is_loading_workspace {
@@ -1555,22 +1922,36 @@ impl CastforgeNativeApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let theme_btn = match self.theme_mode {
-                            ThemeMode::Dark => "Light",
                             ThemeMode::Light => "Dark",
+                            ThemeMode::Dark => "Light",
                         };
-                        if ui.button(theme_btn).clicked() {
+                        if ui
+                            .add(egui::Button::new(egui::RichText::new(theme_btn).small()).corner_radius(egui::CornerRadius::same(6)))
+                            .on_hover_text("Toggle Editorial Light / Obsidian Dark")
+                            .clicked()
+                        {
                             toggle_theme = true;
                         }
 
-                        let drawer_label = if mod_count > 0 {
-                            format!("Review ({} diff)", mod_count)
-                        } else if self.drawer_open {
-                            "Close Panel".to_string()
-                        } else {
-                            "Diff & Shell".to_string()
-                        };
+                        if tot_add > 0 || tot_rem > 0 || mod_count > 0 {
+                            let diff_btn = egui::Button::new(
+                                egui::RichText::new(format!("+{} -{}", tot_add, tot_rem))
+                                    .small()
+                                    .strong()
+                                    .monospace()
+                                    .color(p.green_fg),
+                            )
+                            .fill(p.green_bg)
+                            .corner_radius(egui::CornerRadius::same(6));
+                            if ui.add(diff_btn).clicked() {
+                                self.drawer_open = true;
+                                self.drawer_tab = DrawerTab::Diff;
+                            }
+                        }
+
                         if ui
-                            .selectable_label(self.drawer_open, drawer_label)
+                            .selectable_label(self.drawer_open, if self.drawer_open { "</> Hide Code" } else { "</> Code" })
+                            .on_hover_text("Toggle Diff Review, ConPTY Shell & Files Drawer")
                             .clicked()
                         {
                             self.drawer_open = !self.drawer_open;
@@ -1583,14 +1964,15 @@ impl CastforgeNativeApp {
                                     .small()
                                     .strong(),
                             )
-                            .fill(p.accent);
+                            .fill(p.accent)
+                            .corner_radius(egui::CornerRadius::same(6));
                             if ui.add(btn).clicked() {
                                 self.pin_unlock_input.clear();
                                 self.pin_unlock_passphrase.clear();
                                 self.pin_unlock_error = None;
                                 self.pin_unlock_modal_open = true;
                             }
-                        } else if !self.has_any_configured_key() {
+                        } else if !self.has_any_configured_key() && self.local_routes_count == 0 {
                             if ui
                                 .button(
                                     egui::RichText::new("Add API Key")
@@ -1599,7 +1981,7 @@ impl CastforgeNativeApp {
                                 )
                                 .clicked()
                             {
-                                self.primary_view = PrimaryView::Customize;
+                                self.navigate_to(PrimaryView::Customize);
                                 self.customize_tab = CustomizeTab::ModelsVault;
                             }
                         }
@@ -1633,103 +2015,201 @@ impl CastforgeNativeApp {
         }
 
         let mut select_thread: Option<String> = None;
+        let mut toggle_pin_thread: Option<String> = None;
         let mut delete_thread: Option<String> = None;
+        let mut nav_target: Option<PrimaryView> = None;
 
         egui::SidePanel::left("cf_workbench_rail")
-            .exact_width(244.0)
+            .exact_width(248.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(p.rail)
                     .stroke(egui::Stroke::new(1.0_f32, p.border))
-                    .inner_margin(egui::Margin::symmetric(12, 12)),
+                    .inner_margin(egui::Margin::symmetric(10, 10)),
             )
             .show(ctx, |ui| {
-                // Brand header
+                // Claude Code Desktop Rail Header: [◫]  [<] [>]   [Chat | </>]
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("CASTFORGE")
-                            .color(p.ink)
-                            .size(14.0)
-                            .strong(),
-                    );
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("◫").color(p.ink_muted))
+                                .frame(false),
+                        )
+                        .on_hover_text("Collapse sidebar")
+                        .clicked()
+                    {
+                        self.rail_open = false;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.nav_history.is_empty(),
+                            egui::Button::new(egui::RichText::new("<").color(p.ink_muted))
+                                .frame(false),
+                        )
+                        .on_hover_text("Back")
+                        .clicked()
+                    {
+                        self.navigate_back();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.nav_future.is_empty(),
+                            egui::Button::new(egui::RichText::new(">").color(p.ink_muted))
+                                .frame(false),
+                        )
+                        .on_hover_text("Forward")
+                        .clicked()
+                    {
+                        self.navigate_forward();
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new("v3.5")
-                                .small()
-                                .monospace()
-                                .color(p.accent),
-                        );
+                        egui::Frame::new()
+                            .fill(p.surface_subtle)
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
+                            .corner_radius(egui::CornerRadius::same(7))
+                            .inner_margin(egui::Margin::symmetric(2, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let chat_active = !self.drawer_open;
+                                    let chat_btn = egui::Button::new(
+                                        egui::RichText::new("Chat")
+                                            .small()
+                                            .color(if chat_active { p.ink } else { p.ink_muted }),
+                                    )
+                                    .fill(if chat_active {
+                                        p.surface
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    })
+                                    .frame(chat_active)
+                                    .corner_radius(egui::CornerRadius::same(5));
+                                    if ui.add(chat_btn).clicked() {
+                                        self.drawer_open = false;
+                                    }
+
+                                    let code_active = self.drawer_open;
+                                    let code_btn = egui::Button::new(
+                                        egui::RichText::new("</>")
+                                            .small()
+                                            .strong()
+                                            .color(if code_active { p.ink } else { p.ink_muted }),
+                                    )
+                                    .fill(if code_active {
+                                        p.surface
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    })
+                                    .frame(code_active)
+                                    .corner_radius(egui::CornerRadius::same(5));
+                                    if ui
+                                        .add(code_btn)
+                                        .on_hover_text("Toggle Code / Diff / ConPTY Drawer")
+                                        .clicked()
+                                    {
+                                        self.drawer_open = !self.drawer_open;
+                                    }
+                                });
+                            });
                     });
                 });
+
                 ui.add_space(10.0);
 
-                // Primary CTA
-                let new_btn = egui::Button::new(
-                    egui::RichText::new("+ New Agent Session")
-                        .color(egui::Color32::WHITE)
-                        .strong(),
-                )
-                .fill(p.accent)
-                .corner_radius(egui::CornerRadius::same(8))
-                .min_size(egui::vec2(ui.available_width(), 32.0));
-                if ui.add(new_btn).clicked() {
-                    self.primary_view = PrimaryView::Home;
+                // Primary Claude Code rail actions
+                if rail_nav_item(ui, "+  New", self.primary_view == PrimaryView::Home, p) {
+                    nav_target = Some(PrimaryView::Home);
                     self.mission_error = None;
                 }
-
-                ui.add_space(8.0);
-                if rail_nav_item(ui, "Search  (Ctrl+K)", false, p) {
+                if rail_nav_item(ui, "🔍  Search  (Ctrl+K)", self.search_modal_open, p) {
                     self.search_modal_open = true;
-                    self.search_modal_query.clear();
                 }
-                if rail_nav_item(
-                    ui,
-                    "Agent Workspace",
-                    self.primary_view == PrimaryView::Home,
-                    p,
-                ) {
-                    self.primary_view = PrimaryView::Home;
-                }
-                if rail_nav_item(
-                    ui,
-                    "DAG Workflows & Cron",
-                    self.primary_view == PrimaryView::Scheduled,
-                    p,
-                ) {
-                    self.primary_view = PrimaryView::Scheduled;
-                }
-                if rail_nav_item(
-                    ui,
-                    "Projects & Worktrees",
-                    self.primary_view == PrimaryView::Projects,
-                    p,
-                ) {
-                    self.primary_view = PrimaryView::Projects;
-                }
-                if rail_nav_item(
-                    ui,
-                    "Benchmarks (/bench)",
-                    self.primary_view == PrimaryView::Benchmarks,
-                    p,
-                ) {
-                    self.primary_view = PrimaryView::Benchmarks;
-                    if self.benchmark_scorecard.is_none() && !self.is_running_benchmarks {
-                        self.trigger_benchmarks();
+                ui.horizontal(|ui| {
+                    let row_w = ui.available_width() - 36.0;
+                    let proj_btn = egui::Button::new(
+                        egui::RichText::new("📁  Projects").color(
+                            if self.primary_view == PrimaryView::Projects {
+                                p.ink
+                            } else {
+                                p.ink_muted
+                            },
+                        ),
+                    )
+                    .fill(if self.primary_view == PrimaryView::Projects {
+                        p.surface
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .frame(self.primary_view == PrimaryView::Projects)
+                    .corner_radius(egui::CornerRadius::same(7))
+                    .min_size(egui::vec2(row_w.max(90.0), 26.0));
+                    if ui.add(proj_btn).clicked() {
+                        nav_target = Some(PrimaryView::Projects);
                     }
+                    egui::Frame::new()
+                        .fill(p.user_bubble_bg)
+                        .corner_radius(egui::CornerRadius::same(5))
+                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("New")
+                                    .small()
+                                    .strong()
+                                    .color(p.blue_fg),
+                            );
+                        });
+                });
+                if rail_nav_item(
+                    ui,
+                    "◈  Artifacts",
+                    self.drawer_open && self.drawer_tab == DrawerTab::FilesChecks,
+                    p,
+                ) {
+                    self.drawer_open = true;
+                    self.drawer_tab = DrawerTab::FilesChecks;
                 }
                 if rail_nav_item(
                     ui,
-                    "Keys, MCP & Hooks",
+                    "☷  Customize",
                     self.primary_view == PrimaryView::Customize,
                     p,
                 ) {
-                    self.primary_view = PrimaryView::Customize;
+                    nav_target = Some(PrimaryView::Customize);
                 }
 
-                ui.add_space(10.0);
+                let more_arrow = if self.rail_more_open { "⌄" } else { "›" };
+                if rail_nav_item(ui, &format!("{}  More", more_arrow), false, p) {
+                    self.rail_more_open = !self.rail_more_open;
+                }
+                if self.rail_more_open {
+                    ui.indent("cf_rail_more_indent", |ui| {
+                        if rail_nav_item(
+                            ui,
+                            "DAG Workflows",
+                            self.primary_view == PrimaryView::Scheduled,
+                            p,
+                        ) {
+                            nav_target = Some(PrimaryView::Scheduled);
+                        }
+                        if rail_nav_item(
+                            ui,
+                            "Benchmarks (/bench)",
+                            self.primary_view == PrimaryView::Benchmarks,
+                            p,
+                        ) {
+                            nav_target = Some(PrimaryView::Benchmarks);
+                            if self.benchmark_scorecard.is_none() && !self.is_running_benchmarks {
+                                self.trigger_benchmarks();
+                            }
+                        }
+                    });
+                }
 
-                // Pinned bottom footer rendered BEFORE ScrollArea so they NEVER overlap
+                ui.add_space(6.0);
+
+                // Pinned bottom user / vault footer BEFORE ScrollArea
                 egui::TopBottomPanel::bottom("cf_rail_footer")
                     .frame(
                         egui::Frame::new()
@@ -1737,7 +2217,7 @@ impl CastforgeNativeApp {
                             .inner_margin(egui::Margin {
                                 left: 0,
                                 right: 0,
-                                top: 8,
+                                top: 6,
                                 bottom: 0,
                             }),
                     )
@@ -1745,113 +2225,218 @@ impl CastforgeNativeApp {
                         ui.separator();
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} files",
-                                    self.repo_index.files.len()
-                                ))
-                                .small()
-                                .color(p.ink_muted),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "${:.4}",
-                                            self.session_usage.estimated_cost_usd
-                                        ))
-                                        .small()
-                                        .monospace()
-                                        .color(p.ink_muted),
-                                    );
-                                },
-                            );
+                            let (badge_dot, status_text) = if self.workspace_root.as_deref().map(workspace_needs_pin_unlock).unwrap_or(false) {
+                                (p.amber_fg, "Vault Locked (PIN)".to_string())
+                            } else if self.has_any_configured_key() {
+                                (p.green_fg, format!("Live · {} files", self.repo_index.files.len()))
+                            } else if self.local_routes_count > 0 {
+                                (p.green_fg, format!("Offline · {} local", self.local_routes_count))
+                            } else {
+                                (p.ink_muted, format!("Ready · {} files", self.repo_index.files.len()))
+                            };
+                            ui.label(egui::RichText::new("●").color(badge_dot));
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&status_text).small().strong().color(p.ink));
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} · ${:.4}",
+                                        self.renderer_label, self.session_usage.estimated_cost_usd
+                                    ))
+                                    .small()
+                                    .monospace()
+                                    .color(p.ink_muted),
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .button("⚙")
+                                    .on_hover_text("Customize, Keys & Vault")
+                                    .clicked()
+                                {
+                                    nav_target = Some(PrimaryView::Customize);
+                                    self.customize_tab = CustomizeTab::ModelsVault;
+                                }
+                            });
                         });
-                        ui.label(
-                            egui::RichText::new(self.renderer_label)
-                                .small()
-                                .color(p.ink_muted),
-                        );
                     });
-
-                ui.separator();
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("Recent Sessions")
-                        .small()
-                        .strong()
-                        .color(p.ink_muted),
-                );
-                ui.add_space(4.0);
 
                 let active_id = self.active_thread_id();
                 egui::ScrollArea::vertical()
                     .id_salt("cf_recent_threads")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if self.sessions.is_empty() {
+                        // Pinned section
+                        let pinned_sessions: Vec<SessionThread> =
+                            self.sessions.iter().filter(|s| s.pinned).cloned().collect();
+                        if !pinned_sessions.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("Pinned")
+                                    .small()
+                                    .color(p.ink_muted),
+                            );
+                            ui.add_space(2.0);
+                            for sess in &pinned_sessions {
+                                let is_selected = active_id.as_deref() == Some(sess.id.as_str());
+                                ui.horizontal(|ui| {
+                                    let btn_w = (ui.available_width() - 46.0).max(80.0);
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(format!("⌥  {}", sess.title))
+                                            .small()
+                                            .color(if is_selected { p.ink } else { p.ink_muted }),
+                                    )
+                                    .fill(if is_selected { p.surface } else { egui::Color32::TRANSPARENT })
+                                    .frame(is_selected)
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .truncate();
+                                    if ui.add_sized([btn_w, 24.0], btn).clicked() {
+                                        select_thread = Some(sess.id.clone());
+                                    }
+                                    if ui
+                                        .add_sized([20.0, 24.0], egui::Button::new("★").frame(false))
+                                        .on_hover_text("Unpin thread")
+                                        .clicked()
+                                    {
+                                        toggle_pin_thread = Some(sess.id.clone());
+                                    }
+                                    if ui
+                                        .add_sized([20.0, 24.0], egui::Button::new("×").frame(false))
+                                        .on_hover_text("Delete session")
+                                        .clicked()
+                                    {
+                                        delete_thread = Some(sess.id.clone());
+                                    }
+                                });
+                            }
+                            ui.add_space(8.0);
+                        }
+
+                        // Scheduled section
+                        ui.label(
+                            egui::RichText::new("Scheduled")
+                                .small()
+                                .color(p.ink_muted),
+                        );
+                        ui.add_space(2.0);
+                        let active_sched: Vec<WorkflowPipeline> = self
+                            .workflows
+                            .iter()
+                            .filter(|w| w.enabled)
+                            .take(3)
+                            .cloned()
+                            .collect();
+                        if active_sched.is_empty() {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("⏱  DAG & Cron Workflows")
+                                            .small()
+                                            .color(p.ink_muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                nav_target = Some(PrimaryView::Scheduled);
+                            }
+                        } else {
+                            for wf in active_sched {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(format!("⏱  {}", wf.name))
+                                                .small()
+                                                .color(p.ink_muted),
+                                        )
+                                        .frame(false)
+                                        .truncate(),
+                                    )
+                                    .clicked()
+                                {
+                                    nav_target = Some(PrimaryView::Scheduled);
+                                }
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("Recents")
+                                .small()
+                                .color(p.ink_muted),
+                        );
+                        ui.add_space(2.0);
+
+                        let recents: Vec<SessionThread> =
+                            self.sessions.iter().filter(|s| !s.pinned).cloned().collect();
+                        if recents.is_empty() {
                             ui.label(
                                 egui::RichText::new(if self.workspace_root.is_some() {
-                                    "No sessions yet."
+                                    "No recent threads."
                                 } else {
-                                    "Open a project to view sessions."
+                                    "Open a project folder."
                                 })
                                 .small()
                                 .color(p.ink_muted),
                             );
                         } else {
-                            for sess in &self.sessions {
+                            for sess in &recents {
                                 let is_selected = active_id.as_deref() == Some(sess.id.as_str());
-                                let prefix = match sess.status.as_str() {
-                                    "running" => "[*] ",
-                                    "review_ready" => "[+] ",
-                                    "error" => "[!] ",
-                                    _ => "",
+                                let dot_col = match sess.status.as_str() {
+                                    "running" => p.blue_fg,
+                                    "review_ready" => p.green_fg,
+                                    "error" => p.red_fg,
+                                    _ => p.ink_muted,
                                 };
-                                let display = format!("{}{}", prefix, sess.title);
                                 ui.horizontal(|ui| {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button("x").clicked() {
-                                                delete_thread = Some(sess.id.clone());
-                                            }
-                                            let btn = egui::Button::new(
-                                                egui::RichText::new(&display)
-                                                    .small()
-                                                    .color(if is_selected {
-                                                        p.ink
-                                                    } else {
-                                                        p.ink_muted
-                                                    }),
-                                            )
-                                            .fill(if is_selected {
-                                                p.surface_subtle
-                                            } else {
-                                                egui::Color32::TRANSPARENT
-                                            })
-                                            .frame(is_selected)
-                                            .truncate();
-                                            if ui
-                                                .add_sized(
-                                                    [ui.available_width(), 24.0],
-                                                    btn,
-                                                )
-                                                .clicked()
-                                            {
-                                                select_thread = Some(sess.id.clone());
-                                            }
-                                        },
-                                    );
+                                    ui.label(egui::RichText::new("●").size(9.0).color(dot_col));
+                                    let btn_w = (ui.available_width() - 56.0).max(76.0);
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(&sess.title)
+                                            .small()
+                                            .color(if is_selected { p.ink } else { p.ink_muted }),
+                                    )
+                                    .fill(if is_selected {
+                                        p.surface
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    })
+                                    .frame(is_selected)
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .truncate();
+                                    if ui.add_sized([btn_w, 24.0], btn).clicked() {
+                                        select_thread = Some(sess.id.clone());
+                                    }
+                                    if ui
+                                        .add_sized([18.0, 24.0], egui::Button::new("☆").frame(false))
+                                        .on_hover_text("Pin thread")
+                                        .clicked()
+                                    {
+                                        toggle_pin_thread = Some(sess.id.clone());
+                                    }
+                                    if ui
+                                        .add_sized([18.0, 24.0], egui::Button::new("×").frame(false))
+                                        .on_hover_text("Delete session")
+                                        .clicked()
+                                    {
+                                        delete_thread = Some(sess.id.clone());
+                                    }
                                 });
                             }
                         }
                     });
             });
 
+        if let Some(next_view) = nav_target {
+            self.navigate_to(next_view);
+        }
         if let Some(id) = select_thread {
-            self.primary_view = PrimaryView::Thread(id);
+            self.navigate_to(PrimaryView::Thread(id));
+        }
+        if let Some(pin_id) = toggle_pin_thread {
+            if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == pin_id) {
+                sess.pinned = !sess.pinned;
+            }
+            self.persist_sessions();
         }
         if let Some(del_id) = delete_thread {
             self.sessions.retain(|s| s.id != del_id);
@@ -1977,142 +2562,235 @@ impl CastforgeNativeApp {
         } else {
             format!("{} [custom]", active_route.model_slug)
         };
+        let ctx_window = estimated_context_window(&active_route.model_slug);
+        let ctx_used = if self.context_tokens_used > 0 {
+            self.context_tokens_used
+        } else {
+            self.session_usage.input_tokens
+        };
+        let ctx_pct = ((ctx_used as f64 / ctx_window.max(1) as f64) * 100.0).min(100.0);
+
+        let composer_editor_id = ui.make_persistent_id("cf_composer_editor");
+        let editor_has_focus = ui.ctx().memory(|m| m.has_focus(composer_editor_id));
+        if editor_has_focus
+            && !self.is_running_mission
+            && !self.composer_input.trim().is_empty()
+            && ui.input_mut(|i| {
+                (!i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+            })
+        {
+            submit_now = true;
+        }
 
         egui::Frame::new()
             .fill(p.surface)
             .stroke(egui::Stroke::new(1.0_f32, p.border))
-            .corner_radius(egui::CornerRadius::same(12))
-            .inner_margin(egui::Margin::same(12))
+            .corner_radius(egui::CornerRadius::same(14))
+            .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                let edit_resp = ui.add(
+                ui.set_width(ui.available_width());
+
+                ui.add(
                     egui::TextEdit::multiline(&mut self.composer_input)
-                        .desired_rows(3)
+                        .id(composer_editor_id)
+                        .desired_rows(2)
                         .desired_width(f32::INFINITY)
                         .frame(false)
                         .hint_text(placeholder),
                 );
-                if edit_resp.has_focus()
-                    && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
-                {
-                    submit_now = true;
-                }
 
                 ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
 
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .small_button("@ File")
-                        .on_hover_text("Attach repository file via BM25 (Ctrl+K)")
-                        .clicked()
-                    {
-                        self.search_modal_open = true;
-                        self.search_modal_query.clear();
-                    }
+                ui.horizontal(|ui| {
+                    let btn_reserve = if self.is_running_mission { 88.0 } else { 42.0 };
+                    let left_w = (ui.available_width() - btn_reserve - 8.0).max(160.0);
+                    ui.allocate_ui(egui::vec2(left_w, 0.0), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
 
-                    egui::ComboBox::from_id_salt("cf_perm_mode")
-                        .width(120.0)
-                        .selected_text(self.permission_mode.label())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.permission_mode,
-                                PermissionMode::Plan,
-                                PermissionMode::Plan.label(),
-                            );
-                            ui.selectable_value(
-                                &mut self.permission_mode,
-                                PermissionMode::Ask,
-                                PermissionMode::Ask.label(),
-                            );
-                            ui.selectable_value(
-                                &mut self.permission_mode,
-                                PermissionMode::Auto,
-                                PermissionMode::Auto.label(),
-                            );
-                        });
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new("+").strong().color(p.ink_muted))
+                                    .fill(p.surface_subtle)
+                                    .corner_radius(egui::CornerRadius::same(6)),
+                            )
+                            .on_hover_text("Search files, grep content & attach @file (Ctrl+K)")
+                            .clicked()
+                        {
+                            self.search_modal_open = true;
+                            self.search_modal_query.clear();
+                        }
 
-                    egui::ComboBox::from_id_salt("cf_model_route")
-                        .width(205.0)
-                        .selected_text(route_label)
-                        .show_ui(ui, |ui| {
-                            for (idx, r) in self.routes.iter().enumerate() {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.selected_route_idx,
-                                        idx,
-                                        &r.display_name,
-                                    )
-                                    .changed()
-                                {
-                                    route_changed = true;
+                        egui::ComboBox::from_id_salt("cf_mode_select")
+                            .width(96.0)
+                            .selected_text(match self.permission_mode {
+                                PermissionMode::Plan => "Plan",
+                                PermissionMode::Ask => "Ask edits",
+                                PermissionMode::Auto => "Auto",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.permission_mode,
+                                    PermissionMode::Plan,
+                                    "Plan (Read-only)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.permission_mode,
+                                    PermissionMode::Ask,
+                                    "Ask edits",
+                                );
+                                ui.selectable_value(
+                                    &mut self.permission_mode,
+                                    PermissionMode::Auto,
+                                    "Auto (Swarm)",
+                                );
+                            })
+                            .response
+                            .on_hover_text("Press Shift+Tab anywhere to cycle modes");
+
+                        ui.checkbox(&mut self.enable_web_grounding, "Web")
+                            .on_hover_text("Include live web search grounding (DDG, SO, Wiki, Crates, npm)");
+
+                        egui::ComboBox::from_id_salt("cf_model_route")
+                            .width(185.0)
+                            .selected_text(route_label)
+                            .show_ui(ui, |ui| {
+                                for (idx, r) in self.routes.iter().enumerate() {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.selected_route_idx,
+                                            idx,
+                                            &r.display_name,
+                                        )
+                                        .changed()
+                                    {
+                                        route_changed = true;
+                                    }
                                 }
-                            }
+                            });
+
+                        let scanning = self.is_scanning_local || self.is_scanning_cloud;
+                        if ui
+                            .add_enabled(
+                                !scanning,
+                                egui::Button::new(
+                                    egui::RichText::new(if scanning { "..." } else { "↻" })
+                                        .small()
+                                        .color(p.ink_muted),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Refresh live Cloud API models & Local Ollama/LM Studio routes")
+                            .clicked()
+                        {
+                            self.trigger_cloud_model_discovery();
+                            self.trigger_local_model_discovery();
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(if key_ready {
+                                        if active_route.provider == ProviderId::OllamaUrl {
+                                            "Local"
+                                        } else {
+                                            "Key OK"
+                                        }
+                                    } else {
+                                        "No Key"
+                                    })
+                                    .small()
+                                    .color(if key_ready { p.green_fg } else { p.amber_fg }),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Open Vault, Local AI & API Key Settings")
+                            .clicked()
+                        {
+                            self.navigate_to(PrimaryView::Customize);
+                            self.customize_tab = CustomizeTab::ModelsVault;
+                        }
+
+                        egui::ComboBox::from_id_salt("cf_effort_level")
+                            .width(92.0)
+                            .selected_text(self.effort.label())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.effort,
+                                    ReasoningEffort::Low,
+                                    "Low",
+                                );
+                                ui.selectable_value(
+                                    &mut self.effort,
+                                    ReasoningEffort::Medium,
+                                    "Medium",
+                                );
+                                ui.selectable_value(
+                                    &mut self.effort,
+                                    ReasoningEffort::High,
+                                    "High",
+                                );
+                                ui.selectable_value(
+                                    &mut self.effort,
+                                    ReasoningEffort::ExtraHigh,
+                                    "Extra high",
+                                );
+                            });
+
+                        ui.label(
+                            egui::RichText::new(format!("{:.0}%", ctx_pct))
+                                .small()
+                                .monospace()
+                                .color(if ctx_pct > 80.0 {
+                                    p.amber_fg
+                                } else {
+                                    p.ink_muted
+                                }),
+                        )
+                        .on_hover_text(format!(
+                            "Context window: {:.1}k / {:.0}k tokens · Enter sends · Shift+Enter newline",
+                            ctx_used as f64 / 1000.0,
+                            ctx_window as f64 / 1000.0
+                        ));
                         });
-
-                    if ui
-                        .small_button(if key_ready {
-                            "[Key OK]"
-                        } else {
-                            "[No Key]"
-                        })
-                        .on_hover_text("Open Vault & Key Configuration")
-                        .clicked()
-                    {
-                        self.primary_view = PrimaryView::Customize;
-                        self.customize_tab = CustomizeTab::ModelsVault;
-                    }
-
-                    egui::ComboBox::from_id_salt("cf_effort_level")
-                        .width(88.0)
-                        .selected_text(format!("Effort: {}", self.effort.label()))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.effort,
-                                ReasoningEffort::Low,
-                                "Low (Fast)",
-                            );
-                            ui.selectable_value(
-                                &mut self.effort,
-                                ReasoningEffort::Medium,
-                                "Medium",
-                            );
-                            ui.selectable_value(
-                                &mut self.effort,
-                                ReasoningEffort::High,
-                                "High (Deep)",
-                            );
-                        });
-
-                    ui.checkbox(&mut self.enable_web_grounding, "Web");
+                    });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.is_running_mission {
                             let stop_btn = egui::Button::new(
                                 egui::RichText::new("Stop (Esc)")
+                                    .small()
                                     .color(egui::Color32::WHITE)
                                     .strong(),
                             )
                             .fill(p.red_fg)
                             .corner_radius(egui::CornerRadius::same(8))
-                            .min_size(egui::vec2(88.0, 28.0));
+                            .min_size(egui::vec2(78.0, 28.0));
                             if ui.add(stop_btn).clicked() {
                                 cancel_now = true;
                             }
                         } else {
-                            let send_btn = egui::Button::new(
-                                egui::RichText::new("Send ->")
-                                    .color(egui::Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(p.accent)
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .min_size(egui::vec2(84.0, 28.0));
-
                             let can_send = !self.composer_input.trim().is_empty()
                                 && (self.workspace_root.is_some()
                                     || self.composer_input.trim().starts_with('/'));
-                            if ui.add_enabled(can_send, send_btn).clicked() {
+                            let send_btn = egui::Button::new(
+                                egui::RichText::new("↵")
+                                    .color(if can_send {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        p.ink_muted
+                                    })
+                                    .strong(),
+                            )
+                            .fill(if can_send { p.accent } else { p.surface_subtle })
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .min_size(egui::vec2(34.0, 28.0));
+                            if ui
+                                .add_enabled(can_send, send_btn)
+                                .on_hover_text("Send (Enter)")
+                                .clicked()
+                            {
                                 submit_now = true;
                             }
                         }
@@ -2123,8 +2801,10 @@ impl CastforgeNativeApp {
         if route_changed {
             self.custom_model_slug.clear();
             self.ping_status = None;
-            self.prefs.selected_route_id = Some(self.routes[self.selected_route_idx].id.clone());
-            self.save_prefs();
+            if let Some(r) = self.routes.get(self.selected_route_idx) {
+                self.prefs.selected_route_id = Some(r.id.clone());
+                self.save_prefs();
+            }
         }
         if cancel_now {
             self.cancel_active_mission();
@@ -2144,293 +2824,380 @@ impl CastforgeNativeApp {
             .id_salt("cf_home_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                let col_w = (avail_w - 32.0).clamp(280.0, 820.0);
-                let side_pad = ((avail_w - col_w) * 0.5).max(16.0);
                 let top_pad = if self.workspace_root.is_none() {
-                    32.0
+                    24.0
                 } else {
-                    (ui.available_height() * 0.10).clamp(24.0, 72.0)
+                    (ui.available_height() * 0.08).clamp(20.0, 64.0)
                 };
 
                 ui.add_space(top_pad);
-                ui.horizontal(|ui| {
-                    ui.add_space(side_pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(col_w);
-
-                        if let Some((msg, is_err)) = self.app_notice.clone() {
-                            egui::Frame::new()
-                                .fill(if is_err { p.red_bg } else { p.green_bg })
-                                .stroke(egui::Stroke::new(
-                                    1.0_f32,
-                                    if is_err { p.red_fg } else { p.green_fg },
-                                ))
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(12, 8))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(msg)
-                                                .small()
-                                                .color(if is_err { p.red_fg } else { p.green_fg }),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.small_button("Dismiss").clicked() {
-                                                    self.app_notice = None;
-                                                }
-                                            },
-                                        );
-                                    });
+                render_centered_column(ui, 820.0, |ui| {
+                    if let Some((msg, is_err)) = self.app_notice.clone() {
+                        egui::Frame::new()
+                            .fill(if is_err { p.red_bg } else { p.green_bg })
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if is_err { p.red_fg } else { p.green_fg },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(msg)
+                                            .small()
+                                            .color(if is_err { p.red_fg } else { p.green_fg }),
+                                    );
+                                    if ui.small_button("Dismiss").clicked() {
+                                        self.app_notice = None;
+                                    }
                                 });
-                            ui.add_space(12.0);
-                        }
+                            });
+                        ui.add_space(12.0);
+                    }
 
-                        if self.workspace_root.is_none() {
-                            // -------------------------------------------------
-                            // First-Run / Clean Installed Onboarding Screen
-                            // -------------------------------------------------
-                            ui.vertical_centered(|ui| {
+                    if self.workspace_root.is_none() {
+                        // -------------------------------------------------
+                        // First-Run / Offline-Ready Onboarding Screen
+                        // -------------------------------------------------
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("Castforge Autonomous Agent Platform")
+                                    .size(26.0)
+                                    .strong()
+                                    .color(p.ink),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "OpenCode + Claude Code + Codex desktop swarm · Real-time token streaming · Offline Ollama / LM Studio & Make/Integromat DAG.",
+                                )
+                                .color(p.ink_muted),
+                            );
+                        });
+                        ui.add_space(20.0);
+
+                        egui::Frame::new()
+                            .fill(p.surface)
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
+                            .corner_radius(egui::CornerRadius::same(12))
+                            .inner_margin(egui::Margin::same(18))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
                                 ui.label(
-                                    egui::RichText::new("Castforge Autonomous Agent Platform")
-                                        .size(26.0)
+                                    egui::RichText::new("1. Open or Start a Workspace")
                                         .strong()
+                                        .size(16.0)
                                         .color(p.ink),
                                 );
-                                ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "Claude Code, Codex & OpenCode-style coding swarm + Make/Integromat DAG automation.",
+                                        "Pick any local folder, start an offline Scratch project immediately, or clone from GitHub (4-digit PIN vault supported).",
                                     )
+                                    .small()
                                     .color(p.ink_muted),
                                 );
+                                ui.add_space(12.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let open_btn = egui::Button::new(
+                                        egui::RichText::new("Open Local Folder...")
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(p.accent)
+                                    .min_size(egui::vec2(165.0, 34.0));
+                                    if ui.add(open_btn).clicked() {
+                                        if let Some(dir) = pick_local_folder() {
+                                            self.reload_workspace(dir);
+                                        }
+                                    }
+                                    if ui
+                                        .add_sized(
+                                            [190.0, 34.0],
+                                            egui::Button::new("Start Offline Scratch"),
+                                        )
+                                        .on_hover_text("Create/open Documents/CastforgeProjects/Scratch immediately")
+                                        .clicked()
+                                    {
+                                        self.open_offline_scratch_workspace();
+                                    }
+                                    if ui
+                                        .add_sized(
+                                            [165.0, 34.0],
+                                            egui::Button::new("Clone GitHub Repo..."),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.clone_modal_open = true;
+                                        self.clone_error = None;
+                                    }
+                                    if ui
+                                        .add_sized(
+                                            [175.0, 34.0],
+                                            egui::Button::new("API Keys & PIN Vault"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.primary_view = PrimaryView::Customize;
+                                        self.customize_tab = CustomizeTab::ModelsVault;
+                                    }
+                                });
                             });
-                            ui.add_space(22.0);
 
-                            egui::Frame::new()
-                                .fill(p.surface)
-                                .stroke(egui::Stroke::new(1.0_f32, p.border))
-                                .corner_radius(egui::CornerRadius::same(12))
-                                .inner_margin(egui::Margin::same(18))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                        ui.add_space(14.0);
+                        egui::Frame::new()
+                            .fill(p.surface)
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
+                            .corner_radius(egui::CornerRadius::same(12))
+                            .inner_margin(egui::Margin::same(16))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
-                                        egui::RichText::new("1. Open a Project Repository")
+                                        egui::RichText::new("2. Local Offline & Cloud Model Status")
                                             .strong()
-                                            .size(16.0)
                                             .color(p.ink),
                                     );
+                                    if ui
+                                        .add_enabled(
+                                            !self.is_scanning_local,
+                                            egui::Button::new(if self.is_scanning_local {
+                                                "Scanning local ports..."
+                                            } else {
+                                                "Rescan Ollama / LM Studio"
+                                            })
+                                            .small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.trigger_local_model_discovery();
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                if self.local_routes_count > 0 {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Detected {} local offline model(s) ready (Ollama / LM Studio / llama.cpp). Active: {}",
+                                            self.local_routes_count,
+                                            self.effective_active_route().display_name
+                                        ))
+                                        .small()
+                                        .color(p.green_fg),
+                                    );
+                                } else {
                                     ui.label(
                                         egui::RichText::new(
-                                            "Pick a local codebase folder or clone from GitHub. If your repo contains .castforge-vault.enc.json, Castforge will ask for your 4-digit PIN.",
+                                            "No local Ollama (11434), LM Studio (1234), or llama.cpp (8080) server detected yet. Start Ollama/LM Studio for 100% offline coding, or add a cloud/NVIDIA NIM key.",
                                         )
                                         .small()
                                         .color(p.ink_muted),
                                     );
-                                    ui.add_space(12.0);
+                                }
+                            });
+
+                        if !self.prefs.recent_workspaces.is_empty() {
+                            ui.add_space(14.0);
+                            egui::Frame::new()
+                                .fill(p.surface)
+                                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                                .corner_radius(egui::CornerRadius::same(12))
+                                .inner_margin(egui::Margin::same(16))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new("Recent Workspaces")
+                                            .strong()
+                                            .color(p.ink),
+                                    );
+                                    ui.add_space(8.0);
+                                    for path in &self.prefs.recent_workspaces {
+                                        ui.horizontal(|ui| {
+                                            let exists = path.is_dir();
+                                            let label = path.to_string_lossy().to_string();
+                                            let rm_w = 68.0;
+                                            let spacing = ui.spacing().item_spacing.x;
+                                            let btn_w = (ui.available_width() - rm_w - spacing)
+                                                .max(120.0);
+                                            if ui
+                                                .add_enabled_ui(exists, |ui| {
+                                                    ui.add_sized(
+                                                        [btn_w, 26.0],
+                                                        egui::Button::new(&label).truncate(),
+                                                    )
+                                                })
+                                                .inner
+                                                .clicked()
+                                            {
+                                                open_recent = Some(path.clone());
+                                            }
+                                            if ui
+                                                .add_sized([rm_w, 26.0], egui::Button::new("Remove"))
+                                                .clicked()
+                                            {
+                                                remove_recent = Some(path.clone());
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+                        return;
+                    }
+
+                    // -----------------------------------------------------
+                    // Active Workspace — OpenCode / Claude Code Agent Focus
+                    // -----------------------------------------------------
+                    if let Some(root) = self.workspace_root.clone() {
+                        if is_generic_user_library_without_project(&root) {
+                            egui::Frame::new()
+                                .fill(p.amber_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, p.amber_fg))
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.horizontal_wrapped(|ui| {
-                                        let open_btn = egui::Button::new(
-                                            egui::RichText::new("Open Local Folder...")
-                                                .color(egui::Color32::WHITE)
-                                                .strong(),
-                                        )
-                                        .fill(p.accent)
-                                        .min_size(egui::vec2(170.0, 34.0));
-                                        if ui.add(open_btn).clicked() {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Warning: '{}' looks like a generic OS library folder rather than a dedicated code project.",
+                                                root.display()
+                                            ))
+                                            .small()
+                                            .strong()
+                                            .color(p.amber_fg),
+                                        );
+                                        if ui.small_button("Open Project Folder...").clicked() {
                                             if let Some(dir) = pick_local_folder() {
                                                 self.reload_workspace(dir);
                                             }
                                         }
-                                        if ui
-                                            .add_sized(
-                                                [180.0, 34.0],
-                                                egui::Button::new("Clone GitHub Repo..."),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.clone_modal_open = true;
-                                            self.clone_error = None;
+                                        if ui.small_button("Start Offline Scratch").clicked() {
+                                            self.open_offline_scratch_workspace();
                                         }
-                                        if ui
-                                            .add_sized(
-                                                [195.0, 34.0],
-                                                egui::Button::new("Configure NVIDIA NIM / Keys"),
+                                    });
+                                });
+                            ui.add_space(10.0);
+                        }
+                        if workspace_needs_pin_unlock(&root) {
+                            egui::Frame::new()
+                                .fill(p.accent_soft)
+                                .stroke(egui::Stroke::new(1.0_f32, p.accent))
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Encrypted Git vault (.castforge-vault.enc.json) detected — unlock your NVIDIA NIM / API keys with your 4-digit PIN.",
                                             )
-                                            .clicked()
-                                        {
-                                            self.primary_view = PrimaryView::Customize;
+                                            .small()
+                                            .strong()
+                                            .color(p.ink),
+                                        );
+                                        if ui.button("Unlock with 4-Digit PIN").clicked() {
+                                            self.pin_unlock_input.clear();
+                                            self.pin_unlock_passphrase.clear();
+                                            self.pin_unlock_error = None;
+                                            self.pin_unlock_modal_open = true;
+                                        }
+                                    });
+                                });
+                            ui.add_space(12.0);
+                        } else if !self.has_any_configured_key() && self.local_routes_count == 0 {
+                            egui::Frame::new()
+                                .fill(p.surface)
+                                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "No cloud API key or local Ollama/LM Studio server detected yet.",
+                                            )
+                                            .small()
+                                            .color(p.ink_muted),
+                                        );
+                                        if ui.small_button("Scan Local Models").clicked() {
+                                            self.trigger_local_model_discovery();
+                                        }
+                                        if ui.small_button("Add API Key / Setup PIN").clicked() {
+                                            self.navigate_to(PrimaryView::Customize);
                                             self.customize_tab = CustomizeTab::ModelsVault;
                                         }
                                     });
                                 });
-
-                            if !self.prefs.recent_workspaces.is_empty() {
-                                ui.add_space(16.0);
-                                egui::Frame::new()
-                                    .fill(p.surface)
-                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
-                                    .corner_radius(egui::CornerRadius::same(12))
-                                    .inner_margin(egui::Margin::same(16))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.label(
-                                            egui::RichText::new("Recent Workspaces")
-                                                .strong()
-                                                .color(p.ink),
-                                        );
-                                        ui.add_space(8.0);
-                                        for path in &self.prefs.recent_workspaces {
-                                            ui.horizontal(|ui| {
-                                                let exists = path.is_dir();
-                                                let label = path.to_string_lossy().to_string();
-                                                if ui
-                                                    .add_enabled(
-                                                        exists,
-                                                        egui::Button::new(&label),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    open_recent = Some(path.clone());
-                                                }
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        if ui.small_button("Remove").clicked() {
-                                                            remove_recent = Some(path.clone());
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                        }
-                                    });
-                            }
-                            return;
+                            ui.add_space(12.0);
                         }
+                    }
 
-                        // -----------------------------------------------------
-                        // Active Workspace — OpenCode / Claude Code Agent Focus
-                        // -----------------------------------------------------
-                        if let Some(root) = self.workspace_root.clone() {
-                            if workspace_needs_pin_unlock(&root) {
-                                egui::Frame::new()
-                                    .fill(p.accent_soft)
-                                    .stroke(egui::Stroke::new(1.0_f32, p.accent))
-                                    .corner_radius(egui::CornerRadius::same(10))
-                                    .inner_margin(egui::Margin::same(12))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "Encrypted Git vault (.castforge-vault.enc.json) detected — unlock your NVIDIA NIM / API keys with your 4-digit PIN.",
-                                                )
-                                                .small()
-                                                .strong()
-                                                .color(p.ink),
-                                            );
-                                            if ui.button("Unlock with 4-Digit PIN").clicked() {
-                                                self.pin_unlock_input.clear();
-                                                self.pin_unlock_passphrase.clear();
-                                                self.pin_unlock_error = None;
-                                                self.pin_unlock_modal_open = true;
-                                            }
-                                        });
-                                    });
-                                ui.add_space(12.0);
-                            } else if !self.has_any_configured_key() {
-                                egui::Frame::new()
-                                    .fill(p.surface)
-                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
-                                    .corner_radius(egui::CornerRadius::same(10))
-                                    .inner_margin(egui::Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "No cloud API key unlocked yet (NVIDIA NIM, Claude, Gemini, OpenAI, or local Ollama).",
-                                                )
-                                                .small()
-                                                .color(p.ink_muted),
-                                            );
-                                            if ui.small_button("Add API Key / Setup PIN").clicked() {
-                                                self.primary_view = PrimaryView::Customize;
-                                                self.customize_tab = CustomizeTab::ModelsVault;
-                                            }
-                                        });
-                                    });
-                                ui.add_space(12.0);
-                            }
-                        }
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "What should the agent build in {}?",
+                                self.workspace_name()
+                            ))
+                            .size(24.0)
+                            .strong()
+                            .color(p.ink),
+                        );
+                        ui.add_space(4.0);
+                        let enabled_hooks = self.hooks.iter().filter(|h| h.enabled).count();
+                        let contract_status = if self.agents_doc.exists_on_disk {
+                            format!("{} active", self.agents_doc.filename)
+                        } else {
+                            "AGENTS.md ready".to_string()
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Branch {} · {} indexed files · {} · {} hook(s)",
+                                self.branch,
+                                self.repo_index.files.len(),
+                                contract_status,
+                                enabled_hooks
+                            ))
+                            .small()
+                            .color(p.ink_muted),
+                        );
+                    });
 
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "What should the agent build in {}?",
-                                    self.workspace_name()
-                                ))
-                                .size(24.0)
-                                .strong()
-                                .color(p.ink),
-                            );
-                            ui.add_space(4.0);
-                            let enabled_hooks = self.hooks.iter().filter(|h| h.enabled).count();
-                            let contract_status = if self.agents_doc.exists_on_disk {
-                                format!("{} active", self.agents_doc.filename)
-                            } else {
-                                "AGENTS.md ready".to_string()
-                            };
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Branch {} · {} indexed files · {} · {} hook(s)",
-                                    self.branch,
-                                    self.repo_index.files.len(),
-                                    contract_status,
-                                    enabled_hooks
-                                ))
+                    ui.add_space(18.0);
+                    self.render_floating_composer(
+                        ui,
+                        p,
+                        "Ask Castforge to code, refactor, debug, or run /plan, /swarm, /bench, /workflows...",
+                    );
+
+                    ui.add_space(14.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("Quick launch:")
                                 .small()
                                 .color(p.ink_muted),
-                            );
-                        });
-
-                        ui.add_space(18.0);
-                        self.render_floating_composer(
-                            ui,
-                            p,
-                            "Ask Castforge to code, refactor, debug, or run /plan, /swarm, /bench, /workflows...",
                         );
-
-                        ui.add_space(14.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new("Quick launch:")
-                                    .small()
-                                    .color(p.ink_muted),
-                            );
-                            if ui.button("Diagnose & Self-Heal").clicked() {
-                                self.composer_input =
-                                    "Run workspace diagnostics and tests, fix any failures surgically, and re-verify."
-                                        .to_string();
-                            }
-                            if ui.button("/swarm Worktree Refactor").clicked() {
-                                self.permission_mode = PermissionMode::Auto;
-                                self.composer_input =
-                                    "/swarm Audit the highest-risk module in parallel worktrees, improve test coverage, and verify."
-                                        .to_string();
-                            }
-                            if ui.button("Open DAG Workflows").clicked() {
-                                quick_slash = Some("/workflows".to_string());
-                            }
-                            if ui.button("Run /bench Audit").clicked() {
-                                quick_slash = Some("/bench".to_string());
-                            }
-                            if ui.button("Open Shell").clicked() {
-                                self.drawer_open = true;
-                                self.drawer_tab = DrawerTab::Terminal;
-                            }
-                        });
+                        if ui.button("Diagnose & Self-Heal").clicked() {
+                            self.composer_input =
+                                "Run workspace diagnostics and tests, fix any failures surgically, and re-verify."
+                                    .to_string();
+                        }
+                        if ui.button("/swarm Worktree Refactor").clicked() {
+                            self.permission_mode = PermissionMode::Auto;
+                            self.composer_input =
+                                "/swarm Audit the highest-risk module in parallel worktrees, improve test coverage, and verify."
+                                    .to_string();
+                        }
+                        if ui.button("Open DAG Workflows").clicked() {
+                            quick_slash = Some("/workflows".to_string());
+                        }
+                        if ui.button("Run /bench Audit").clicked() {
+                            quick_slash = Some("/bench".to_string());
+                        }
+                        if ui.button("Open Shell").clicked() {
+                            self.drawer_open = true;
+                            self.drawer_tab = DrawerTab::Terminal;
+                        }
                     });
                 });
             });
@@ -2454,16 +3221,16 @@ impl CastforgeNativeApp {
         let mut agent_decision: Option<(usize, ApprovalDecision)> = None;
         let mut execute_plan_prompt: Option<String> = None;
         let mut stop_clicked = false;
+        let mut retry_thread_prompt = false;
+        let mut switch_nvidia_fallback = false;
+        let mut fork_at_idx: Option<usize> = None;
+        let mut open_vault_settings = false;
 
         let Some(thread_snapshot) = self.sessions.iter().find(|s| s.id == thread_id).cloned()
         else {
             self.primary_view = PrimaryView::Home;
             return;
         };
-
-        let avail_w = ui.available_width();
-        let col_w = (avail_w - 24.0).clamp(280.0, 820.0);
-        let side_pad = ((avail_w - col_w) * 0.5).max(12.0);
 
         // Dock bottom composer FIRST so ScrollArea automatically gets the exact remaining height!
         egui::TopBottomPanel::bottom("cf_thread_composer_dock")
@@ -2478,97 +3245,92 @@ impl CastforgeNativeApp {
                     }),
             )
             .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(side_pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(col_w);
-
-                        // Interactive PermissionMode::Ask Agent Tool Approval Cards
-                        for (idx, req) in self.pending_agent_approvals.iter().enumerate() {
-                            egui::Frame::new()
-                                .fill(p.amber_bg)
-                                .stroke(egui::Stroke::new(1.2_f32, p.amber_fg))
-                                .corner_radius(egui::CornerRadius::same(10))
-                                .inner_margin(egui::Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} requests [{}]: {}",
-                                                req.agent_name, req.tool_name, req.target
-                                            ))
-                                            .small()
-                                            .strong()
-                                            .color(p.amber_fg),
-                                        );
-                                    });
-                                    if !req.detail.trim().is_empty() {
-                                        ui.add_space(4.0);
-                                        render_inline_diff_preview(ui, &req.detail, p);
-                                    }
-                                    ui.add_space(6.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new("Allow Once")
-                                                        .color(egui::Color32::WHITE)
-                                                        .strong(),
-                                                )
-                                                .fill(p.green_fg),
+                render_centered_column(ui, 820.0, |ui| {
+                    // Interactive PermissionMode::Ask Agent Tool Approval Cards
+                    for (idx, req) in self.pending_agent_approvals.iter().enumerate() {
+                        egui::Frame::new()
+                            .fill(p.amber_bg)
+                            .stroke(egui::Stroke::new(1.2_f32, p.amber_fg))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} requests [{}]: {}",
+                                            req.agent_name, req.tool_name, req.target
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(p.amber_fg),
+                                    );
+                                });
+                                if !req.detail.trim().is_empty() {
+                                    ui.add_space(4.0);
+                                    render_inline_diff_preview(ui, &req.detail, p);
+                                }
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Allow Once")
+                                                    .color(egui::Color32::WHITE)
+                                                    .strong(),
                                             )
-                                            .clicked()
-                                        {
-                                            agent_decision = Some((idx, ApprovalDecision::AllowOnce));
-                                        }
-                                        if ui.button("Allow Tool for Session").clicked() {
-                                            agent_decision =
-                                                Some((idx, ApprovalDecision::AllowAlways));
-                                        }
-                                        if ui.button("Deny").clicked() {
-                                            agent_decision = Some((idx, ApprovalDecision::Deny));
-                                        }
-                                    });
+                                            .fill(p.green_fg),
+                                        )
+                                        .clicked()
+                                    {
+                                        agent_decision = Some((idx, ApprovalDecision::AllowOnce));
+                                    }
+                                    if ui.button("Allow Tool for Session").clicked() {
+                                        agent_decision =
+                                            Some((idx, ApprovalDecision::AllowAlways));
+                                    }
+                                    if ui.button("Deny").clicked() {
+                                        agent_decision = Some((idx, ApprovalDecision::Deny));
+                                    }
                                 });
-                            ui.add_space(6.0);
-                        }
+                            });
+                        ui.add_space(6.0);
+                    }
 
-                        // Terminal PTY policy approval cards
-                        for (idx, item) in self.pending_approvals.iter().enumerate() {
-                            egui::Frame::new()
-                                .fill(p.amber_bg)
-                                .stroke(egui::Stroke::new(1.0_f32, p.amber_fg))
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::same(8))
-                                .show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "Shell approval needed ({}): {}",
-                                                item.operation, item.command
-                                            ))
-                                            .small()
-                                            .strong()
-                                            .color(p.amber_fg),
-                                        );
-                                        if ui.button("Approve").clicked() {
-                                            approve_idx = Some(idx);
-                                        }
-                                        if ui.button("Deny").clicked() {
-                                            deny_idx = Some(idx);
-                                        }
-                                    });
+                    // Terminal PTY policy approval cards
+                    for (idx, item) in self.pending_approvals.iter().enumerate() {
+                        egui::Frame::new()
+                            .fill(p.amber_bg)
+                            .stroke(egui::Stroke::new(1.0_f32, p.amber_fg))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Shell approval needed ({}): {}",
+                                            item.operation, item.command
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(p.amber_fg),
+                                    );
+                                    if ui.button("Approve").clicked() {
+                                        approve_idx = Some(idx);
+                                    }
+                                    if ui.button("Deny").clicked() {
+                                        deny_idx = Some(idx);
+                                    }
                                 });
-                            ui.add_space(6.0);
-                        }
+                            });
+                        ui.add_space(6.0);
+                    }
 
-                        self.render_floating_composer(
-                            ui,
-                            p,
-                            "Follow up, attach @file, or run /plan /swarm /test /diff /check /undo...",
-                        );
-                    });
+                    self.render_floating_composer(
+                        ui,
+                        p,
+                        "Describe a task or ask a question",
+                    );
                 });
             });
 
@@ -2577,34 +3339,20 @@ impl CastforgeNativeApp {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(side_pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(col_w);
-                        ui.add_space(8.0);
+                render_centered_column(ui, 820.0, |ui| {
+                    ui.add_space(8.0);
 
-                        for msg in &thread_snapshot.messages {
-                            if msg.role == "user" {
+                    for (msg_idx, msg) in thread_snapshot.messages.iter().enumerate() {
+                        if msg.role == "user" {
+                            // Claude Code right-aligned sky-blue prompt bubble
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                                let max_bubble = (ui.available_width() * 0.78).max(240.0).min(600.0);
                                 egui::Frame::new()
-                                    .fill(p.surface_subtle)
-                                    .corner_radius(egui::CornerRadius::same(10))
+                                    .fill(p.user_bubble_bg)
+                                    .corner_radius(egui::CornerRadius::same(14))
                                     .inner_margin(egui::Margin::symmetric(14, 10))
                                     .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("You")
-                                                    .small()
-                                                    .strong()
-                                                    .color(p.ink),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(&msg.timestamp)
-                                                    .small()
-                                                    .color(p.ink_muted),
-                                            );
-                                        });
-                                        ui.add_space(4.0);
+                                        ui.set_max_width(max_bubble);
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(&msg.content).color(p.ink),
@@ -2613,280 +3361,444 @@ impl CastforgeNativeApp {
                                             .selectable(true),
                                         );
                                     });
-                            } else {
-                                egui::Frame::new()
-                                    .fill(p.surface)
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        if msg.is_plan { p.accent } else { p.border },
-                                    ))
-                                    .corner_radius(egui::CornerRadius::same(10))
-                                    .inner_margin(egui::Margin::same(14))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal_wrapped(|ui| {
-                                            let header_label = if msg.is_plan {
-                                                format!(
-                                                    "Plan · {}",
-                                                    msg.model_used
-                                                        .as_deref()
-                                                        .unwrap_or("Castforge Planner")
-                                                )
-                                            } else {
-                                                msg.model_used
-                                                    .as_deref()
-                                                    .unwrap_or("Castforge Agent")
-                                                    .to_string()
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(header_label)
-                                                    .small()
-                                                    .strong()
-                                                    .color(p.accent),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(&msg.timestamp)
-                                                    .small()
-                                                    .color(p.ink_muted),
-                                            );
-                                            if let Some(u) = &msg.usage {
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "· {} in / {} out · ${:.4}",
-                                                        u.input_tokens,
-                                                        u.output_tokens,
-                                                        u.estimated_cost_usd
-                                                    ))
-                                                    .small()
-                                                    .monospace()
-                                                    .color(p.ink_muted),
-                                                );
-                                            }
-                                        });
-
-                                        if !msg.trace_steps.is_empty() {
-                                            ui.add_space(6.0);
-                                            egui::CollapsingHeader::new(
-                                                egui::RichText::new(format!(
-                                                    "Tool & hook execution ({} steps)",
-                                                    msg.trace_steps.len()
-                                                ))
-                                                .small()
-                                                .color(p.ink_muted),
-                                            )
-                                            .id_salt(format!("trace_{}", msg.id))
-                                            .show(ui, |ui| {
-                                                for step in &msg.trace_steps {
-                                                    let c = if step.status == "error" {
-                                                        p.red_fg
-                                                    } else if step.tool.starts_with("hook_") {
-                                                        p.amber_fg
-                                                    } else {
-                                                        p.green_fg
-                                                    };
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "[{}] T{} {} — {}",
-                                                            step.timestamp,
-                                                            step.turn,
-                                                            step.tool,
-                                                            step.summary
-                                                        ))
-                                                        .small()
-                                                        .monospace()
-                                                        .color(c),
-                                                    );
-                                                    if let Some(detail) = &step.detail {
-                                                        if matches!(
-                                                            step.tool.as_str(),
-                                                            "edit_file" | "edit_lines"
-                                                        ) && !detail.trim().is_empty()
-                                                        {
-                                                            render_inline_diff_preview(
-                                                                ui, detail, p,
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            });
-                                        }
-
-                                        ui.add_space(6.0);
-                                        render_markdown_message(ui, &msg.content, p, &msg.id);
-
-                                        if msg.is_plan && !self.is_running_mission {
-                                            ui.add_space(10.0);
-                                            ui.horizontal(|ui| {
-                                                let exec_btn = egui::Button::new(
-                                                    egui::RichText::new(
-                                                        "Approve & Execute Plan ->",
-                                                    )
-                                                    .color(egui::Color32::WHITE)
-                                                    .strong(),
-                                                )
-                                                .fill(p.accent)
-                                                .corner_radius(egui::CornerRadius::same(8));
-                                                if ui.add(exec_btn).clicked() {
-                                                    execute_plan_prompt = Some(format!(
-                                                        "Execute this approved engineering plan step-by-step using surgical edits and verification:\n\n{}",
-                                                        msg.content
-                                                    ));
-                                                }
-                                            });
-                                        }
-
-                                        if !msg.edited_paths.is_empty() {
-                                            ui.add_space(10.0);
-                                            for path in &msg.edited_paths {
-                                                egui::Frame::new()
-                                                    .fill(p.surface_subtle)
-                                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
-                                                    .corner_radius(egui::CornerRadius::same(8))
-                                                    .inner_margin(egui::Margin::symmetric(10, 6))
-                                                    .show(ui, |ui| {
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(
-                                                                egui::RichText::new("Edited")
-                                                                    .small()
-                                                                    .strong()
-                                                                    .color(p.green_fg),
-                                                            );
-                                                            ui.label(
-                                                                egui::RichText::new(path)
-                                                                    .small()
-                                                                    .monospace()
-                                                                    .color(p.ink),
-                                                            );
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(
-                                                                    egui::Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    if ui
-                                                                        .button("Review Diff ->")
-                                                                        .clicked()
-                                                                    {
-                                                                        open_diff_path =
-                                                                            Some(path.clone());
-                                                                    }
-                                                                },
-                                                            );
-                                                        });
-                                                    });
-                                                ui.add_space(4.0);
-                                            }
-                                        }
-                                    });
-                            }
-                            ui.add_space(10.0);
-                        }
-
-                        if self.is_running_mission
-                            && self.running_thread_id.as_deref() == Some(thread_id.as_str())
-                        {
+                            });
+                        } else if msg.role == "system" {
+                            let low = msg.content.to_lowercase();
+                            let is_error_notice = low.contains("error")
+                                || low.contains("410")
+                                || low.contains("404")
+                                || low.contains("401")
+                                || low.contains("403")
+                                || low.contains("429")
+                                || low.contains("failed")
+                                || low.contains("vault");
                             egui::Frame::new()
-                                .fill(p.surface)
-                                .stroke(egui::Stroke::new(1.0_f32, p.accent))
+                                .fill(if is_error_notice {
+                                    p.red_bg
+                                } else {
+                                    p.surface_subtle
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    if is_error_notice { p.red_fg } else { p.border },
+                                ))
                                 .corner_radius(egui::CornerRadius::same(10))
                                 .inner_margin(egui::Margin::same(12))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "Autonomous agent executing tools & verification...",
-                                            )
-                                            .strong()
-                                            .color(p.ink),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
+                                    render_markdown_message(ui, &msg.content, p, &msg.id);
+                                    if is_error_notice && !self.is_running_mission {
+                                        ui.add_space(8.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui.small_button("Retry Prompt").clicked() {
+                                                retry_thread_prompt = true;
+                                            }
+                                            if low.contains("410")
+                                                || low.contains("404")
+                                                || low.contains("nvidia")
+                                                || low.contains("gone")
+                                            {
                                                 if ui
                                                     .add(
                                                         egui::Button::new(
-                                                            egui::RichText::new("Stop (Esc)")
-                                                                .small()
-                                                                .color(egui::Color32::WHITE),
+                                                            egui::RichText::new(
+                                                                "Switch to Llama 3.3 70B & Retry",
+                                                            )
+                                                            .small()
+                                                            .color(egui::Color32::WHITE),
                                                         )
-                                                        .fill(p.red_fg),
+                                                        .fill(p.accent),
                                                     )
                                                     .clicked()
                                                 {
-                                                    stop_clicked = true;
+                                                    switch_nvidia_fallback = true;
                                                 }
-                                            },
-                                        );
-                                    });
+                                            }
+                                            if low.contains("key")
+                                                || low.contains("401")
+                                                || low.contains("403")
+                                                || low.contains("vault")
+                                            {
+                                                if ui.small_button("Open Keys & Vault").clicked() {
+                                                    open_vault_settings = true;
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                        } else {
+                            // Claude Code borderless editorial assistant prose directly on canvas
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width());
 
-                                    if !self.live_todos.is_empty() {
-                                        ui.add_space(6.0);
-                                        egui::Frame::new()
-                                            .fill(p.surface_subtle)
-                                            .corner_radius(egui::CornerRadius::same(6))
-                                            .inner_margin(egui::Margin::same(8))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
+                                if let Some(reason) = &msg.reasoning {
+                                    if !reason.trim().is_empty() {
+                                        egui::CollapsingHeader::new(
+                                            egui::RichText::new(format!(
+                                                "Thinking ({} chars)",
+                                                reason.len()
+                                            ))
+                                            .small()
+                                            .color(p.ink_muted),
+                                        )
+                                        .id_salt(format!("reason_{}", msg.id))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(reason)
+                                                        .small()
+                                                        .color(p.ink_muted),
+                                                )
+                                                .wrap()
+                                                .selectable(true),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+                                }
+
+                                if !msg.trace_steps.is_empty() {
+                                    let trace_summary = summarize_trace_steps(&msg.trace_steps);
+                                    egui::CollapsingHeader::new(
+                                        egui::RichText::new(trace_summary)
+                                            .small()
+                                            .color(p.ink_muted),
+                                    )
+                                    .id_salt(format!("trace_{}", msg.id))
+                                    .show(ui, |ui| {
+                                        for step in &msg.trace_steps {
+                                            let (tag, badge_col) =
+                                                tool_category_badge(&step.tool, &step.status, p);
+                                            ui.horizontal_wrapped(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new("Live Agent Checklist")
+                                                    egui::RichText::new(format!("[{}]", tag))
+                                                        .small()
+                                                        .strong()
+                                                        .monospace()
+                                                        .color(badge_col),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "T{} {} — {}",
+                                                        step.turn, step.tool, step.summary
+                                                    ))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(p.ink),
+                                                );
+                                            });
+                                            if let Some(detail) = &step.detail {
+                                                if matches!(
+                                                    step.tool.as_str(),
+                                                    "edit_file" | "edit_lines"
+                                                ) && !detail.trim().is_empty()
+                                                {
+                                                    render_inline_diff_preview(ui, detail, p);
+                                                }
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                }
+
+                                render_markdown_message(ui, &msg.content, p, &msg.id);
+
+                                if msg.is_plan && !self.is_running_mission {
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        let exec_btn = egui::Button::new(
+                                            egui::RichText::new("Approve & Execute Plan ->")
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .fill(p.accent)
+                                        .corner_radius(egui::CornerRadius::same(8));
+                                        if ui.add(exec_btn).clicked() {
+                                            execute_plan_prompt = Some(format!(
+                                                "Execute this approved engineering plan step-by-step using surgical edits and verification:\n\n{}",
+                                                msg.content
+                                            ));
+                                        }
+                                    });
+                                }
+
+                                if !msg.edited_paths.is_empty() {
+                                    ui.add_space(8.0);
+                                    for path in &msg.edited_paths {
+                                        let (added, removed) = msg
+                                            .edited_stats
+                                            .iter()
+                                            .find(|st| &st.path == path)
+                                            .map(|st| (st.added, st.removed))
+                                            .unwrap_or_else(|| {
+                                                diff_counts_for_path(&self.files, path)
+                                            });
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let row_label = ui.add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(format!("Edited  {}", path))
                                                         .small()
                                                         .strong()
                                                         .color(p.ink),
-                                                );
-                                                for td in &self.live_todos {
-                                                    let (badge, color) = match td.status.as_str() {
-                                                        "completed" | "done" => ("[x]", p.green_fg),
-                                                        "in_progress" => ("[>]", p.amber_fg),
-                                                        _ => ("[ ]", p.ink_muted),
-                                                    };
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "{} {}",
-                                                            badge, td.task
-                                                        ))
+                                                )
+                                                .frame(false),
+                                            );
+                                            if added > 0 || removed > 0 {
+                                                ui.label(
+                                                    egui::RichText::new(format!("+{}", added))
                                                         .small()
                                                         .monospace()
-                                                        .color(color),
-                                                    );
-                                                }
-                                            });
+                                                        .color(p.green_fg),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!("-{}", removed))
+                                                        .small()
+                                                        .monospace()
+                                                        .color(p.red_fg),
+                                                );
+                                            }
+                                            let arrow = ui.add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("›")
+                                                        .small()
+                                                        .color(p.ink_muted),
+                                                )
+                                                .frame(false),
+                                            );
+                                            if row_label.clicked() || arrow.clicked() {
+                                                open_diff_path = Some(path.clone());
+                                            }
+                                        });
                                     }
+                                }
 
-                                    if let Some(latest_thought) = self.live_partial_texts.last() {
-                                        ui.add_space(6.0);
-                                        render_markdown_message(
-                                            ui,
-                                            latest_thought,
-                                            p,
-                                            "cf_live_thought",
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Copy")
+                                                    .small()
+                                                    .color(p.ink_muted),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(msg.content.clone());
+                                        self.app_notice =
+                                            Some(("Copied response to clipboard.".to_string(), false));
+                                    }
+                                    if !self.is_running_mission
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Retry")
+                                                        .small()
+                                                        .color(p.ink_muted),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                    {
+                                        retry_thread_prompt = true;
+                                    }
+                                    if !self.is_running_mission
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Fork here")
+                                                        .small()
+                                                        .color(p.ink_muted),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                    {
+                                        fork_at_idx = Some(msg_idx);
+                                    }
+                                    let model_str = msg
+                                        .model_used
+                                        .as_deref()
+                                        .unwrap_or("Castforge");
+                                    let caption = if let Some(u) = &msg.usage {
+                                        format!(
+                                            "{} · {} in / {} out · ${:.4} · {}",
+                                            model_str,
+                                            u.input_tokens,
+                                            u.output_tokens,
+                                            u.estimated_cost_usd,
+                                            msg.timestamp
+                                        )
+                                    } else {
+                                        format!("{} · {}", model_str, msg.timestamp)
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(caption)
+                                            .small()
+                                            .monospace()
+                                            .color(p.ink_muted),
+                                    );
+                                });
+                            });
+                        }
+                        ui.add_space(12.0);
+                    }
+
+                    if self.is_running_mission
+                        && self.running_thread_id.as_deref() == Some(thread_id.as_str())
+                    {
+                        ui.vertical(|ui| {
+                            ui.set_width(ui.available_width());
+                            let elapsed_secs = self
+                                .mission_started_at
+                                .map(|t| t.elapsed().as_secs())
+                                .unwrap_or(0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Working... {}s",
+                                        elapsed_secs
+                                    ))
+                                    .strong()
+                                    .color(p.ink),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Stop (Esc)")
+                                                        .small()
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(p.red_fg),
+                                            )
+                                            .clicked()
+                                        {
+                                            stop_clicked = true;
+                                        }
+                                    },
+                                );
+                            });
+
+                            if !self.live_todos.is_empty() {
+                                ui.add_space(6.0);
+                                egui::Frame::new()
+                                    .fill(p.surface_subtle)
+                                    .corner_radius(egui::CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new("Live Agent Checklist")
+                                                .small()
+                                                .strong()
+                                                .color(p.ink),
                                         );
-                                    }
+                                        for td in &self.live_todos {
+                                            let (badge, color) = match td.status.as_str() {
+                                                "completed" | "done" => ("[x]", p.green_fg),
+                                                "in_progress" => ("[>]", p.amber_fg),
+                                                _ => ("[ ]", p.ink_muted),
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!("{} {}", badge, td.task))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(color),
+                                            );
+                                        }
+                                    });
+                            }
 
-                                    ui.add_space(4.0);
-                                    for step in self.live_trace.iter().rev().take(6).rev() {
+                            if !self.live_streaming_reasoning.trim().is_empty() {
+                                ui.add_space(6.0);
+                                egui::CollapsingHeader::new(
+                                    egui::RichText::new("Thinking...")
+                                        .small()
+                                        .color(p.ink_muted),
+                                )
+                                .id_salt("cf_live_reasoning_hdr")
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&self.live_streaming_reasoning)
+                                                .small()
+                                                .color(p.ink_muted),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                            }
+
+                            if !self.live_streaming_text.trim().is_empty() {
+                                ui.add_space(6.0);
+                                render_markdown_message(
+                                    ui,
+                                    &self.live_streaming_text,
+                                    p,
+                                    "cf_live_stream_md",
+                                );
+                            } else if let Some(latest_thought) = self.live_partial_texts.last() {
+                                ui.add_space(6.0);
+                                render_markdown_message(
+                                    ui,
+                                    latest_thought,
+                                    p,
+                                    "cf_live_thought",
+                                );
+                            }
+
+                            if !self.live_trace.is_empty() {
+                                ui.add_space(4.0);
+                                for step in self.live_trace.iter().rev().take(6).rev() {
+                                    let (tag, badge_col) =
+                                        tool_category_badge(&step.tool, &step.status, p);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("[{}]", tag))
+                                                .small()
+                                                .strong()
+                                                .monospace()
+                                                .color(badge_col),
+                                        );
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "  [{}] T{} {} -> {}",
-                                                step.timestamp,
-                                                step.turn,
-                                                step.tool,
-                                                step.summary
+                                                "T{} {} -> {}",
+                                                step.turn, step.tool, step.summary
                                             ))
                                             .small()
                                             .monospace()
                                             .color(p.ink_muted),
                                         );
-                                    }
-                                });
-                            ui.add_space(10.0);
-                        }
-                    });
+                                    });
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+                    }
                 });
             });
 
         if stop_clicked {
             self.cancel_active_mission();
+        }
+        if retry_thread_prompt {
+            self.retry_last_user_prompt(&thread_id);
+        } else if switch_nvidia_fallback {
+            self.switch_to_nvidia_fallback_and_retry(&thread_id);
+        } else if let Some(idx) = fork_at_idx {
+            self.fork_thread_up_to(&thread_id, idx);
+        }
+        if open_vault_settings {
+            self.navigate_to(PrimaryView::Customize);
+            self.customize_tab = CustomizeTab::ModelsVault;
         }
         if let Some((idx, decision)) = agent_decision {
             if idx < self.pending_agent_approvals.len() {
@@ -2924,15 +3836,8 @@ impl CastforgeNativeApp {
             .id_salt("cf_projects_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                let col_w = (avail_w - 32.0).clamp(280.0, 880.0);
-                let side_pad = ((avail_w - col_w) * 0.5).max(16.0);
-
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(side_pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(col_w);
+                render_centered_column(ui, 880.0, |ui| {
 
                         ui.label(
                             egui::RichText::new("Projects & Parallel Git Worktrees")
@@ -3138,7 +4043,6 @@ impl CastforgeNativeApp {
                                     }
                                 }
                             });
-                    });
                 });
             });
 
@@ -3171,15 +4075,8 @@ impl CastforgeNativeApp {
             .id_salt("cf_benchmarks_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                let col_w = (avail_w - 32.0).clamp(280.0, 880.0);
-                let side_pad = ((avail_w - col_w) * 0.5).max(16.0);
-
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(side_pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(col_w);
+                render_centered_column(ui, 880.0, |ui| {
 
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
@@ -3320,7 +4217,6 @@ impl CastforgeNativeApp {
                                     .color(p.ink_muted),
                             );
                         }
-                    });
                 });
             });
 
@@ -3335,12 +4231,14 @@ impl CastforgeNativeApp {
         }
         let mut jump_thread: Option<String> = None;
         let mut insert_at_file: Option<String> = None;
+        let mut open_preview_path: Option<String> = None;
+        let mut launch_web_search = false;
 
         let modal = egui::Modal::new(egui::Id::new("cf_search_modal")).show(ctx, |ui| {
-            ui.set_width(500.0_f32.min(ctx.screen_rect().width() - 48.0));
+            ui.set_width(640.0_f32.min(ctx.screen_rect().width() - 48.0));
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Search Sessions & Repository (Ctrl+K)")
+                    egui::RichText::new("Search Code, Symbols, Threads & Web (Ctrl+K)")
                         .strong()
                         .color(p.ink),
                 );
@@ -3351,44 +4249,283 @@ impl CastforgeNativeApp {
                 });
             });
             ui.add_space(6.0);
-            ui.add(
+
+            let input_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.search_modal_query)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Search threads or BM25 symbols/files..."),
+                    .hint_text("Type symbol, code snippet, filename, or thread keyword..."),
             );
-            ui.add_space(8.0);
-            let q = self.search_modal_query.trim().to_lowercase();
+            if input_resp.gained_focus() || self.search_modal_query.is_empty() {
+                // Keep focus comfortable without fighting clicks
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.search_modal_tab, 0, "All");
+                ui.selectable_value(&mut self.search_modal_tab, 1, "Content Grep");
+                ui.selectable_value(&mut self.search_modal_tab, 2, "Files & Symbols");
+                ui.selectable_value(&mut self.search_modal_tab, 3, "Threads & Messages");
+
+                if self.search_modal_query.trim().len() >= 2 && self.workspace_root.is_some() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Ask Agent with Web Search")
+                                        .small()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(p.accent),
+                            )
+                            .clicked()
+                        {
+                            launch_web_search = true;
+                        }
+                    });
+                }
+            });
+
+            ui.separator();
+            ui.add_space(6.0);
+            let q_raw = self.search_modal_query.trim().to_string();
+            let q = q_raw.to_lowercase();
 
             egui::ScrollArea::vertical()
-                .max_height(320.0)
+                .max_height(380.0)
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new("Sessions").small().strong().color(p.ink_muted));
-                    for s in self.sessions.iter().take(8) {
-                        if (q.is_empty() || s.title.to_lowercase().contains(&q))
-                            && ui.selectable_label(false, &s.title).clicked()
-                        {
-                            jump_thread = Some(s.id.clone());
-                        }
-                    }
-
-                    if !q.is_empty() {
-                        ui.add_space(8.0);
-                        ui.separator();
+                    // 1. Threads & Message Bodies
+                    if self.search_modal_tab == 0 || self.search_modal_tab == 3 {
                         ui.label(
-                            egui::RichText::new("Repository Files (BM25 — click to attach @file)")
+                            egui::RichText::new("Threads & Messages")
                                 .small()
                                 .strong()
                                 .color(p.ink_muted),
                         );
-                        for hit in self.repo_index.query_bm25(&self.search_modal_query, 8) {
-                            if ui
-                                .selectable_label(
-                                    false,
-                                    format!("@{} ({}L)", hit.relative_path, hit.line_count),
-                                )
-                                .clicked()
-                            {
-                                insert_at_file = Some(hit.relative_path);
+                        let mut shown_threads = 0usize;
+                        for s in &self.sessions {
+                            let title_hit = q.is_empty() || s.title.to_lowercase().contains(&q);
+                            let body_hit = if q.is_empty() {
+                                None
+                            } else {
+                                s.messages.iter().find_map(|m| {
+                                    if m.content.to_lowercase().contains(&q) {
+                                        Some(
+                                            m.content
+                                                .lines()
+                                                .find(|l| l.to_lowercase().contains(&q))
+                                                .unwrap_or(&m.content)
+                                                .trim()
+                                                .chars()
+                                                .take(96)
+                                                .collect::<String>(),
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                })
+                            };
+                            if title_hit || body_hit.is_some() {
+                                shown_threads += 1;
+                                let label = if let Some(snippet) = body_hit {
+                                    format!("{} — {}", s.title, snippet)
+                                } else {
+                                    s.title.clone()
+                                };
+                                if ui.selectable_label(false, label).clicked() {
+                                    jump_thread = Some(s.id.clone());
+                                }
+                                if shown_threads >= 8 {
+                                    break;
+                                }
+                            }
+                        }
+                        if shown_threads == 0 {
+                            ui.label(
+                                egui::RichText::new("No matching threads.")
+                                    .small()
+                                    .color(p.ink_muted),
+                            );
+                        }
+                    }
+
+                    // 2. Content Grep across workspace disk / memory index
+                    if (self.search_modal_tab == 0 || self.search_modal_tab == 1) && !q.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("Content Grep")
+                                .small()
+                                .strong()
+                                .color(p.ink_muted),
+                        );
+                        if let Some(root) = &self.workspace_root {
+                            let grep_hits = self.repo_index.grep_on_disk(root, &q_raw, 15);
+                            if grep_hits.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("No content matches found.")
+                                        .small()
+                                        .color(p.ink_muted),
+                                );
+                            } else {
+                                for line_hit in grep_hits {
+                                    let path_part = line_hit
+                                        .split(':')
+                                        .next()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if !path_part.is_empty() {
+                                                    if ui.small_button("@Attach").clicked() {
+                                                        insert_at_file = Some(path_part.clone());
+                                                    }
+                                                    if ui.small_button("Preview").clicked() {
+                                                        open_preview_path = Some(path_part.clone());
+                                                    }
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&line_hit)
+                                                                    .small()
+                                                                    .monospace()
+                                                                    .color(p.ink),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                }
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Open a workspace folder to grep repository contents.")
+                                    .small()
+                                    .color(p.ink_muted),
+                            );
+                        }
+                    }
+
+                    // 3. Files & Extracted Code Symbols (BM25 + Symbol Index)
+                    if (self.search_modal_tab == 0 || self.search_modal_tab == 2) && !q.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("Files & Symbols (BM25)")
+                                .small()
+                                .strong()
+                                .color(p.ink_muted),
+                        );
+                        let bm25_hits = self.repo_index.query_bm25(&q_raw, 8);
+                        for hit in &bm25_hits {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("@Attach").clicked() {
+                                            insert_at_file = Some(hit.relative_path.clone());
+                                        }
+                                        if ui.small_button("Preview").clicked() {
+                                            open_preview_path = Some(hit.relative_path.clone());
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!(
+                                                            "{} ({}L)",
+                                                            hit.relative_path, hit.line_count
+                                                        ))
+                                                        .small()
+                                                        .monospace()
+                                                        .color(p.ink),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        }
+
+                        let sym_hits = self.repo_index.search_symbols(&q_raw, 8);
+                        for (path, sym) in sym_hits {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("@Attach").clicked() {
+                                            insert_at_file = Some(path.clone());
+                                        }
+                                        if ui.small_button("Preview").clicked() {
+                                            open_preview_path = Some(path.clone());
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!(
+                                                            "{} {}  —  {}:{}",
+                                                            sym.kind, sym.name, path, sym.line
+                                                        ))
+                                                        .small()
+                                                        .monospace()
+                                                        .color(p.blue_fg),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        }
+
+                        if bm25_hits.is_empty() {
+                            // Memory buffer fallback when workspace was just opened
+                            let mem_hits: Vec<String> = self
+                                .files
+                                .iter()
+                                .filter(|f| f.relative_path.to_lowercase().contains(&q))
+                                .take(8)
+                                .map(|f| f.relative_path.clone())
+                                .collect();
+                            for path in mem_hits {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("@Attach").clicked() {
+                                                insert_at_file = Some(path.clone());
+                                            }
+                                            if ui.small_button("Preview").clicked() {
+                                                open_preview_path = Some(path.clone());
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&path)
+                                                                .small()
+                                                                .monospace()
+                                                                .color(p.ink),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
                             }
                         }
                     }
@@ -3398,8 +4535,45 @@ impl CastforgeNativeApp {
         if modal.should_close() {
             self.search_modal_open = false;
         }
+        if launch_web_search {
+            self.enable_web_grounding = true;
+            self.composer_input = self.search_modal_query.trim().to_string();
+            self.search_modal_open = false;
+        }
         if let Some(tid) = jump_thread {
-            self.primary_view = PrimaryView::Thread(tid);
+            self.navigate_to(PrimaryView::Thread(tid));
+            self.search_modal_open = false;
+        }
+        if let Some(preview_path) = open_preview_path {
+            let pos = if let Some(idx) = self
+                .files
+                .iter()
+                .position(|f| f.relative_path == preview_path)
+            {
+                Some(idx)
+            } else if let Some(root) = &self.workspace_root {
+                let full = root.join(&preview_path);
+                if let Ok(text) = std::fs::read_to_string(&full) {
+                    self.files.push(WorkspaceFile {
+                        relative_path: preview_path.clone(),
+                        language: crate::engine::workspace::infer_language(&preview_path),
+                        content: text.clone(),
+                        original_content: text,
+                        owner_agent: None,
+                        worktree_branch: None,
+                    });
+                    Some(self.files.len() - 1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(idx) = pos {
+                self.active_preview_file_idx = Some(idx);
+            }
+            self.drawer_open = true;
+            self.drawer_tab = DrawerTab::FilesChecks;
             self.search_modal_open = false;
         }
         if let Some(file_ref) = insert_at_file {
@@ -3604,6 +4778,7 @@ impl CastforgeNativeApp {
                     self.pin_unlock_passphrase.clear();
                     self.pin_unlock_error = None;
                     self.vault_statuses = inspect_vault_status();
+                    self.trigger_cloud_model_discovery();
                     let msg = format!(
                         "Unlocked {} encrypted provider key(s) from .castforge-vault.enc.json.",
                         unlocked.len()
@@ -3635,6 +4810,13 @@ impl eframe::App for CastforgeNativeApp {
 
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
             self.search_modal_open = !self.search_modal_open;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
+            self.permission_mode = match self.permission_mode {
+                PermissionMode::Plan => PermissionMode::Ask,
+                PermissionMode::Ask => PermissionMode::Auto,
+                PermissionMode::Auto => PermissionMode::Plan,
+            };
         }
         if self.is_running_mission && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.cancel_active_mission();
@@ -3676,17 +4858,131 @@ impl eframe::App for CastforgeNativeApp {
             || self.is_loading_workspace
             || self.is_cloning_repo
             || self.is_pinging_model
+            || self.is_scanning_local
+            || self.is_scanning_cloud
         {
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         } else if self.live_daemon_enabled && self.workspace_root.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_secs(5));
         }
     }
 }
 
+pub(super) fn render_centered_column(
+    ui: &mut egui::Ui,
+    max_w: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let avail_w = ui.available_width();
+    let col_w = (avail_w - 28.0).clamp(260.0, max_w);
+    let side_pad = ((avail_w - col_w) * 0.5).max(14.0);
+    ui.horizontal(|ui| {
+        ui.add_space(side_pad);
+        ui.allocate_ui_with_layout(
+            egui::vec2(col_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(col_w);
+                ui.set_max_width(col_w);
+                add_contents(ui);
+            },
+        );
+    });
+}
+
+fn summarize_trace_steps(steps: &[AgentTraceStep]) -> String {
+    let mut reads = 0usize;
+    let mut searches = 0usize;
+    let mut edits = 0usize;
+    let mut shells = 0usize;
+    for s in steps {
+        match s.tool.as_str() {
+            "read_file_lines" | "list_workspace_files" | "outline_file" => reads += 1,
+            "grep_files" | "search_repo" | "find_symbol" | "glob_files" | "web_fetch" => {
+                searches += 1
+            }
+            "edit_file" | "edit_lines" | "create_file" | "delete_file" => edits += 1,
+            "run_command" | "run_diagnostics" => shells += 1,
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    if reads > 0 {
+        parts.push(format!(
+            "Read {} file{}",
+            reads,
+            if reads == 1 { "" } else { "s" }
+        ));
+    }
+    if searches > 0 {
+        parts.push(format!(
+            "searched repo ({}x)",
+            searches
+        ));
+    }
+    if edits > 0 {
+        parts.push(format!(
+            "edited {} file{}",
+            edits,
+            if edits == 1 { "" } else { "s" }
+        ));
+    }
+    if shells > 0 {
+        parts.push(format!(
+            "ran {} check{}",
+            shells,
+            if shells == 1 { "" } else { "s" }
+        ));
+    }
+    if parts.is_empty() {
+        format!("Executed {} tool step(s)  ›", steps.len())
+    } else {
+        format!("{}  ›", parts.join(", "))
+    }
+}
+
+fn diff_counts_for_path(files: &[WorkspaceFile], path: &str) -> (usize, usize) {
+    let Some(f) = files.iter().find(|f| f.relative_path == path) else {
+        return (0, 0);
+    };
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for hunk in compute_diff_hunks(&f.original_content, &f.content) {
+        for line in hunk.lines {
+            match line.kind {
+                HunkLineKind::Added => added += 1,
+                HunkLineKind::Removed => removed += 1,
+                HunkLineKind::Context => {}
+            }
+        }
+    }
+    (added, removed)
+}
+
+fn tool_category_badge(tool: &str, status: &str, p: ThemePalette) -> (&'static str, egui::Color32) {
+    if status == "error" || status == "blocked" {
+        return ("ERR", p.red_fg);
+    }
+    if tool.starts_with("hook_") {
+        return ("HOOK", p.amber_fg);
+    }
+    match tool {
+        "read_file_lines" | "list_workspace_files" | "outline_file" => ("READ", p.blue_fg),
+        "grep_files" | "search_repo" | "find_symbol" | "glob_files" | "web_fetch" => {
+            ("SEARCH", p.blue_fg)
+        }
+        "edit_file" | "edit_lines" | "create_file" | "delete_file" => ("EDIT", p.green_fg),
+        "run_command" => ("SHELL", p.amber_fg),
+        "todo_write" => ("TODO", p.accent),
+        "run_diagnostics" => ("DIAG", p.green_fg),
+        _ => ("TOOL", p.ink_muted),
+    }
+}
+
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/plan ", "Read-only architecture inspection plan before editing"),
     ("/swarm ", "Parallel multi-worktree specialist coding swarm"),
+    ("/search ", "Search repository content grep, symbols & threads (Ctrl+K)"),
     ("/init", "Scan repo & generate tailored AGENTS.md contract"),
     ("/compact", "Compact active session conversation context"),
     ("/clear", "Start a fresh agent session"),

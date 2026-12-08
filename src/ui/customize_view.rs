@@ -1,4 +1,4 @@
-use super::ide_app::{CastforgeNativeApp, CustomizeTab};
+use super::ide_app::{render_centered_column, CastforgeNativeApp, CustomizeTab};
 use super::theme::ThemePalette;
 use crate::engine::audit::{load_recent_audit_events, RiskTier};
 use crate::engine::credentials::{
@@ -19,15 +19,8 @@ impl CastforgeNativeApp {
             .id_salt("cf_customize_outer_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                let col_w = (avail_w - 32.0).clamp(280.0, 920.0);
-                let side_pad = ((avail_w - col_w) * 0.5).max(16.0);
-
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(side_pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(col_w);
+                render_centered_column(ui, 920.0, |ui| {
 
                         ui.label(
                             egui::RichText::new("Settings, Keys & Platform Controls")
@@ -74,7 +67,6 @@ impl CastforgeNativeApp {
                             CustomizeTab::ModelsVault => self.render_customize_vault(ui, p),
                             CustomizeTab::AuditLog => self.render_customize_audit(ui, p),
                         }
-                    });
                 });
             });
     }
@@ -486,8 +478,8 @@ impl CastforgeNativeApp {
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.custom_model_slug)
-                            .desired_width(290.0)
-                            .hint_text("Optional override (e.g. nvidia/nemotron-4-340b-instruct)"),
+                            .desired_width(270.0)
+                            .hint_text("Optional override (e.g. qwen/qwen3-coder-480b-a35b-instruct)"),
                     );
                     if !self.custom_model_slug.is_empty() && ui.small_button("Reset").clicked() {
                         self.custom_model_slug.clear();
@@ -495,7 +487,7 @@ impl CastforgeNativeApp {
                     let ping_btn = egui::Button::new(if self.is_pinging_model {
                         "Testing..."
                     } else {
-                        "Test Active Key & Model"
+                        "Test Active Model"
                     });
                     if ui
                         .add_enabled(!self.is_pinging_model, ping_btn)
@@ -503,7 +495,29 @@ impl CastforgeNativeApp {
                     {
                         self.trigger_model_ping();
                     }
+                    let cloud_btn = egui::Button::new(if self.is_scanning_cloud {
+                        "Fetching /v1/models..."
+                    } else {
+                        "Refresh Live Cloud Models"
+                    });
+                    if ui
+                        .add_enabled(!self.is_scanning_cloud, cloud_btn)
+                        .clicked()
+                    {
+                        self.trigger_cloud_model_discovery();
+                    }
                 });
+                if self.cloud_routes_count > 0 {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Loaded {} active cloud model(s) live from configured provider /v1/models catalogs.",
+                            self.cloud_routes_count
+                        ))
+                        .small()
+                        .color(p.green_fg),
+                    );
+                }
                 if let Some((msg, ok)) = &self.ping_status {
                     ui.add_space(4.0);
                     ui.label(
@@ -511,6 +525,76 @@ impl CastforgeNativeApp {
                             .small()
                             .color(if *ok { p.green_fg } else { p.red_fg }),
                     );
+                }
+            });
+        ui.add_space(10.0);
+
+        // Local Offline AI Discovery Card (Ollama, LM Studio, llama.cpp)
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Local Offline Models (Ollama · LM Studio · llama.cpp)")
+                            .strong()
+                            .color(p.ink),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.is_scanning_local,
+                            egui::Button::new(if self.is_scanning_local {
+                                "Scanning localhost ports..."
+                            } else {
+                                "Scan Local Models"
+                            })
+                            .small(),
+                        )
+                        .clicked()
+                    {
+                        self.trigger_local_model_discovery();
+                    }
+                });
+                ui.add_space(4.0);
+                let local_list: Vec<(usize, String, String)> = self
+                    .routes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.id.starts_with("local-"))
+                    .map(|(idx, r)| {
+                        (
+                            idx,
+                            r.display_name.clone(),
+                            r.custom_endpoint.clone().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                if local_list.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "No local LLM servers found on ports 11434 (Ollama), 1234 (LM Studio), or 8080 (llama.cpp). Start one and click Scan Local Models for offline coding.",
+                        )
+                        .small()
+                        .color(p.ink_muted),
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, name, ep) in local_list {
+                            let active = self.selected_route_idx == idx;
+                            if ui
+                                .selectable_label(active, name)
+                                .on_hover_text(ep)
+                                .clicked()
+                            {
+                                self.selected_route_idx = idx;
+                                self.custom_model_slug.clear();
+                                self.ping_status = None;
+                            }
+                        }
+                    });
                 }
             });
         ui.add_space(10.0);
@@ -648,6 +732,7 @@ impl CastforgeNativeApp {
                                         val.clear();
                                     }
                                     self.vault_statuses = inspect_vault_status();
+                                    self.trigger_cloud_model_discovery();
                                     self.vault_notice = Some(format!(
                                         "Encrypted {} provider key(s) into .castforge-vault.enc.json.",
                                         count
@@ -748,6 +833,7 @@ impl CastforgeNativeApp {
                                         }
                                     }
                                     self.vault_statuses = inspect_vault_status();
+                                    self.trigger_cloud_model_discovery();
                                     self.vault_notice = Some(sync_msg);
                                 }
                                 Err(e) => self.vault_notice = Some(e.to_string()),

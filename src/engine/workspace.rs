@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
-const IGNORED_DIRS: &[&str] = &[
+pub const IGNORED_DIRS: &[&str] = &[
     ".git",
     ".castforge",
     ".castforge-checkpoints",
@@ -15,8 +15,35 @@ const IGNORED_DIRS: &[&str] = &[
     "build",
     ".next",
     ".venv",
+    "venv",
     "__pycache__",
+    "AppData",
+    "OneDrive",
+    "Music",
+    "Pictures",
+    "Videos",
+    ".cache",
+    ".cargo",
+    ".rustup",
+    ".nuget",
+    "obj",
+    "bin",
+    ".vs",
+    "vendor",
+    ".gradle",
 ];
+
+pub fn is_likely_binary_extension(rel_or_name: &str) -> bool {
+    let lower = rel_or_name.to_lowercase();
+    const EXTS: &[&str] = &[
+        ".exe", ".dll", ".so", ".dylib", ".pdb", ".lib", ".a", ".o", ".obj", ".class", ".jar",
+        ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".zip", ".7z", ".rar",
+        ".tar", ".gz", ".bz2", ".xz", ".iso", ".msi", ".cab", ".png", ".jpg", ".jpeg", ".gif",
+        ".bmp", ".webp", ".ico", ".mp3", ".mp4", ".mkv", ".avi", ".mov", ".wav", ".flac",
+        ".ttf", ".otf", ".woff", ".woff2", ".db", ".sqlite", ".sqlite3", ".lockb",
+    ];
+    EXTS.iter().any(|ext| lower.ends_with(ext))
+}
 
 const MAX_INDEXED_FILES: usize = 400;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -159,13 +186,13 @@ pub fn load_workspace_from_disk(workspace_root: &Path) -> Result<Vec<WorkspaceFi
             Ok(p) => p.to_string_lossy().replace('\\', "/"),
             Err(_) => continue,
         };
-        // Never index .env or private key files into editor buffers
         let lower_rel = rel.to_lowercase();
         if lower_rel == ".env"
             || lower_rel.ends_with("/.env")
             || lower_rel.contains(".env.")
             || lower_rel.ends_with(".pem")
             || lower_rel.ends_with(".key")
+            || is_likely_binary_extension(&lower_rel)
         {
             continue;
         }
@@ -341,6 +368,40 @@ pub fn is_system_or_install_dir(path: &Path) -> bool {
     }
     norm.ends_with("\\appdata\\local\\castforgenative")
         || norm.contains("\\appdata\\local\\castforgenative\\")
+}
+
+/// Returns true when the opened directory looks like a generic OS user library
+/// (`Documents`, `Downloads`, `Desktop`, `USERPROFILE`) WITHOUT any project manifest (`.git`, `Cargo.toml`, etc.).
+pub fn is_generic_user_library_without_project(path: &Path) -> bool {
+    let norm = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase();
+    let tail_is_library = norm.ends_with("\\documents")
+        || norm.ends_with("\\downloads")
+        || norm.ends_with("\\desktop")
+        || norm.ends_with("\\onedrive")
+        || {
+            // Match bare user home roots like C:\Users\Alice or /home/alice
+            let comps: Vec<&str> = norm.split('\\').filter(|s| !s.is_empty()).collect();
+            (comps.len() == 3 && comps[1] == "users")
+                || (comps.len() == 2 && (comps[0] == "home" || comps[0] == "users"))
+        };
+    if !tail_is_library {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        ".git",
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "requirements.txt",
+        "go.mod",
+        "CMakeLists.txt",
+        "Makefile",
+    ];
+    !MARKERS.iter().any(|m| path.join(m).exists())
 }
 
 /// Picks a safe initial workspace directory when launched via CLI, Explorer, Start Menu shortcut, or MSI.

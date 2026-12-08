@@ -10,12 +10,14 @@ use std::sync::Arc;
 fn parse_cli_args() -> (Option<PathBuf>, bool) {
     let mut args = std::env::args_os().skip(1);
     let mut workspace: Option<PathBuf> = None;
-    let mut force_opengl = false;
+    let mut force_wgpu = false;
 
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
-        if s == "--opengl" || s == "--glow" {
-            force_opengl = true;
+        if s == "--wgpu" || s == "--dx12" {
+            force_wgpu = true;
+        } else if s == "--opengl" || s == "--glow" {
+            force_wgpu = false;
         } else if s == "--workspace" {
             if let Some(dir) = args.next() {
                 workspace = Some(PathBuf::from(dir));
@@ -24,12 +26,19 @@ fn parse_cli_args() -> (Option<PathBuf>, bool) {
             workspace = Some(PathBuf::from(arg));
         }
     }
-    (workspace, force_opengl)
+    (workspace, force_wgpu)
 }
 
-fn build_native_options(renderer: eframe::Renderer, icon: Arc<egui::IconData>) -> eframe::NativeOptions {
+fn build_native_options(
+    renderer: eframe::Renderer,
+    icon: Arc<egui::IconData>,
+) -> eframe::NativeOptions {
     eframe::NativeOptions {
         renderer,
+        vsync: true,
+        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
+        persist_window: true,
+        centered: true,
         viewport: egui::ViewportBuilder::default()
             .with_title("Castforge — Autonomous Coding Agent & Automation Studio")
             .with_inner_size([1360.0, 860.0])
@@ -47,7 +56,7 @@ fn main() -> eframe::Result<()> {
         .build()
         .expect("Failed starting Castforge Tokio async runtime");
 
-    let (cli_workspace, force_opengl) = parse_cli_args();
+    let (cli_workspace, force_wgpu) = parse_cli_args();
     let cwd = std::env::current_dir().ok();
     let exe_dir = std::env::current_exe()
         .ok()
@@ -64,10 +73,13 @@ fn main() -> eframe::Result<()> {
     let tokio_handle = runtime.handle().clone();
     let icon = Arc::new(build_castforge_window_icon());
 
-    let primary_renderer = if force_opengl {
-        eframe::Renderer::Glow
-    } else {
+    // Default to OpenGL (Glow) on Windows/Desktop so fractional DPI scaling (125%/150%),
+    // frame presentation, and exact 1:1 mouse hit-testing remain crisp across Intel/AMD/NVIDIA GPUs.
+    // Falls back to Wgpu automatically if Glow initialization fails, or when --wgpu is passed.
+    let primary_renderer = if force_wgpu {
         eframe::Renderer::Wgpu
+    } else {
+        eframe::Renderer::Glow
     };
 
     let res = eframe::run_native(
@@ -86,10 +98,15 @@ fn main() -> eframe::Result<()> {
         }),
     );
 
-    if res.is_err() && primary_renderer == eframe::Renderer::Wgpu {
+    if res.is_err() {
+        let fallback_renderer = if primary_renderer == eframe::Renderer::Glow {
+            eframe::Renderer::Wgpu
+        } else {
+            eframe::Renderer::Glow
+        };
         return eframe::run_native(
             "Castforge",
-            build_native_options(eframe::Renderer::Glow, icon),
+            build_native_options(fallback_renderer, icon),
             Box::new(move |cc| {
                 Ok(Box::new(CastforgeNativeApp::new(
                     cc,

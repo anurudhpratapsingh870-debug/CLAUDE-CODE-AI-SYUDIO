@@ -255,6 +255,7 @@ pub fn run_investor_benchmark_suite(_workspace_root: &Path) -> InvestorBenchmark
         last_run_trace: Vec::new(),
         interval_elapsed_secs: 290,
         last_observed_merkle: 0,
+        last_observed_commit: String::new(),
     }];
     let due_cron = evaluate_due_background_workflows(&mut wfs, 15, 0x99);
     if due_cron.len() == 1 && wfs[0].interval_elapsed_secs == 0 {
@@ -275,6 +276,7 @@ pub fn run_investor_benchmark_suite(_workspace_root: &Path) -> InvestorBenchmark
         last_run_trace: Vec::new(),
         interval_elapsed_secs: 0,
         last_observed_merkle: 0xAAAA,
+        last_observed_commit: String::new(),
     }];
     let due_watch = evaluate_due_background_workflows(&mut wf_watch, 5, 0xBBBB);
     if due_watch.len() == 1 && wf_watch[0].last_observed_merkle == 0xBBBB {

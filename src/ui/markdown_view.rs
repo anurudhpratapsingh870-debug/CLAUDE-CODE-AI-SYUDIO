@@ -92,9 +92,15 @@ pub fn render_markdown_message(ui: &mut egui::Ui, text: &str, p: ThemePalette, i
                             .strong()
                             .color(p.accent),
                     );
-                    ui.vertical(|ui| {
-                        render_inline_text(ui, body, p, 13.5, false, p.ink);
-                    });
+                    let body_w = ui.available_width().max(60.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(body_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_max_width(body_w);
+                            render_inline_text(ui, body, p, 13.5, false, p.ink);
+                        },
+                    );
                 });
             }
             MdBlock::Paragraph(para) => {
@@ -292,12 +298,12 @@ fn render_inline_text(
                 let after = &rest[t_idx + 1..];
                 if let Some(end) = after.find('`') {
                     job.append(
-                        &after[..end],
+                        &format!(" {} ", &after[..end]),
                         0.0,
                         egui::TextFormat {
-                            font_id: egui::FontId::monospace(size - 0.5),
-                            color: p.accent,
-                            background: p.surface_subtle,
+                            font_id: egui::FontId::monospace(size - 0.8),
+                            color: p.ink,
+                            background: p.code_chip_bg,
                             ..Default::default()
                         },
                     );

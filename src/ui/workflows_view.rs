@@ -1,4 +1,4 @@
-use super::ide_app::{CastforgeNativeApp, PrimaryView};
+use super::ide_app::{render_centered_column, CastforgeNativeApp};
 use super::theme::ThemePalette;
 use crate::engine::sessions::{PermissionMode, ReasoningEffort, ScheduledAutomation};
 use crate::engine::workflows::{
@@ -26,15 +26,8 @@ impl CastforgeNativeApp {
             .id_salt("cf_scheduled_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                let col_w = (avail_w - 32.0).clamp(280.0, 920.0);
-                let side_pad = ((avail_w - col_w) * 0.5).max(16.0);
-
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(side_pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(col_w);
+                render_centered_column(ui, 920.0, |ui| {
 
                         // -------------------------------------------------------------
                         // Make/Integromat Visual Multi-Node DAG Pipeline Builder
@@ -399,8 +392,41 @@ impl CastforgeNativeApp {
                                                 match &mut node.kind {
                                                     WorkflowNodeKind::AgentMission {
                                                         prompt_template,
+                                                        effort,
                                                         ..
                                                     } => {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(
+                                                                egui::RichText::new("Effort:")
+                                                                    .small()
+                                                                    .color(p.ink_muted),
+                                                            );
+                                                            egui::ComboBox::from_id_salt(format!(
+                                                                "cf_wf_effort_{}",
+                                                                n_idx
+                                                            ))
+                                                            .width(105.0)
+                                                            .selected_text(effort.label())
+                                                            .show_ui(ui, |ui| {
+                                                                for opt in [
+                                                                    ReasoningEffort::Low,
+                                                                    ReasoningEffort::Medium,
+                                                                    ReasoningEffort::High,
+                                                                    ReasoningEffort::ExtraHigh,
+                                                                ] {
+                                                                    if ui
+                                                                        .selectable_value(
+                                                                            effort,
+                                                                            opt,
+                                                                            opt.label(),
+                                                                        )
+                                                                        .changed()
+                                                                    {
+                                                                        wf_changed = true;
+                                                                    }
+                                                                }
+                                                            });
+                                                        });
                                                         if ui
                                                             .add(
                                                                 egui::TextEdit::multiline(
@@ -864,7 +890,6 @@ impl CastforgeNativeApp {
                                 ui.add_space(8.0);
                             }
                         }
-                    });
                 });
             });
 
@@ -890,6 +915,7 @@ impl CastforgeNativeApp {
                 last_run_trace: Vec::new(),
                 interval_elapsed_secs: 0,
                 last_observed_merkle: 0,
+                last_observed_commit: String::new(),
             });
             self.selected_workflow_idx = self.workflows.len() - 1;
             wf_changed = true;
@@ -956,7 +982,7 @@ impl CastforgeNativeApp {
             self.automations[i].last_status = "running".to_string();
             changed = true;
             self.permission_mode = mode;
-            self.primary_view = PrimaryView::Home;
+            self.primary_view = super::ide_app::PrimaryView::Home;
             self.handle_composer_submit(Some(prompt));
         }
         if changed {

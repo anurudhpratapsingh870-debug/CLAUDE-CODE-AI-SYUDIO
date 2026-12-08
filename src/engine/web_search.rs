@@ -59,8 +59,74 @@ pub fn validate_public_url(raw_url: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
-/// Performs live technical web search using Wikipedia, npm registry, and HackerNews Algolia APIs
-/// over Rust native rustls HTTPS.
+async fn fetch_json_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    query: &[(&str, &str)],
+) -> Option<serde_json::Value> {
+    for attempt in 0..2 {
+        match client.get(url).query(query).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    return Some(json);
+                }
+            }
+            Ok(resp) if matches!(resp.status().as_u16(), 429 | 500 | 502 | 503 | 504) && attempt == 0 => {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                continue;
+            }
+            _ => {
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    None
+}
+
+/// Fetches a public URL safely (SSRF-validated), retries once on transient errors,
+/// and strips `<script>`/`<style>`/HTML tags into readable plain text.
+pub async fn fetch_public_webpage_clean(raw_url: &str, max_chars: usize) -> Result<(u16, String)> {
+    let safe_url = validate_public_url(raw_url)?;
+    let client = reqwest::Client::builder()
+        .user_agent("Castforge-Native-Rust/3.5")
+        .timeout(Duration::from_secs(10))
+        .build()?;
+
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        match client.get(&safe_url).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if matches!(status.as_u16(), 429 | 502 | 503 | 504) && attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    continue;
+                }
+                let body = resp.text().await.unwrap_or_default();
+                let clean = if body.contains("<html") || body.contains("<HTML") || body.contains("<body") {
+                    strip_html_to_readable_text(&body)
+                } else {
+                    body
+                };
+                let truncated: String = clean.chars().take(max_chars).collect();
+                return Ok((status.as_u16(), truncated));
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+            }
+        }
+    }
+    bail!("Failed fetching {}: {}", safe_url, last_err)
+}
+
+/// Performs live technical web search across DuckDuckGo Instant Answers, StackOverflow,
+/// Wikipedia, Crates.io, and npm registry over Rust native rustls HTTPS with retries & dedup.
 pub async fn search_live_web(
     query: &str,
     optional_url: Option<&str>,
@@ -77,106 +143,177 @@ pub async fn search_live_web(
     }
 
     let client = reqwest::Client::builder()
-        .user_agent("Castforge-Native-Rust/1.0")
-        .timeout(Duration::from_secs(8))
+        .user_agent("Castforge-Native-Rust/3.5")
+        .timeout(Duration::from_secs(9))
         .build()?;
 
     let mut citations = Vec::new();
     let mut summary_parts = Vec::new();
 
-    // 1. Wikipedia OpenSearch API
-    if let Ok(resp) = client
-        .get("https://en.wikipedia.org/w/api.php")
-        .query(&[
-            ("action", "query"),
-            ("list", "search"),
-            ("srsearch", clean_query),
-            ("utf8", ""),
+    // 1. DuckDuckGo Instant Answer JSON API
+    if let Some(json) = fetch_json_with_retry(
+        &client,
+        "https://api.duckduckgo.com/",
+        &[
+            ("q", clean_query),
             ("format", "json"),
-            ("srlimit", "3"),
-        ])
-        .send()
-        .await
+            ("no_html", "1"),
+            ("skip_disambig", "1"),
+        ],
+    )
+    .await
     {
-        if let Ok(json) = resp.json::<serde_json::Value>().await {
-            if let Some(items) = json["query"]["search"].as_array() {
-                for item in items {
-                    let title = item["title"].as_str().unwrap_or("Wikipedia").to_string();
-                    let pageid = item["pageid"].as_u64().unwrap_or(0);
-                    let snippet = strip_basic_html(item["snippet"].as_str().unwrap_or(""));
-                    if summary_parts.is_empty() && !snippet.is_empty() {
-                        summary_parts.push(format!("Technical Overview: {}", snippet));
+        let abs = json["AbstractText"].as_str().unwrap_or("").trim();
+        let abs_url = json["AbstractURL"].as_str().unwrap_or("").trim();
+        let heading = json["Heading"].as_str().unwrap_or(clean_query);
+        if !abs.is_empty() && !abs_url.is_empty() {
+            summary_parts.push(format!("Reference ({}): {}", heading, abs));
+            citations.push(WebCitation {
+                title: format!("{} — Instant Reference", heading),
+                uri: abs_url.to_string(),
+                snippet: abs.chars().take(240).collect(),
+            });
+        }
+        if let Some(topics) = json["RelatedTopics"].as_array() {
+            for t in topics.iter().take(3) {
+                if let (Some(txt), Some(url)) = (t["Text"].as_str(), t["FirstURL"].as_str()) {
+                    if !txt.trim().is_empty() && !url.trim().is_empty() {
+                        citations.push(WebCitation {
+                            title: txt.chars().take(70).collect(),
+                            uri: url.to_string(),
+                            snippet: txt.chars().take(220).collect(),
+                        });
                     }
+                }
+            }
+        }
+    }
+
+    // 2. StackOverflow / StackExchange Engineering Q&A
+    if let Some(json) = fetch_json_with_retry(
+        &client,
+        "https://api.stackexchange.com/2.3/search/advanced",
+        &[
+            ("order", "desc"),
+            ("sort", "relevance"),
+            ("site", "stackoverflow"),
+            ("pagesize", "3"),
+            ("q", clean_query),
+        ],
+    )
+    .await
+    {
+        if let Some(items) = json["items"].as_array() {
+            for item in items {
+                let title = item["title"].as_str().unwrap_or("");
+                let link = item["link"].as_str().unwrap_or("");
+                let score = item["score"].as_i64().unwrap_or(0);
+                let answered = item["is_answered"].as_bool().unwrap_or(false);
+                if !title.is_empty() && !link.is_empty() {
                     citations.push(WebCitation {
-                        title: format!("{} — Wikipedia", title),
-                        uri: format!("https://en.wikipedia.org/?curid={}", pageid),
-                        snippet,
+                        title: format!("{} (StackOverflow)", strip_basic_html(title)),
+                        uri: link.to_string(),
+                        snippet: format!("Score {} · Answered: {}", score, answered),
                     });
                 }
             }
         }
     }
 
-    // 2. Crates.io Rust Ecosystem Search (ideal for Rust + Systems engineering)
-    if let Ok(resp) = client
-        .get("https://crates.io/api/v1/crates")
-        .query(&[("q", clean_query), ("per_page", "3")])
-        .send()
-        .await
+    // 3. Wikipedia OpenSearch API
+    if let Some(json) = fetch_json_with_retry(
+        &client,
+        "https://en.wikipedia.org/w/api.php",
+        &[
+            ("action", "query"),
+            ("list", "search"),
+            ("srsearch", clean_query),
+            ("utf8", ""),
+            ("format", "json"),
+            ("srlimit", "3"),
+        ],
+    )
+    .await
     {
-        if let Ok(json) = resp.json::<serde_json::Value>().await {
-            if let Some(crates) = json["crates"].as_array() {
-                let mut crate_names = Vec::new();
-                for c in crates {
-                    let name = c["name"].as_str().unwrap_or("").to_string();
-                    let version = c["newest_version"].as_str().unwrap_or("0.0.0");
-                    let desc = c["description"]
-                        .as_str()
-                        .unwrap_or("Rust crate on crates.io")
-                        .to_string();
-                    if !name.is_empty() {
-                        crate_names.push(format!("{}@{}", name, version));
-                        citations.push(WebCitation {
-                            title: format!("{}@{} (crates.io)", name, version),
-                            uri: format!("https://crates.io/crates/{}", name),
-                            snippet: desc,
-                        });
-                    }
+        if let Some(items) = json["query"]["search"].as_array() {
+            for item in items {
+                let title = item["title"].as_str().unwrap_or("Wikipedia").to_string();
+                let pageid = item["pageid"].as_u64().unwrap_or(0);
+                let snippet = strip_basic_html(item["snippet"].as_str().unwrap_or(""));
+                if summary_parts.is_empty() && !snippet.is_empty() {
+                    summary_parts.push(format!("Technical Overview: {}", snippet));
                 }
-                if !crate_names.is_empty() {
-                    summary_parts.push(format!("Rust Crates: {}", crate_names.join(", ")));
+                citations.push(WebCitation {
+                    title: format!("{} — Wikipedia", title),
+                    uri: format!("https://en.wikipedia.org/?curid={}", pageid),
+                    snippet,
+                });
+            }
+        }
+    }
+
+    // 4. Crates.io Rust Ecosystem Search
+    if let Some(json) = fetch_json_with_retry(
+        &client,
+        "https://crates.io/api/v1/crates",
+        &[("q", clean_query), ("per_page", "3")],
+    )
+    .await
+    {
+        if let Some(crates) = json["crates"].as_array() {
+            let mut crate_names = Vec::new();
+            for c in crates {
+                let name = c["name"].as_str().unwrap_or("").to_string();
+                let version = c["newest_version"].as_str().unwrap_or("0.0.0");
+                let desc = c["description"]
+                    .as_str()
+                    .unwrap_or("Rust crate on crates.io")
+                    .to_string();
+                if !name.is_empty() {
+                    crate_names.push(format!("{}@{}", name, version));
+                    citations.push(WebCitation {
+                        title: format!("{}@{} (crates.io)", name, version),
+                        uri: format!("https://crates.io/crates/{}", name),
+                        snippet: desc,
+                    });
+                }
+            }
+            if !crate_names.is_empty() {
+                summary_parts.push(format!("Rust Crates: {}", crate_names.join(", ")));
+            }
+        }
+    }
+
+    // 5. npm Registry Search
+    if let Some(json) = fetch_json_with_retry(
+        &client,
+        "https://registry.npmjs.org/-/v1/search",
+        &[("text", clean_query), ("size", "3")],
+    )
+    .await
+    {
+        if let Some(objs) = json["objects"].as_array() {
+            for obj in objs {
+                let name = obj["package"]["name"].as_str().unwrap_or("");
+                let ver = obj["package"]["version"].as_str().unwrap_or("latest");
+                let desc = obj["package"]["description"]
+                    .as_str()
+                    .unwrap_or("npm package")
+                    .to_string();
+                if !name.is_empty() {
+                    citations.push(WebCitation {
+                        title: format!("{}@{} (npm)", name, ver),
+                        uri: format!("https://www.npmjs.com/package/{}", name),
+                        snippet: desc,
+                    });
                 }
             }
         }
     }
 
-    // 3. npm Registry Search
-    if let Ok(resp) = client
-        .get("https://registry.npmjs.org/-/v1/search")
-        .query(&[("text", clean_query), ("size", "3")])
-        .send()
-        .await
-    {
-        if let Ok(json) = resp.json::<serde_json::Value>().await {
-            if let Some(objs) = json["objects"].as_array() {
-                for obj in objs {
-                    let name = obj["package"]["name"].as_str().unwrap_or("");
-                    let ver = obj["package"]["version"].as_str().unwrap_or("latest");
-                    let desc = obj["package"]["description"]
-                        .as_str()
-                        .unwrap_or("npm package")
-                        .to_string();
-                    if !name.is_empty() {
-                        citations.push(WebCitation {
-                            title: format!("{}@{} (npm)", name, ver),
-                            uri: format!("https://www.npmjs.com/package/{}", name),
-                            snippet: desc,
-                        });
-                    }
-                }
-            }
-        }
-    }
+    // Deduplicate URIs cleanly
+    let mut seen_uris = std::collections::HashSet::new();
+    citations.retain(|c| seen_uris.insert(c.uri.clone()));
 
     let summary = if summary_parts.is_empty() {
         format!(
@@ -194,6 +331,37 @@ pub async fn search_live_web(
         summary,
         citations,
     })
+}
+
+pub fn strip_html_to_readable_text(html: &str) -> String {
+    let mut cleaned = html.to_string();
+    for (open, close) in [("<script", "</script>"), ("<style", "</style>")] {
+        loop {
+            let low = cleaned.to_lowercase();
+            let Some(s) = low.find(open) else { break };
+            if let Some(e_rel) = low[s..].find(close) {
+                cleaned.replace_range(s..(s + e_rel + close.len()), " ");
+            } else {
+                cleaned.truncate(s);
+                break;
+            }
+        }
+    }
+    let stripped = strip_basic_html(&cleaned);
+    let mut out = String::with_capacity(stripped.len().min(16_384));
+    let mut last_ws = false;
+    for ch in stripped.chars() {
+        if ch.is_whitespace() {
+            if !last_ws {
+                out.push(if ch == '\n' { '\n' } else { ' ' });
+            }
+            last_ws = true;
+        } else {
+            out.push(ch);
+            last_ws = false;
+        }
+    }
+    out.trim().to_string()
 }
 
 fn strip_basic_html(input: &str) -> String {
@@ -221,5 +389,15 @@ mod tests {
         assert!(validate_public_url("http://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_public_url("file:///C:/Windows/win.ini").is_err());
         assert!(validate_public_url("https://docs.rs/egui").is_ok());
+    }
+
+    #[test]
+    fn strips_scripts_styles_and_html_tags_cleanly() {
+        let html = "<html><head><style>body{color:red}</style><script>alert(1)</script></head><body><h1>Hello</h1><p>Rust   IDE</p></body></html>";
+        let text = strip_html_to_readable_text(html);
+        assert!(text.contains("Hello"));
+        assert!(text.contains("Rust IDE"));
+        assert!(!text.contains("alert(1)"));
+        assert!(!text.contains("color:red"));
     }
 }
