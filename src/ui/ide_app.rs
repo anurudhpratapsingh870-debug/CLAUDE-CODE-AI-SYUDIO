@@ -1,7 +1,7 @@
 use crate::engine::audit::{load_recent_audit_events, AuditEvent, TokenUsage};
 use crate::engine::autonomous_agent::{
-    apply_edits_preserving_baseline, run_autonomous_v3_mission_with_effort, AgentTraceStep,
-    AutonomousMissionOutcome,
+    apply_edits_preserving_baseline, run_autonomous_v3_mission_with_control, AgentExecutionControl,
+    AgentTodoItem, AgentTraceStep, ApprovalDecision, AutonomousMissionOutcome, PendingAgentApproval,
 };
 use crate::engine::benchmarks::{run_investor_benchmark_suite, InvestorBenchmarkScorecard};
 use crate::engine::checkpoints::{
@@ -18,10 +18,12 @@ use crate::engine::git_worktree::{
     GitWorktreeInfo,
 };
 use crate::engine::hooks_memory::{
-    default_agents_md_template, load_agents_md, load_hooks_config, AgentsMdDocument, HookAction,
-    HookEvent, LifecycleHookRule,
+    default_agents_md_template, load_agents_md, load_hooks_config, save_agents_md, AgentsMdDocument,
+    HookAction, HookEvent, LifecycleHookRule,
 };
-use crate::engine::llm_router::{default_model_routes, ModelRoute};
+use crate::engine::llm_router::{
+    default_model_routes, ping_model_route, AutonomousFileEdit, ModelRoute,
+};
 use crate::engine::mcp_client::{load_mcp_config, probe_all_mcp_servers, McpServerStatus};
 use crate::engine::pty_terminal::PersistentPtySession;
 use crate::engine::repo_index::LargeRepoIndex;
@@ -40,11 +42,14 @@ use crate::engine::workspace::{
     push_recent_workspace, save_app_preferences, AppPreferences, WorkspaceFile,
 };
 use crate::platform::windows_shell::{detect_renderer_label, TrayAction, WindowsTrayHandle};
+use crate::ui::markdown_view::{render_inline_diff_preview, render_markdown_message};
 use crate::ui::theme::{apply_workbench_theme, install_system_fonts, ThemePalette};
 use chrono::Utc;
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -101,6 +106,10 @@ pub(super) enum BgEvent {
     },
     VaultStatusesLoaded(Vec<VaultStatus>),
     MissionTrace(AgentTraceStep),
+    AgentTodosUpdated(Vec<AgentTodoItem>),
+    LiveFileEdited(AutonomousFileEdit),
+    AgentApprovalRequested(PendingAgentApproval),
+    AgentPartialText(String),
     MissionDone {
         thread_id: String,
         result: Result<AutonomousMissionOutcome, String>,
@@ -114,6 +123,7 @@ pub(super) enum BgEvent {
     IndexBuilt(LargeRepoIndex),
     McpProbed(Vec<McpServerStatus>),
     McpToolOutput(Result<String, String>),
+    ModelPingDone(Result<String, String>),
     BenchmarksDone(InvestorBenchmarkScorecard),
     CloneDone(Result<PathBuf, String>),
 }
@@ -172,8 +182,12 @@ pub struct CastforgeNativeApp {
     pub(super) enable_web_grounding: bool,
     pub(super) is_running_mission: bool,
     pub(super) running_thread_id: Option<String>,
+    pub(super) mission_cancel: Option<Arc<AtomicBool>>,
     pub(super) mission_error: Option<String>,
     pub(super) live_trace: Vec<AgentTraceStep>,
+    pub(super) live_todos: Vec<AgentTodoItem>,
+    pub(super) live_partial_texts: Vec<String>,
+    pub(super) pending_agent_approvals: Vec<PendingAgentApproval>,
     pub(super) session_usage: TokenUsage,
 
     // Inline Diff Review Comments Composer
@@ -238,6 +252,9 @@ pub struct CastforgeNativeApp {
     // Multi-Provider Router, Windows Credential Manager (DPAPI) & 4-Digit PIN Git Sync Vault
     pub(super) routes: Vec<ModelRoute>,
     pub(super) selected_route_idx: usize,
+    pub(super) custom_model_slug: String,
+    pub(super) ping_status: Option<(String, bool)>,
+    pub(super) is_pinging_model: bool,
     pub(super) vault_statuses: Vec<VaultStatus>,
     pub(super) vault_inputs: HashMap<ProviderId, String>,
     pub(super) vault_notice: Option<String>,
@@ -322,8 +339,12 @@ impl CastforgeNativeApp {
             enable_web_grounding: false,
             is_running_mission: false,
             running_thread_id: None,
+            mission_cancel: None,
             mission_error: None,
             live_trace: Vec::new(),
+            live_todos: Vec::new(),
+            live_partial_texts: Vec::new(),
+            pending_agent_approvals: Vec::new(),
             session_usage: TokenUsage::default(),
             comment_target_line: None,
             comment_draft: String::new(),
@@ -380,6 +401,9 @@ impl CastforgeNativeApp {
             audit_events: Vec::new(),
             routes,
             selected_route_idx,
+            custom_model_slug: String::new(),
+            ping_status: None,
+            is_pinging_model: false,
             vault_statuses: Vec::new(),
             vault_inputs: HashMap::new(),
             vault_notice: None,
@@ -432,6 +456,51 @@ impl CastforgeNativeApp {
         self.vault_statuses
             .iter()
             .any(|v| v.configured && v.provider != ProviderId::OllamaUrl)
+    }
+
+    pub(super) fn effective_active_route(&self) -> ModelRoute {
+        let mut r = self.routes[self.selected_route_idx].clone();
+        let slug = self.custom_model_slug.trim();
+        if !slug.is_empty() {
+            r.model_slug = slug.to_string();
+        }
+        r
+    }
+
+    pub(super) fn active_route_has_key(&self) -> bool {
+        let prov = self.routes[self.selected_route_idx].provider;
+        if prov == ProviderId::OllamaUrl {
+            return true;
+        }
+        self.vault_statuses
+            .iter()
+            .any(|v| v.provider == prov && v.configured)
+    }
+
+    pub(super) fn trigger_model_ping(&mut self) {
+        if self.is_pinging_model {
+            return;
+        }
+        self.is_pinging_model = true;
+        self.ping_status = None;
+        let route = self.effective_active_route();
+        let tx = self.bg_tx.clone();
+        self.tokio_handle.spawn(async move {
+            let res = ping_model_route(&route).await.map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::ModelPingDone(res));
+        });
+    }
+
+    pub(super) fn cancel_active_mission(&mut self) {
+        if let Some(flag) = &self.mission_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        for mut req in self.pending_agent_approvals.drain(..) {
+            if let Some(tx) = req.responder.take() {
+                let _ = tx.send(ApprovalDecision::Deny);
+            }
+        }
+        self.app_notice = Some(("Stopping active agent run cleanly...".to_string(), false));
     }
 
     pub(super) fn save_prefs(&self) {
@@ -689,6 +758,128 @@ impl CastforgeNativeApp {
             self.customize_tab = CustomizeTab::ModelsVault;
             return;
         }
+        if raw == "/clear" {
+            self.composer_input.clear();
+            self.live_trace.clear();
+            self.live_todos.clear();
+            self.live_partial_texts.clear();
+            self.mission_error = None;
+            self.primary_view = PrimaryView::Home;
+            self.app_notice = Some(("Started a fresh agent session.".to_string(), false));
+            return;
+        }
+        if raw == "/compact" {
+            self.composer_input.clear();
+            if let Some(tid) = self.active_thread_id() {
+                if let Some(thread) = self.sessions.iter_mut().find(|s| s.id == tid) {
+                    if thread.messages.len() > 2 {
+                        let tail = thread.messages.split_off(thread.messages.len() - 2);
+                        let merged: Vec<String> = thread
+                            .messages
+                            .iter()
+                            .map(|m| {
+                                format!(
+                                    "[{}] {}",
+                                    m.role,
+                                    m.content.chars().take(120).collect::<String>().replace('\n', " ")
+                                )
+                            })
+                            .collect();
+                        thread.messages.clear();
+                        thread.messages.push(ThreadMessage {
+                            id: format!("msg-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                            role: "system".to_string(),
+                            content: format!("**Compacted Session Context ({} earlier turns)**\n{}", merged.len(), merged.join("\n")),
+                            timestamp: Utc::now().format("%H:%M").to_string(),
+                            model_used: None,
+                            edited_paths: Vec::new(),
+                            trace_steps: Vec::new(),
+                            usage: None,
+                            is_plan: false,
+                        });
+                        thread.messages.extend(tail);
+                        self.persist_sessions();
+                        self.app_notice = Some(("Compacted session conversation cleanly.".to_string(), false));
+                    } else {
+                        self.app_notice = Some(("Session is already concise.".to_string(), false));
+                    }
+                }
+            }
+            return;
+        }
+        if raw == "/init" {
+            self.composer_input.clear();
+            if let Some(root) = self.workspace_root.clone() {
+                let mut stack_lines = Vec::new();
+                if root.join("Cargo.toml").exists() {
+                    stack_lines.push("- **Rust**: Run `cargo check` and `cargo test` after edits.");
+                }
+                if root.join("package.json").exists() {
+                    stack_lines.push("- **Node/TypeScript**: Run `npm run build` / `npm test` after edits.");
+                }
+                if root.join("pyproject.toml").exists() || root.join("requirements.txt").exists() {
+                    stack_lines.push("- **Python**: Run `pytest` and `ruff check` after edits.");
+                }
+                if root.join("go.mod").exists() {
+                    stack_lines.push("- **Go**: Run `go vet ./...` and `go test ./...` after edits.");
+                }
+                if stack_lines.is_empty() {
+                    stack_lines.push("- **Workspace**: Follow existing project formatting and add tests for all new logic.");
+                }
+                let sample_files: Vec<String> = self
+                    .repo_index
+                    .files
+                    .iter()
+                    .take(15)
+                    .map(|f| format!("- `{}` ({}L)", f.relative_path, f.line_count))
+                    .collect();
+                let doc_body = format!(
+                    "# AGENTS.md — {} Engineering Contract\n\n\
+## Detected Toolchain & Verification\n{}\n\n\
+## Rules for Autonomous Coding Agents\n\
+1. Always inspect exact file lines (`read_file_lines` / `grep_files`) before patching.\n\
+2. Prefer surgical edits (`edit_file`) over full-file rewrites.\n\
+3. Keep all secrets in OS Credential Vault or `.castforge-vault.enc.json` (never commit plaintext keys or `.env`).\n\
+4. Always run diagnostics/tests before concluding.\n\n\
+## Key Indexed Files\n{}\n",
+                    self.workspace_name(),
+                    stack_lines.join("\n"),
+                    sample_files.join("\n")
+                );
+                match save_agents_md(&root, "AGENTS.md", &doc_body) {
+                    Ok(p) => {
+                        self.agents_doc = load_agents_md(&root);
+                        self.app_notice = Some((format!("Generated {}", p.display()), false));
+                    }
+                    Err(e) => {
+                        self.app_notice = Some((format!("Could not write AGENTS.md: {}", e), true));
+                    }
+                }
+            } else {
+                self.app_notice = Some(("Open a project folder first to run /init.".to_string(), true));
+            }
+            return;
+        }
+        if raw == "/test" {
+            self.composer_input.clear();
+            if let Some(root) = &self.workspace_root {
+                let cmd = if root.join("Cargo.toml").exists() {
+                    "cargo test"
+                } else if root.join("package.json").exists() {
+                    "npm test"
+                } else if root.join("pyproject.toml").exists() {
+                    "pytest"
+                } else if root.join("go.mod").exists() {
+                    "go test ./..."
+                } else {
+                    "git status"
+                };
+                self.drawer_open = true;
+                self.drawer_tab = DrawerTab::Terminal;
+                self.send_pty_command(cmd.to_string(), false);
+            }
+            return;
+        }
         if raw == "/check" {
             self.composer_input.clear();
             self.drawer_open = true;
@@ -724,6 +915,37 @@ impl CastforgeNativeApp {
                 }
             }
             return;
+        }
+        if let Some(slug_arg) = raw.strip_prefix("/model ") {
+            let arg = slug_arg.trim();
+            if !arg.is_empty() {
+                if let Some(idx) = self.routes.iter().position(|r| {
+                    r.id.eq_ignore_ascii_case(arg)
+                        || r.model_slug.eq_ignore_ascii_case(arg)
+                        || r.display_name.to_lowercase().contains(&arg.to_lowercase())
+                }) {
+                    self.selected_route_idx = idx;
+                    self.custom_model_slug.clear();
+                    self.prefs.selected_route_id = Some(self.routes[idx].id.clone());
+                    self.save_prefs();
+                    self.app_notice = Some((
+                        format!("Switched model -> {}", self.routes[idx].display_name),
+                        false,
+                    ));
+                } else {
+                    self.custom_model_slug = arg.to_string();
+                    self.app_notice = Some((
+                        format!(
+                            "Set custom model slug override '{}' on {}",
+                            arg,
+                            self.routes[self.selected_route_idx].provider.display_name()
+                        ),
+                        false,
+                    ));
+                }
+                self.composer_input.clear();
+                return;
+            }
         }
         if let Some(mode_arg) = raw.strip_prefix("/mode ") {
             if let Some(m) = PermissionMode::parse_loose(mode_arg) {
@@ -766,17 +988,17 @@ impl CastforgeNativeApp {
             return;
         }
 
+        let route = self.effective_active_route();
         let thread_id = match self.active_thread_id() {
             Some(id) if self.sessions.iter().any(|s| s.id == id) => id,
             _ => {
-                let route_id = self.routes[self.selected_route_idx].id.clone();
                 let new_thread = SessionThread::new(
                     derive_thread_title(&effective_prompt),
                     &root,
                     &self.branch,
                     self.permission_mode,
                     self.effort,
-                    &route_id,
+                    &route.id,
                 );
                 let id = new_thread.id.clone();
                 self.sessions.insert(0, new_thread);
@@ -795,11 +1017,12 @@ impl CastforgeNativeApp {
                 edited_paths: Vec::new(),
                 trace_steps: Vec::new(),
                 usage: None,
+                is_plan: false,
             });
             thread.status = "running".to_string();
             thread.permission_mode = self.permission_mode;
             thread.effort = self.effort;
-            thread.model_route_id = self.routes[self.selected_route_idx].id.clone();
+            thread.model_route_id = route.id.clone();
             thread.updated_at = Utc::now().format("%H:%M UTC").to_string();
         }
         self.persist_sessions();
@@ -853,13 +1076,23 @@ impl CastforgeNativeApp {
         self.composer_input.clear();
         self.mission_error = None;
         self.live_trace.clear();
+        self.live_todos.clear();
+        self.live_partial_texts.clear();
+        self.pending_agent_approvals.clear();
         self.is_running_mission = true;
         self.running_thread_id = Some(thread_id.clone());
 
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.mission_cancel = Some(cancel_flag.clone());
+
         let idx_clone = self.repo_index.clone();
-        let route = self.routes[self.selected_route_idx].clone();
         let effort = self.effort;
         let web = self.enable_web_grounding;
+        let perm_mode = if force_plan {
+            PermissionMode::Plan
+        } else {
+            self.permission_mode
+        };
         let bg_tx = self.bg_tx.clone();
 
         let (trace_tx, mut trace_rx) = mpsc::unbounded_channel();
@@ -870,8 +1103,50 @@ impl CastforgeNativeApp {
             }
         });
 
+        let (approval_tx, mut approval_rx) = mpsc::unbounded_channel();
+        let bg_tx_apr = bg_tx.clone();
         self.tokio_handle.spawn(async move {
-            let result = run_autonomous_v3_mission_with_effort(
+            while let Some(req) = approval_rx.recv().await {
+                let _ = bg_tx_apr.send(BgEvent::AgentApprovalRequested(req));
+            }
+        });
+
+        let (todo_tx, mut todo_rx) = mpsc::unbounded_channel();
+        let bg_tx_todo = bg_tx.clone();
+        self.tokio_handle.spawn(async move {
+            while let Some(todos) = todo_rx.recv().await {
+                let _ = bg_tx_todo.send(BgEvent::AgentTodosUpdated(todos));
+            }
+        });
+
+        let (edit_tx, mut edit_rx) = mpsc::unbounded_channel();
+        let bg_tx_edit = bg_tx.clone();
+        self.tokio_handle.spawn(async move {
+            while let Some(edit) = edit_rx.recv().await {
+                let _ = bg_tx_edit.send(BgEvent::LiveFileEdited(edit));
+            }
+        });
+
+        let (partial_tx, mut partial_rx) = mpsc::unbounded_channel();
+        let bg_tx_partial = bg_tx.clone();
+        self.tokio_handle.spawn(async move {
+            while let Some(txt) = partial_rx.recv().await {
+                let _ = bg_tx_partial.send(BgEvent::AgentPartialText(txt));
+            }
+        });
+
+        let control = AgentExecutionControl {
+            cancel: cancel_flag,
+            permission_mode: perm_mode,
+            session_allowlist: Arc::new(Mutex::new(HashSet::new())),
+            approval_tx: Some(approval_tx),
+            todo_tx: Some(todo_tx),
+            live_edit_tx: Some(edit_tx),
+            assistant_text_tx: Some(partial_tx),
+        };
+
+        self.tokio_handle.spawn(async move {
+            let result = run_autonomous_v3_mission_with_control(
                 &root,
                 &idx_clone,
                 &context_prompt,
@@ -881,6 +1156,7 @@ impl CastforgeNativeApp {
                 force_plan,
                 force_swarm,
                 trace_tx,
+                control,
             )
             .await
             .map_err(|e| e.to_string());
@@ -993,9 +1269,30 @@ impl CastforgeNativeApp {
                     self.vault_statuses = statuses;
                 }
                 BgEvent::MissionTrace(step) => self.live_trace.push(step),
+                BgEvent::AgentTodosUpdated(todos) => {
+                    self.live_todos = todos;
+                }
+                BgEvent::LiveFileEdited(edit) => {
+                    apply_edits_preserving_baseline(&mut self.files, std::slice::from_ref(&edit));
+                    if self.active_diff_file_idx.is_none() {
+                        self.active_diff_file_idx =
+                            self.files.iter().position(|f| f.relative_path == edit.path);
+                    }
+                }
+                BgEvent::AgentApprovalRequested(req) => {
+                    self.pending_agent_approvals.push(req);
+                }
+                BgEvent::AgentPartialText(txt) => {
+                    self.live_partial_texts.push(txt);
+                    if self.live_partial_texts.len() > 6 {
+                        self.live_partial_texts.remove(0);
+                    }
+                }
                 BgEvent::MissionDone { thread_id, result } => {
                     self.is_running_mission = false;
                     self.running_thread_id = None;
+                    self.mission_cancel = None;
+                    self.pending_agent_approvals.clear();
                     if let Some(root) = &self.workspace_root {
                         self.audit_events = load_recent_audit_events(root, 80);
                     }
@@ -1031,16 +1328,16 @@ impl CastforgeNativeApp {
 
                             let mut body = outcome.architecture_summary.clone();
                             if !outcome.tasks.is_empty() {
-                                body.push_str("\n\nWorktree Swarm Plan:");
+                                body.push_str("\n\n### Worktree Swarm Plan");
                                 for t in &outcome.tasks {
                                     body.push_str(&format!(
-                                        "\n- [{}] {} ({}) — {}",
+                                        "\n- `[{}]` **{}** (`{}`) — {}",
                                         t.role, t.title, t.worktree_branch, t.summary
                                     ));
                                 }
                             }
                             if !outcome.verification_notes.is_empty() {
-                                body.push_str("\n\nVerification:\n");
+                                body.push_str("\n\n### Verification\n");
                                 body.push_str(&outcome.verification_notes.join("\n"));
                             }
 
@@ -1059,6 +1356,7 @@ impl CastforgeNativeApp {
                                     edited_paths: edited_paths.clone(),
                                     trace_steps: captured_trace,
                                     usage: Some(outcome.total_usage.clone()),
+                                    is_plan: outcome.plan_only,
                                 });
                                 thread.status = if edited_paths.is_empty() {
                                     "idle".to_string()
@@ -1081,12 +1379,13 @@ impl CastforgeNativeApp {
                                         &uuid::Uuid::new_v4().simple().to_string()[..8]
                                     ),
                                     role: "system".to_string(),
-                                    content: format!("Agent run error: {}", err),
+                                    content: format!("Agent stopped: {}", err),
                                     timestamp: Utc::now().format("%H:%M").to_string(),
                                     model_used: None,
                                     edited_paths: Vec::new(),
                                     trace_steps: captured_trace,
                                     usage: None,
+                                    is_plan: false,
                                 });
                                 thread.status = "error".to_string();
                                 thread.updated_at = Utc::now().format("%H:%M UTC").to_string();
@@ -1144,6 +1443,13 @@ impl CastforgeNativeApp {
                     self.mcp_test_output = Some(match res {
                         Ok(s) => s,
                         Err(e) => format!("ERROR: {}", e),
+                    });
+                }
+                BgEvent::ModelPingDone(res) => {
+                    self.is_pinging_model = false;
+                    self.ping_status = Some(match res {
+                        Ok(msg) => (msg, true),
+                        Err(err) => (err, false),
                     });
                 }
                 BgEvent::BenchmarksDone(scorecard) => {
@@ -1559,6 +1865,118 @@ impl CastforgeNativeApp {
     fn render_floating_composer(&mut self, ui: &mut egui::Ui, p: ThemePalette, placeholder: &str) {
         let mut submit_now = false;
         let mut route_changed = false;
+        let mut immediate_slash: Option<String> = None;
+        let mut cancel_now = false;
+
+        // 1. Live `/` Slash Command Palette right above composer
+        if self.composer_input.starts_with('/') && !self.composer_input.contains('\n') {
+            let typed = self.composer_input.trim().to_lowercase();
+            let matches: Vec<(&str, &str)> = SLASH_COMMANDS
+                .iter()
+                .copied()
+                .filter(|(cmd, _)| typed == "/" || cmd.starts_with(&typed))
+                .take(8)
+                .collect();
+            if !matches.is_empty() {
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new("Slash Commands (click to run or insert)")
+                                .small()
+                                .strong()
+                                .color(p.ink_muted),
+                        );
+                        ui.add_space(4.0);
+                        for (cmd, desc) in matches {
+                            let resp = ui.selectable_label(false, format!("{}  —  {}", cmd, desc));
+                            if resp.clicked() {
+                                if cmd.ends_with(' ') {
+                                    self.composer_input = cmd.to_string();
+                                } else {
+                                    immediate_slash = Some(cmd.to_string());
+                                }
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+            }
+        } else if let Some(at_q) = extract_active_at_query(&self.composer_input) {
+            // 2. Live `@file` BM25 Autocomplete Popup right above composer
+            let candidates: Vec<(String, usize)> = if at_q.is_empty() {
+                self.repo_index
+                    .files
+                    .iter()
+                    .take(8)
+                    .map(|f| (f.relative_path.clone(), f.line_count))
+                    .collect()
+            } else {
+                let mut hits: Vec<(String, usize)> = self
+                    .repo_index
+                    .query_bm25(at_q, 8)
+                    .into_iter()
+                    .map(|h| (h.relative_path, h.line_count))
+                    .collect();
+                if hits.is_empty() {
+                    let ql = at_q.to_lowercase();
+                    hits = self
+                        .repo_index
+                        .files
+                        .iter()
+                        .filter(|f| f.relative_path.to_lowercase().contains(&ql))
+                        .take(8)
+                        .map(|f| (f.relative_path.clone(), f.line_count))
+                        .collect();
+                }
+                hits
+            };
+
+            if !candidates.is_empty() {
+                let mut picked_file: Option<String> = None;
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new("@ File Context Picker (BM25)")
+                                .small()
+                                .strong()
+                                .color(p.ink_muted),
+                        );
+                        ui.add_space(4.0);
+                        for (rel_path, lines) in candidates {
+                            if ui
+                                .selectable_label(false, format!("@{}  ({} lines)", rel_path, lines))
+                                .clicked()
+                            {
+                                picked_file = Some(rel_path);
+                            }
+                        }
+                    });
+                if let Some(chosen) = picked_file {
+                    if let Some(at_idx) = self.composer_input.rfind('@') {
+                        self.composer_input.truncate(at_idx);
+                    }
+                    self.composer_input.push_str(&format!("@{} ", chosen));
+                }
+                ui.add_space(6.0);
+            }
+        }
+
+        let key_ready = self.active_route_has_key();
+        let active_route = self.effective_active_route();
+        let route_label = if self.custom_model_slug.trim().is_empty() {
+            active_route.display_name.clone()
+        } else {
+            format!("{} [custom]", active_route.model_slug)
+        };
 
         egui::Frame::new()
             .fill(p.surface)
@@ -1614,12 +2032,9 @@ impl CastforgeNativeApp {
                             );
                         });
 
-                    let current_route_name = self.routes[self.selected_route_idx]
-                        .display_name
-                        .clone();
                     egui::ComboBox::from_id_salt("cf_model_route")
                         .width(205.0)
-                        .selected_text(current_route_name)
+                        .selected_text(route_label)
                         .show_ui(ui, |ui| {
                             for (idx, r) in self.routes.iter().enumerate() {
                                 if ui
@@ -1634,6 +2049,19 @@ impl CastforgeNativeApp {
                                 }
                             }
                         });
+
+                    if ui
+                        .small_button(if key_ready {
+                            "[Key OK]"
+                        } else {
+                            "[No Key]"
+                        })
+                        .on_hover_text("Open Vault & Key Configuration")
+                        .clicked()
+                    {
+                        self.primary_view = PrimaryView::Customize;
+                        self.customize_tab = CustomizeTab::ModelsVault;
+                    }
 
                     egui::ComboBox::from_id_salt("cf_effort_level")
                         .width(88.0)
@@ -1659,35 +2087,50 @@ impl CastforgeNativeApp {
                     ui.checkbox(&mut self.enable_web_grounding, "Web");
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let send_btn = egui::Button::new(
-                            egui::RichText::new(if self.is_running_mission {
-                                "Running..."
-                            } else {
-                                "Send ->"
-                            })
-                            .color(egui::Color32::WHITE)
-                            .strong(),
-                        )
-                        .fill(p.accent)
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .min_size(egui::vec2(84.0, 28.0));
+                        if self.is_running_mission {
+                            let stop_btn = egui::Button::new(
+                                egui::RichText::new("Stop (Esc)")
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(p.red_fg)
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .min_size(egui::vec2(88.0, 28.0));
+                            if ui.add(stop_btn).clicked() {
+                                cancel_now = true;
+                            }
+                        } else {
+                            let send_btn = egui::Button::new(
+                                egui::RichText::new("Send ->")
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(p.accent)
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .min_size(egui::vec2(84.0, 28.0));
 
-                        let can_send = !self.is_running_mission
-                            && !self.composer_input.trim().is_empty()
-                            && (self.workspace_root.is_some()
-                                || self.composer_input.trim().starts_with('/'));
-                        if ui.add_enabled(can_send, send_btn).clicked() {
-                            submit_now = true;
+                            let can_send = !self.composer_input.trim().is_empty()
+                                && (self.workspace_root.is_some()
+                                    || self.composer_input.trim().starts_with('/'));
+                            if ui.add_enabled(can_send, send_btn).clicked() {
+                                submit_now = true;
+                            }
                         }
                     });
                 });
             });
 
         if route_changed {
+            self.custom_model_slug.clear();
+            self.ping_status = None;
             self.prefs.selected_route_id = Some(self.routes[self.selected_route_idx].id.clone());
             self.save_prefs();
         }
-        if submit_now {
+        if cancel_now {
+            self.cancel_active_mission();
+        } else if let Some(cmd) = immediate_slash {
+            self.handle_composer_submit(Some(cmd));
+        } else if submit_now {
             self.handle_composer_submit(None);
         }
     }
@@ -2008,6 +2451,9 @@ impl CastforgeNativeApp {
         let mut open_diff_path: Option<String> = None;
         let mut approve_idx: Option<usize> = None;
         let mut deny_idx: Option<usize> = None;
+        let mut agent_decision: Option<(usize, ApprovalDecision)> = None;
+        let mut execute_plan_prompt: Option<String> = None;
+        let mut stop_clicked = false;
 
         let Some(thread_snapshot) = self.sessions.iter().find(|s| s.id == thread_id).cloned()
         else {
@@ -2036,6 +2482,59 @@ impl CastforgeNativeApp {
                     ui.add_space(side_pad);
                     ui.vertical(|ui| {
                         ui.set_width(col_w);
+
+                        // Interactive PermissionMode::Ask Agent Tool Approval Cards
+                        for (idx, req) in self.pending_agent_approvals.iter().enumerate() {
+                            egui::Frame::new()
+                                .fill(p.amber_bg)
+                                .stroke(egui::Stroke::new(1.2_f32, p.amber_fg))
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} requests [{}]: {}",
+                                                req.agent_name, req.tool_name, req.target
+                                            ))
+                                            .small()
+                                            .strong()
+                                            .color(p.amber_fg),
+                                        );
+                                    });
+                                    if !req.detail.trim().is_empty() {
+                                        ui.add_space(4.0);
+                                        render_inline_diff_preview(ui, &req.detail, p);
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Allow Once")
+                                                        .color(egui::Color32::WHITE)
+                                                        .strong(),
+                                                )
+                                                .fill(p.green_fg),
+                                            )
+                                            .clicked()
+                                        {
+                                            agent_decision = Some((idx, ApprovalDecision::AllowOnce));
+                                        }
+                                        if ui.button("Allow Tool for Session").clicked() {
+                                            agent_decision =
+                                                Some((idx, ApprovalDecision::AllowAlways));
+                                        }
+                                        if ui.button("Deny").clicked() {
+                                            agent_decision = Some((idx, ApprovalDecision::Deny));
+                                        }
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+
+                        // Terminal PTY policy approval cards
                         for (idx, item) in self.pending_approvals.iter().enumerate() {
                             egui::Frame::new()
                                 .fill(p.amber_bg)
@@ -2046,7 +2545,7 @@ impl CastforgeNativeApp {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "Approval needed ({}): {}",
+                                                "Shell approval needed ({}): {}",
                                                 item.operation, item.command
                                             ))
                                             .small()
@@ -2067,7 +2566,7 @@ impl CastforgeNativeApp {
                         self.render_floating_composer(
                             ui,
                             p,
-                            "Follow up, attach @file, or run /diff /check /undo /bench...",
+                            "Follow up, attach @file, or run /plan /swarm /test /diff /check /undo...",
                         );
                     });
                 });
@@ -2106,26 +2605,44 @@ impl CastforgeNativeApp {
                                             );
                                         });
                                         ui.add_space(4.0);
-                                        ui.label(egui::RichText::new(&msg.content).color(p.ink));
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&msg.content).color(p.ink),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
                                     });
                             } else {
                                 egui::Frame::new()
                                     .fill(p.surface)
-                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        if msg.is_plan { p.accent } else { p.border },
+                                    ))
                                     .corner_radius(egui::CornerRadius::same(10))
                                     .inner_margin(egui::Margin::same(14))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(
+                                            let header_label = if msg.is_plan {
+                                                format!(
+                                                    "Plan · {}",
                                                     msg.model_used
                                                         .as_deref()
-                                                        .unwrap_or("Castforge Agent"),
+                                                        .unwrap_or("Castforge Planner")
                                                 )
-                                                .small()
-                                                .strong()
-                                                .color(p.accent),
+                                            } else {
+                                                msg.model_used
+                                                    .as_deref()
+                                                    .unwrap_or("Castforge Agent")
+                                                    .to_string()
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(header_label)
+                                                    .small()
+                                                    .strong()
+                                                    .color(p.accent),
                                             );
                                             ui.label(
                                                 egui::RichText::new(&msg.timestamp)
@@ -2179,12 +2696,44 @@ impl CastforgeNativeApp {
                                                         .monospace()
                                                         .color(c),
                                                     );
+                                                    if let Some(detail) = &step.detail {
+                                                        if matches!(
+                                                            step.tool.as_str(),
+                                                            "edit_file" | "edit_lines"
+                                                        ) && !detail.trim().is_empty()
+                                                        {
+                                                            render_inline_diff_preview(
+                                                                ui, detail, p,
+                                                            );
+                                                        }
+                                                    }
                                                 }
                                             });
                                         }
 
                                         ui.add_space(6.0);
-                                        ui.label(egui::RichText::new(&msg.content).color(p.ink));
+                                        render_markdown_message(ui, &msg.content, p, &msg.id);
+
+                                        if msg.is_plan && !self.is_running_mission {
+                                            ui.add_space(10.0);
+                                            ui.horizontal(|ui| {
+                                                let exec_btn = egui::Button::new(
+                                                    egui::RichText::new(
+                                                        "Approve & Execute Plan ->",
+                                                    )
+                                                    .color(egui::Color32::WHITE)
+                                                    .strong(),
+                                                )
+                                                .fill(p.accent)
+                                                .corner_radius(egui::CornerRadius::same(8));
+                                                if ui.add(exec_btn).clicked() {
+                                                    execute_plan_prompt = Some(format!(
+                                                        "Execute this approved engineering plan step-by-step using surgical edits and verification:\n\n{}",
+                                                        msg.content
+                                                    ));
+                                                }
+                                            });
+                                        }
 
                                         if !msg.edited_paths.is_empty() {
                                             ui.add_space(10.0);
@@ -2251,7 +2800,70 @@ impl CastforgeNativeApp {
                                             .strong()
                                             .color(p.ink),
                                         );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new("Stop (Esc)")
+                                                                .small()
+                                                                .color(egui::Color32::WHITE),
+                                                        )
+                                                        .fill(p.red_fg),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    stop_clicked = true;
+                                                }
+                                            },
+                                        );
                                     });
+
+                                    if !self.live_todos.is_empty() {
+                                        ui.add_space(6.0);
+                                        egui::Frame::new()
+                                            .fill(p.surface_subtle)
+                                            .corner_radius(egui::CornerRadius::same(6))
+                                            .inner_margin(egui::Margin::same(8))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.label(
+                                                    egui::RichText::new("Live Agent Checklist")
+                                                        .small()
+                                                        .strong()
+                                                        .color(p.ink),
+                                                );
+                                                for td in &self.live_todos {
+                                                    let (badge, color) = match td.status.as_str() {
+                                                        "completed" | "done" => ("[x]", p.green_fg),
+                                                        "in_progress" => ("[>]", p.amber_fg),
+                                                        _ => ("[ ]", p.ink_muted),
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} {}",
+                                                            badge, td.task
+                                                        ))
+                                                        .small()
+                                                        .monospace()
+                                                        .color(color),
+                                                    );
+                                                }
+                                            });
+                                    }
+
+                                    if let Some(latest_thought) = self.live_partial_texts.last() {
+                                        ui.add_space(6.0);
+                                        render_markdown_message(
+                                            ui,
+                                            latest_thought,
+                                            p,
+                                            "cf_live_thought",
+                                        );
+                                    }
+
+                                    ui.add_space(4.0);
                                     for step in self.live_trace.iter().rev().take(6).rev() {
                                         ui.label(
                                             egui::RichText::new(format!(
@@ -2273,6 +2885,23 @@ impl CastforgeNativeApp {
                 });
             });
 
+        if stop_clicked {
+            self.cancel_active_mission();
+        }
+        if let Some((idx, decision)) = agent_decision {
+            if idx < self.pending_agent_approvals.len() {
+                let mut req = self.pending_agent_approvals.remove(idx);
+                if let Some(tx) = req.responder.take() {
+                    let _ = tx.send(decision);
+                }
+            }
+        }
+        if let Some(prompt) = execute_plan_prompt {
+            if self.permission_mode == PermissionMode::Plan {
+                self.permission_mode = PermissionMode::Ask;
+            }
+            self.handle_composer_submit(Some(prompt));
+        }
         if let Some(path) = open_diff_path {
             self.active_diff_file_idx = self.files.iter().position(|f| f.relative_path == path);
             self.drawer_open = true;
@@ -3007,6 +3636,9 @@ impl eframe::App for CastforgeNativeApp {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
             self.search_modal_open = !self.search_modal_open;
         }
+        if self.is_running_mission && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cancel_active_mission();
+        }
 
         let palette = ThemePalette::for_mode(self.theme_mode);
 
@@ -3043,12 +3675,37 @@ impl eframe::App for CastforgeNativeApp {
             || self.is_running_benchmarks
             || self.is_loading_workspace
             || self.is_cloning_repo
+            || self.is_pinging_model
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         } else if self.live_daemon_enabled && self.workspace_root.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_secs(5));
         }
     }
+}
+
+const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/plan ", "Read-only architecture inspection plan before editing"),
+    ("/swarm ", "Parallel multi-worktree specialist coding swarm"),
+    ("/init", "Scan repo & generate tailored AGENTS.md contract"),
+    ("/compact", "Compact active session conversation context"),
+    ("/clear", "Start a fresh agent session"),
+    ("/test", "Run workspace test suite in integrated terminal"),
+    ("/check", "Run real multi-language compiler diagnostics"),
+    ("/diff", "Open live file diff & hunk review drawer"),
+    ("/undo", "Rollback workspace to latest checkpoint"),
+    ("/model ", "Set custom model slug override (e.g. /model meta/llama-3.3-70b-instruct)"),
+    ("/keys", "Open NVIDIA NIM & 4-Digit PIN Credential Vault"),
+    ("/workflows", "Open Make/Integromat DAG Workflow Automations"),
+    ("/bench", "Run deterministic Investor Evaluation Suite"),
+];
+
+fn extract_active_at_query(input: &str) -> Option<&str> {
+    if input.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let last_token = input.split_whitespace().last()?;
+    last_token.strip_prefix('@')
 }
 
 fn rail_nav_item(ui: &mut egui::Ui, label: &str, active: bool, p: ThemePalette) -> bool {

@@ -119,6 +119,8 @@ pub struct ThreadMessage {
     pub edited_paths: Vec<String>,
     pub trace_steps: Vec<AgentTraceStep>,
     pub usage: Option<TokenUsage>,
+    #[serde(default)]
+    pub is_plan: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -451,6 +451,70 @@ impl CastforgeNativeApp {
             ui.add_space(4.0);
         }
 
+        // Active Model Route Override & Live Connection Test
+        let active_route = self.effective_active_route();
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Active Agent Model & Custom Slug Override")
+                            .strong()
+                            .color(p.ink),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "· {} ({})",
+                            active_route.provider.display_name(),
+                            active_route.model_slug
+                        ))
+                        .small()
+                        .monospace()
+                        .color(p.accent),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Custom Model Slug:")
+                            .small()
+                            .color(p.ink_muted),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_model_slug)
+                            .desired_width(290.0)
+                            .hint_text("Optional override (e.g. nvidia/nemotron-4-340b-instruct)"),
+                    );
+                    if !self.custom_model_slug.is_empty() && ui.small_button("Reset").clicked() {
+                        self.custom_model_slug.clear();
+                    }
+                    let ping_btn = egui::Button::new(if self.is_pinging_model {
+                        "Testing..."
+                    } else {
+                        "Test Active Key & Model"
+                    });
+                    if ui
+                        .add_enabled(!self.is_pinging_model, ping_btn)
+                        .clicked()
+                    {
+                        self.trigger_model_ping();
+                    }
+                });
+                if let Some((msg, ok)) = &self.ping_status {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .small()
+                            .color(if *ok { p.green_fg } else { p.red_fg }),
+                    );
+                }
+            });
+        ui.add_space(10.0);
+
         let vault_summary = self
             .workspace_root
             .as_ref()

@@ -486,29 +486,111 @@ pub async fn execute_workflow_pipeline(
                 );
                 let safe_msg: String = msg
                     .chars()
-                    .filter(|c| !matches!(c, '"' | '`' | '$' | ';' | '|'))
+                    .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
                     .take(120)
                     .collect();
+                let final_msg = if safe_msg.trim().is_empty() {
+                    "Castforge DAG automated verified commit".to_string()
+                } else {
+                    safe_msg
+                };
                 let branch_clean: String = branch_name
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/'))
                     .collect();
-                let status_res = execute_workspace_command(
-                    workspace_root,
-                    "git status --short",
-                    ShellBackend::DirectTool,
-                    false,
-                );
-                (
-                    if status_res.ok { "passed" } else { "failed" }.to_string(),
-                    status_res.exit_code,
-                    format!(
-                        "Branch '{}' verified for commit '{}': {} dirty entry(s)",
-                        branch_clean,
-                        safe_msg,
-                        status_res.stdout.len()
+
+                let run_git = |args: &[&str]| -> std::result::Result<(i32, String), String> {
+                    let mut cmd = std::process::Command::new("git");
+                    cmd.args(args)
+                        .current_dir(workspace_root)
+                        .env_remove("GEMINI_API_KEY")
+                        .env_remove("OPENAI_API_KEY")
+                        .env_remove("ANTHROPIC_API_KEY")
+                        .env_remove("DEEPSEEK_API_KEY")
+                        .env_remove("QWEN_API_KEY")
+                        .env_remove("NVIDIA_API_KEY");
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    match cmd.output() {
+                        Ok(out) => {
+                            let combined = format!(
+                                "{}{}",
+                                String::from_utf8_lossy(&out.stdout),
+                                String::from_utf8_lossy(&out.stderr)
+                            )
+                            .trim()
+                            .to_string();
+                            Ok((out.status.code().unwrap_or(-1), combined))
+                        }
+                        Err(e) => Err(format!("Failed launching git: {}", e)),
+                    }
+                };
+
+                match run_git(&["status", "--porcelain"]) {
+                    Err(e) => ("failed".to_string(), 1, e),
+                    Ok((code, _)) if code != 0 => (
+                        "failed".to_string(),
+                        code,
+                        "Directory is not a Git repository or git status failed.".to_string(),
                     ),
-                )
+                    Ok((_, dirty_out)) => {
+                        if !branch_clean.is_empty() {
+                            if let Ok((b_code, b_err)) = run_git(&["checkout", "-B", &branch_clean]) {
+                                if b_code != 0 {
+                                    return WorkflowRunOutcome {
+                                        workflow_id: pipeline.id.clone(),
+                                        workflow_name: pipeline.name.clone(),
+                                        finished_at: Utc::now().format("%H:%M:%S UTC").to_string(),
+                                        total_duration_ms: t_start.elapsed().as_millis(),
+                                        overall_status: "Failed".to_string(),
+                                        node_traces: vec![NodeExecutionResult {
+                                            node_id: node.id.clone(),
+                                            node_title: node.title.clone(),
+                                            kind_badge: badge,
+                                            status: "failed".to_string(),
+                                            exit_code: b_code,
+                                            duration_ms: node_t0.elapsed().as_millis(),
+                                            output: format!("git checkout -B {} failed: {}", branch_clean, b_err),
+                                        }],
+                                    };
+                                }
+                            }
+                        }
+
+                        if dirty_out.trim().is_empty() {
+                            (
+                                "passed".to_string(),
+                                0,
+                                format!(
+                                    "Branch '{}' is clean (no uncommitted changes to commit).",
+                                    if branch_clean.is_empty() { "HEAD" } else { &branch_clean }
+                                ),
+                            )
+                        } else {
+                            let _ = run_git(&["add", "-A"]);
+                            match run_git(&["commit", "-m", &final_msg]) {
+                                Ok((0, commit_out)) => (
+                                    "passed".to_string(),
+                                    0,
+                                    format!(
+                                        "Committed on branch '{}': {}",
+                                        if branch_clean.is_empty() { "HEAD" } else { &branch_clean },
+                                        commit_out
+                                    ),
+                                ),
+                                Ok((c, err_out)) => (
+                                    "failed".to_string(),
+                                    c,
+                                    format!("git commit failed (exit {}): {}", c, err_out),
+                                ),
+                                Err(e) => ("failed".to_string(), 1, e),
+                            }
+                        }
+                    }
+                }
             }
         };
 

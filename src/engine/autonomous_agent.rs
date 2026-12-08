@@ -7,29 +7,88 @@ use crate::engine::hooks_memory::{
     evaluate_pre_tool_hooks, load_agents_md, run_post_tool_hooks, run_stop_hooks,
 };
 use crate::engine::llm_router::{
-    call_provider_json, call_provider_with_tools, AutonomousFileEdit, ModelRoute, PlannedAgentTask,
-    ToolSpec,
+    call_provider_with_tools, AutonomousFileEdit, ConversationTurn, ModelRoute, PlannedAgentTask,
+    ToolResultEntry, ToolSpec,
 };
 use crate::engine::mcp_client::{invoke_workspace_mcp_tool, probe_all_mcp_servers, McpToolInfo};
 use crate::engine::patch_engine::{
     apply_line_range_edit, apply_surgical_edit, read_file_line_slice, SurgicalPatchRequest,
 };
 use crate::engine::repo_index::LargeRepoIndex;
-use crate::engine::sandbox::{execute_workspace_command, ShellBackend};
-use crate::engine::sessions::{expand_at_file_mentions, ReasoningEffort};
+use crate::engine::sandbox::{
+    evaluate_command_policy, execute_workspace_command, PolicyVerdict, ShellBackend,
+};
+use crate::engine::sessions::{expand_at_file_mentions, PermissionMode, ReasoningEffort};
 use crate::engine::web_search::{search_live_web, validate_public_url};
 use crate::engine::workspace::{resolve_confined_path, write_confined_file, WorkspaceFile};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 const MAX_SELF_HEAL_RETRIES: usize = 2;
 const COMPACT_TRIGGER_TURNS: usize = 9;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTodoItem {
+    pub task: String,
+    pub status: String, // "pending" | "in_progress" | "completed"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowAlways,
+    Deny,
+}
+
+pub struct PendingAgentApproval {
+    pub id: String,
+    pub agent_name: String,
+    pub tool_name: String,
+    pub target: String,
+    pub detail: String,
+    pub responder: Option<oneshot::Sender<ApprovalDecision>>,
+}
+
+#[derive(Clone)]
+pub struct AgentExecutionControl {
+    pub cancel: Arc<AtomicBool>,
+    pub permission_mode: PermissionMode,
+    pub session_allowlist: Arc<Mutex<HashSet<String>>>,
+    pub approval_tx: Option<mpsc::UnboundedSender<PendingAgentApproval>>,
+    pub todo_tx: Option<mpsc::UnboundedSender<Vec<AgentTodoItem>>>,
+    pub live_edit_tx: Option<mpsc::UnboundedSender<AutonomousFileEdit>>,
+    pub assistant_text_tx: Option<mpsc::UnboundedSender<String>>,
+}
+
+impl Default for AgentExecutionControl {
+    fn default() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            permission_mode: PermissionMode::Auto,
+            session_allowlist: Arc::new(Mutex::new(HashSet::new())),
+            approval_tx: None,
+            todo_tx: None,
+            live_edit_tx: None,
+            assistant_text_tx: None,
+        }
+    }
+}
+
+impl AgentExecutionControl {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTraceStep {
@@ -98,7 +157,27 @@ fn emit_trace(
     });
 }
 
-/// Builds the full 16-tool Claude Code + Codex + MCP native tool schema list exposed to Gemini / Claude / GPT / DeepSeek / Ollama.
+async fn run_cancellable<F, T>(cancel: &AtomicBool, fut: F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    tokio::pin!(fut);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Mission cancelled by user.");
+        }
+        tokio::select! {
+            res = &mut fut => return res,
+            _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("Mission cancelled by user.");
+                }
+            }
+        }
+    }
+}
+
+/// Builds the full 16-tool Claude Code + Codex + MCP native tool schema list exposed to Gemini / Claude / GPT / DeepSeek / NVIDIA / Ollama.
 pub fn build_native_tool_specs(mcp_tools: &[McpToolInfo]) -> Vec<ToolSpec> {
     let mut specs = vec![
         ToolSpec {
@@ -331,6 +410,24 @@ pub fn build_native_tool_specs(mcp_tools: &[McpToolInfo]) -> Vec<ToolSpec> {
     specs
 }
 
+/// Strictly read-only tool subset used by Claude Code Plan Mode (prevents any file writes or shell execution).
+pub fn build_read_only_tool_specs(mcp_tools: &[McpToolInfo]) -> Vec<ToolSpec> {
+    build_native_tool_specs(mcp_tools)
+        .into_iter()
+        .filter(|t| {
+            !matches!(
+                t.name.as_str(),
+                "edit_file"
+                    | "edit_lines"
+                    | "create_file"
+                    | "delete_file"
+                    | "run_command"
+                    | "mcp_call"
+            )
+        })
+        .collect()
+}
+
 /// Runs the v3 Castforge Native Autonomous Agent Engine with default Medium effort.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_autonomous_v3_mission(
@@ -358,7 +455,7 @@ pub async fn run_autonomous_v3_mission(
 }
 
 /// Runs the v3 Castforge Native Autonomous Agent Engine with explicit ReasoningEffort,
-/// live AGENTS.md contract injection, @file expansion, and deterministic lifecycle hooks.
+/// preserving compatibility with headless CLI & DAG workflow callers.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_autonomous_v3_mission_with_effort(
     workspace_root: &Path,
@@ -371,6 +468,44 @@ pub async fn run_autonomous_v3_mission_with_effort(
     parallel_swarm: bool,
     trace_tx: mpsc::UnboundedSender<AgentTraceStep>,
 ) -> Result<AutonomousMissionOutcome> {
+    let mut control = AgentExecutionControl::default();
+    if plan_only {
+        control.permission_mode = PermissionMode::Plan;
+    }
+    run_autonomous_v3_mission_with_control(
+        workspace_root,
+        repo_index,
+        brief,
+        route,
+        effort,
+        enable_web_search,
+        plan_only,
+        parallel_swarm,
+        trace_tx,
+        control,
+    )
+    .await
+}
+
+/// Full interactive Castforge agent runner supporting `PermissionMode::Ask` approval prompts,
+/// instant `AtomicBool` cancellation, live todo updates, live file edit broadcasts, and real read-only Plan Mode.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_autonomous_v3_mission_with_control(
+    workspace_root: &Path,
+    repo_index: &LargeRepoIndex,
+    brief: &str,
+    route: &ModelRoute,
+    effort: ReasoningEffort,
+    enable_web_search: bool,
+    plan_only: bool,
+    parallel_swarm: bool,
+    trace_tx: mpsc::UnboundedSender<AgentTraceStep>,
+    control: AgentExecutionControl,
+) -> Result<AutonomousMissionOutcome> {
+    if control.is_cancelled() {
+        bail!("Mission cancelled by user.");
+    }
+
     let mut total_usage = TokenUsage::default();
     let mut web_context = String::new();
     let mut web_citations_count = 0usize;
@@ -414,6 +549,9 @@ pub async fn run_autonomous_v3_mission_with_effort(
     }
 
     if enable_web_search {
+        if control.is_cancelled() {
+            bail!("Mission cancelled by user.");
+        }
         emit_trace(
             &trace_tx,
             "Orchestrator",
@@ -425,7 +563,7 @@ pub async fn run_autonomous_v3_mission_with_effort(
             None,
             None,
         );
-        if let Ok(res) = search_live_web(brief, None).await {
+        if let Ok(res) = run_cancellable(&control.cancel, search_live_web(brief, None)).await? {
             web_citations_count = res.citations.len();
             web_context = format!(
                 "\nLive Web Grounding:\n{}\nReferences:\n{}",
@@ -451,10 +589,63 @@ pub async fn run_autonomous_v3_mission_with_effort(
         }
     }
 
+    // 1. REAL Read-Only Plan Mode: uses read-only tools (search/grep/read/diagnostics) to inspect actual files first!
+    if plan_only {
+        emit_trace(
+            &trace_tx,
+            "Planner",
+            None,
+            0,
+            "plan_mode",
+            "done",
+            "Entering Read-Only Plan Mode (inspecting files without writing)".to_string(),
+            None,
+            None,
+        );
+        let (summary, _edits, mut notes, diagnostics, agent_usage, _heals, model_used) =
+            run_native_tool_agent_loop(
+                workspace_root,
+                repo_index,
+                "Planner",
+                None,
+                &format!("{}{}", expanded_brief, web_context),
+                None,
+                route,
+                effort,
+                &mcp_tools,
+                &trace_tx,
+                true,
+                &control,
+            )
+            .await?;
+        total_usage.accumulate(&agent_usage);
+        notes.push(format!(
+            "Read-Only Plan Tokens: {} in ({} cached), {} out · Est. ${:.4}",
+            total_usage.input_tokens,
+            total_usage.cached_input_tokens,
+            total_usage.output_tokens,
+            total_usage.estimated_cost_usd
+        ));
+        return Ok(AutonomousMissionOutcome {
+            model_used,
+            architecture_summary: summary,
+            tasks: Vec::new(),
+            edited_files: Vec::new(),
+            swarm_results: Vec::new(),
+            verification_notes: notes,
+            diagnostics,
+            total_usage,
+            self_heal_attempts: 0,
+            web_citations_count,
+            mcp_tools_available,
+            plan_only: true,
+        });
+    }
+
     let repo_map = repo_index.build_repo_map_for_prompt(workspace_root, brief, 11_000);
 
-    // 1. Plan-First OR Parallel Worktree Swarm Decomposition
-    if plan_only || parallel_swarm {
+    // 2. Parallel Worktree Swarm Decomposition (when explicitly requested via Auto/Swarm mode)
+    if parallel_swarm {
         emit_trace(
             &trace_tx,
             "Orchestrator",
@@ -471,10 +662,13 @@ pub async fn run_autonomous_v3_mission_with_effort(
 Return STRICT JSON: {{ \"architecture_summary\": string, \"tasks\": [{{ \"title\": string, \"role\": string, \"worktree_branch\": string, \"owned_files\": string[], \"summary\": string }}], \"verification_notes\": string[] }}\n\
 CRITICAL: Assign strictly non-overlapping owned_files so parallel agents never conflict."
         );
-        let (parsed, usage, model_used) = call_provider_json(
-            route,
-            "You are Castforge Principal Orchestrator. Produce a concrete, non-overlapping parallel worktree DAG.",
-            &plan_prompt,
+        let (parsed, usage, model_used) = run_cancellable(
+            &control.cancel,
+            crate::engine::llm_router::call_provider_json(
+                route,
+                "You are Castforge Principal Orchestrator. Produce a concrete, non-overlapping parallel worktree DAG.",
+                &plan_prompt,
+            ),
         )
         .await?;
         total_usage.accumulate(&usage);
@@ -488,7 +682,6 @@ CRITICAL: Assign strictly non-overlapping owned_files so parallel agents never c
         let mut verification_notes: Vec<String> =
             serde_json::from_value(parsed["verification_notes"].clone()).unwrap_or_default();
 
-        // Enforce file lock invariant across parallel coding agents
         let lock_assignments: Vec<(String, Vec<String>)> = tasks
             .iter()
             .map(|t| (t.title.clone(), t.owned_files.clone()))
@@ -517,26 +710,7 @@ CRITICAL: Assign strictly non-overlapping owned_files so parallel agents never c
             Some(architecture_summary.clone()),
         );
 
-        if plan_only {
-            let diagnostics = run_workspace_diagnostics(workspace_root);
-            return Ok(AutonomousMissionOutcome {
-                model_used,
-                architecture_summary,
-                tasks,
-                edited_files: Vec::new(),
-                swarm_results: Vec::new(),
-                verification_notes,
-                diagnostics,
-                total_usage,
-                self_heal_attempts: 0,
-                web_citations_count,
-                mcp_tools_available,
-                plan_only: true,
-            });
-        }
-
-        // TRUE PARALLEL MULTI-WORKTREE TOKIO SWARM!
-        if parallel_swarm && !tasks.is_empty() && conflicts.is_empty() {
+        if !tasks.is_empty() && conflicts.is_empty() {
             let swarm_results = run_parallel_worktree_swarm(
                 workspace_root,
                 &expanded_brief,
@@ -545,6 +719,7 @@ CRITICAL: Assign strictly non-overlapping owned_files so parallel agents never c
                 effort,
                 &mcp_tools,
                 &trace_tx,
+                &control,
             )
             .await;
 
@@ -578,7 +753,7 @@ CRITICAL: Assign strictly non-overlapping owned_files so parallel agents never c
         }
     }
 
-    // 2. Single-Agent Deep Native Tool-Calling Loop (Surgical Patching + Hooks + Context Compaction + Self-Healing)
+    // 3. Single-Agent Deep Native Tool-Calling Loop (Surgical Patching + Interactive Ask + Context Compaction + Self-Healing)
     let (summary, edited_files, mut notes, diagnostics, agent_usage, heal_count, model_used) =
         run_native_tool_agent_loop(
             workspace_root,
@@ -591,6 +766,8 @@ CRITICAL: Assign strictly non-overlapping owned_files so parallel agents never c
             effort,
             &mcp_tools,
             &trace_tx,
+            false,
+            &control,
         )
         .await?;
     total_usage.accumulate(&agent_usage);
@@ -619,6 +796,7 @@ CRITICAL: Assign strictly non-overlapping owned_files so parallel agents never c
 }
 
 /// Spawns real isolated Git worktrees and runs up to 4 specialist coding agents CONCURRENTLY via `tokio::task::JoinSet`.
+#[allow(clippy::too_many_arguments)]
 async fn run_parallel_worktree_swarm(
     workspace_root: &Path,
     mission_brief: &str,
@@ -627,10 +805,14 @@ async fn run_parallel_worktree_swarm(
     effort: ReasoningEffort,
     mcp_tools: &[McpToolInfo],
     trace_tx: &mpsc::UnboundedSender<AgentTraceStep>,
+    control: &AgentExecutionControl,
 ) -> Vec<SwarmAgentResult> {
     let mut join_set: JoinSet<SwarmAgentResult> = JoinSet::new();
 
     for (idx, task) in tasks.iter().take(4).enumerate() {
+        if control.is_cancelled() {
+            break;
+        }
         let agent_name = format!("Swarm Agent {} ({})", idx + 1, task.role);
         let branch = if task.worktree_branch.trim().is_empty() {
             format!("wt/swarm-{}", idx + 1)
@@ -638,7 +820,6 @@ async fn run_parallel_worktree_swarm(
             task.worktree_branch.clone()
         };
 
-        // Try creating real isolated Git worktree; fallback cleanly to workspace_root if not a git repo
         let wt_info: Option<GitWorktreeInfo> = create_agent_worktree(
             workspace_root,
             &branch,
@@ -680,6 +861,7 @@ async fn run_parallel_worktree_swarm(
         let route_cloned = route.clone();
         let mcp_cloned = mcp_tools.to_vec();
         let tx_cloned = trace_tx.clone();
+        let ctrl_cloned = control.clone();
 
         join_set.spawn(async move {
             let local_index = LargeRepoIndex::build(&target_dir, None);
@@ -694,6 +876,8 @@ async fn run_parallel_worktree_swarm(
                 effort,
                 &mcp_cloned,
                 &tx_cloned,
+                false,
+                &ctrl_cloned,
             )
             .await
             {
@@ -710,7 +894,7 @@ async fn run_parallel_worktree_swarm(
                     agent_name,
                     worktree_branch: wt_branch_label,
                     worktree_path: target_dir.to_string_lossy().to_string(),
-                    summary: format!("Agent failed: {}", err),
+                    summary: format!("Agent stopped: {}", err),
                     edited_files: Vec::new(),
                     diagnostics: run_workspace_diagnostics(&target_dir),
                     usage: TokenUsage::default(),
@@ -740,6 +924,8 @@ async fn run_native_tool_agent_loop(
     effort: ReasoningEffort,
     mcp_tools: &[McpToolInfo],
     trace_tx: &mpsc::UnboundedSender<AgentTraceStep>,
+    read_only_plan: bool,
+    control: &AgentExecutionControl,
 ) -> Result<(
     String,
     Vec<AutonomousFileEdit>,
@@ -749,10 +935,17 @@ async fn run_native_tool_agent_loop(
     usize,
     String,
 )> {
-    let tools = build_native_tool_specs(mcp_tools);
+    let tools = if read_only_plan {
+        build_read_only_tool_specs(mcp_tools)
+    } else {
+        build_native_tool_specs(mcp_tools)
+    };
     let repo_map = repo_index.build_repo_map_for_prompt(workspace_root, brief, 9_000);
     let scope_rule = match owned_files_scope {
-        Some(list) => format!("\nSTRICT OWNERSHIP: You may ONLY modify these files: {:?}", list),
+        Some(list) => format!(
+            "\nSTRICT OWNERSHIP: You may ONLY modify these files: {:?}",
+            list
+        ),
         None => String::new(),
     };
 
@@ -783,35 +976,59 @@ async fn run_native_tool_agent_loop(
     };
 
     let max_turns = effort.max_turns();
-    let system_prompt = format!(
-        "You are {}, a Principal Systems Engineer inside Castforge v3 (100% Pure Rust Claude Code + Codex workbench).\n\
+    let system_prompt = if read_only_plan {
+        format!(
+            "You are {}, a Principal Software Architect inside Castforge v3.5 operating in STRICT READ-ONLY PLAN MODE.\n\
+{}\n\
+WORKFLOW:\n\
+1. Do NOT attempt to edit files or run mutating commands.\n\
+2. Use search_repo, grep_files, glob_files, list_dir, read_file_lines, git_ops, and run_diagnostics to inspect exact existing files and line numbers.\n\
+3. Use todo_write to outline the proposed milestones.\n\
+4. Respond with a crystal-clear Markdown architectural implementation plan citing exact file paths, symbol names, edits to make, edge cases, and test commands.{}{}",
+            agent_name,
+            effort.prompt_directive(),
+            scope_rule,
+            agents_contract
+        )
+    } else {
+        format!(
+            "You are {}, a Principal Systems Engineer inside Castforge v3.5 (100% Pure Rust Claude Code + Codex workbench).\n\
 {}\n\
 WORKFLOW:\n\
 1. Use search_repo / grep_files / read_file_lines to inspect exact code lines before editing.\n\
-2. Always prefer surgical edit_file (exact old_str -> new_str) or edit_lines instead of rewriting whole files.\n\
-3. After patching, call run_diagnostics and/or run_command to verify tests and compiler health.\n\
-4. When everything is clean and verified, respond with a concise plain-text engineering summary and NO tool calls.{}{}",
-        agent_name,
-        effort.prompt_directive(),
-        scope_rule,
-        agents_contract
-    );
+2. Use todo_write on multi-step tasks to track progress live.\n\
+3. Always prefer surgical edit_file (exact old_str -> new_str) or edit_lines instead of rewriting whole files.\n\
+4. After patching, call run_diagnostics and/or run_command to verify tests and compiler health.\n\
+5. When everything is clean and verified, respond with a clear Markdown engineering summary citing changed files and test results, with NO tool calls.{}{}",
+            agent_name,
+            effort.prompt_directive(),
+            scope_rule,
+            agents_contract
+        )
+    };
 
-    let mut conversation: Vec<serde_json::Value> = vec![serde_json::json!({
-        "role": "user",
-        "content": format!("TASK:\n{}\n\n{}", brief, repo_map)
-    })];
+    let mut conversation: Vec<ConversationTurn> = vec![ConversationTurn::UserText(format!(
+        "TASK:\n{}\n\n{}",
+        brief, repo_map
+    ))];
 
     let mut total_usage = TokenUsage::default();
     let mut edited_files: Vec<AutonomousFileEdit> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
-    let mut final_summary = String::from("Autonomous patching complete.");
+    let mut final_summary = if read_only_plan {
+        String::from("Read-only inspection complete.")
+    } else {
+        String::from("Autonomous patching complete.")
+    };
     let mut last_model_used = route.model_slug.clone();
 
     for turn in 1..=max_turns {
-        // Automatic Context Compaction when conversation grows long (saves tokens & prevents overflow)
+        if control.is_cancelled() {
+            bail!("Mission cancelled by user.");
+        }
+
         if conversation.len() >= COMPACT_TRIGGER_TURNS {
-            compact_conversation_history(&mut conversation);
+            compact_conversation_turns(&mut conversation);
             emit_trace(
                 trace_tx,
                 agent_name,
@@ -819,16 +1036,25 @@ WORKFLOW:\n\
                 turn,
                 "context_compact",
                 "done",
-                "Compacted earlier tool observations to preserve token budget".to_string(),
+                "Compacted earlier tool observations cleanly on turn boundary".to_string(),
                 None,
                 None,
             );
         }
 
-        let response =
-            call_provider_with_tools(route, &system_prompt, &conversation, &tools).await?;
+        let response = run_cancellable(
+            &control.cancel,
+            call_provider_with_tools(route, &system_prompt, &conversation, &tools),
+        )
+        .await?;
         total_usage.accumulate(&response.usage);
         last_model_used = response.model_used.clone();
+
+        if !response.text.trim().is_empty() {
+            if let Some(tx) = &control.assistant_text_tx {
+                let _ = tx.send(response.text.trim().to_string());
+            }
+        }
 
         if response.tool_calls.is_empty() {
             if !response.text.trim().is_empty() {
@@ -837,8 +1063,11 @@ WORKFLOW:\n\
             break;
         }
 
-        let mut observation_blocks = Vec::new();
+        let mut tool_results = Vec::with_capacity(response.tool_calls.len());
         for tc in &response.tool_calls {
+            if control.is_cancelled() {
+                bail!("Mission cancelled by user.");
+            }
             let obs = dispatch_native_tool(
                 workspace_root,
                 repo_index,
@@ -848,35 +1077,37 @@ WORKFLOW:\n\
                 &tc.name,
                 &tc.arguments,
                 owned_files_scope,
+                read_only_plan,
+                control,
                 &mut edited_files,
                 trace_tx,
             )
             .await;
-            observation_blocks.push(format!("[TOOL {} OUTPUT]\n{}", tc.name, obs));
+            tool_results.push(ToolResultEntry {
+                tool_call_id: tc.id.clone(),
+                tool_name: tc.name.clone(),
+                output: obs,
+            });
         }
 
-        let assistant_summary = if response.text.trim().is_empty() {
-            format!(
-                "Called tools: {}",
-                response
-                    .tool_calls
-                    .iter()
-                    .map(|c| c.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        } else {
-            response.text.clone()
-        };
+        conversation.push(ConversationTurn::AssistantTurn {
+            text: response.text.clone(),
+            tool_calls: response.tool_calls.clone(),
+        });
+        conversation.push(ConversationTurn::ToolResults(tool_results));
+    }
 
-        conversation.push(serde_json::json!({
-            "role": "assistant",
-            "content": assistant_summary
-        }));
-        conversation.push(serde_json::json!({
-            "role": "user",
-            "content": observation_blocks.join("\n\n")
-        }));
+    if read_only_plan {
+        let diagnostics = run_workspace_diagnostics(workspace_root);
+        return Ok((
+            final_summary,
+            edited_files,
+            notes,
+            diagnostics,
+            total_usage,
+            0,
+            last_model_used,
+        ));
     }
 
     // Automatic Self-Healing Compiler Verification Loop
@@ -889,13 +1120,20 @@ WORKFLOW:\n\
         worktree_branch.clone(),
         max_turns + 1,
         "run_diagnostics",
-        if diagnostics.error_count == 0 { "done" } else { "error" },
+        if diagnostics.error_count == 0 {
+            "done"
+        } else {
+            "error"
+        },
         diagnostics.raw_summary.clone(),
         diagnostics.diagnostics.first().map(|d| d.file.clone()),
         Some(format_diagnostics_for_prompt(&diagnostics)),
     );
 
     while diagnostics.error_count > 0 && heal_attempts < MAX_SELF_HEAL_RETRIES {
+        if control.is_cancelled() {
+            bail!("Mission cancelled by user.");
+        }
         heal_attempts += 1;
         emit_trace(
             trace_tx,
@@ -913,19 +1151,31 @@ WORKFLOW:\n\
         );
 
         let err_text = format_diagnostics_for_prompt(&diagnostics);
-        conversation.push(serde_json::json!({
-            "role": "user",
-            "content": format!(
-                "Real compiler check ({}) failed with {} error(s):\n{}\nUse read_file_lines + surgical edit_file to fix every error now.",
-                diagnostics.tool_used, diagnostics.error_count, err_text
-            )
-        }));
+        conversation.push(ConversationTurn::UserText(format!(
+            "Real compiler check ({}) failed with {} error(s):\n{}\nUse read_file_lines + surgical edit_file to fix every error now.",
+            diagnostics.tool_used, diagnostics.error_count, err_text
+        )));
 
-        match call_provider_with_tools(route, &system_prompt, &conversation, &tools).await {
+        match run_cancellable(
+            &control.cancel,
+            call_provider_with_tools(route, &system_prompt, &conversation, &tools),
+        )
+        .await
+        {
             Ok(resp) => {
                 total_usage.accumulate(&resp.usage);
+                if resp.tool_calls.is_empty() {
+                    if !resp.text.trim().is_empty() {
+                        final_summary = resp.text.trim().to_string();
+                    }
+                    break;
+                }
+                let mut tool_results = Vec::with_capacity(resp.tool_calls.len());
                 for tc in &resp.tool_calls {
-                    let _ = dispatch_native_tool(
+                    if control.is_cancelled() {
+                        bail!("Mission cancelled by user.");
+                    }
+                    let obs = dispatch_native_tool(
                         workspace_root,
                         repo_index,
                         agent_name,
@@ -934,11 +1184,23 @@ WORKFLOW:\n\
                         &tc.name,
                         &tc.arguments,
                         owned_files_scope,
+                        false,
+                        control,
                         &mut edited_files,
                         trace_tx,
                     )
                     .await;
+                    tool_results.push(ToolResultEntry {
+                        tool_call_id: tc.id.clone(),
+                        tool_name: tc.name.clone(),
+                        output: obs,
+                    });
                 }
+                conversation.push(ConversationTurn::AssistantTurn {
+                    text: resp.text,
+                    tool_calls: resp.tool_calls,
+                });
+                conversation.push(ConversationTurn::ToolResults(tool_results));
                 diagnostics = run_workspace_diagnostics(workspace_root);
                 notes.push(format!(
                     "Self-heal #{}: {}",
@@ -946,6 +1208,9 @@ WORKFLOW:\n\
                 ));
             }
             Err(e) => {
+                if control.is_cancelled() {
+                    return Err(e);
+                }
                 notes.push(format!("Self-heal #{} error: {}", heal_attempts, e));
                 break;
             }
@@ -954,6 +1219,9 @@ WORKFLOW:\n\
 
     // Run deterministic Stop lifecycle hooks with closed-loop self-healing recovery
     loop {
+        if control.is_cancelled() {
+            bail!("Mission cancelled by user.");
+        }
         let stop_results = run_stop_hooks(workspace_root);
         let mut failing_hooks = Vec::new();
         for stop_res in &stop_results {
@@ -963,7 +1231,11 @@ WORKFLOW:\n\
                 worktree_branch.clone(),
                 max_turns + 4,
                 "hook_stop",
-                if stop_res.exit_code == 0 { "done" } else { "error" },
+                if stop_res.exit_code == 0 {
+                    "done"
+                } else {
+                    "error"
+                },
                 format!(
                     "Stop hook '{}' (exit {})",
                     stop_res.rule_name, stop_res.exit_code
@@ -1007,19 +1279,28 @@ WORKFLOW:\n\
             Some(failing_hooks.join("\n")),
         );
 
-        conversation.push(serde_json::json!({
-            "role": "user",
-            "content": format!(
-                "STOP LIFECYCLE VERIFICATION GATE FAILED:\n{}\nFix the underlying code or test issue using edit_file / edit_lines so the Stop hook passes with exit code 0.",
-                failing_hooks.join("\n")
-            )
-        }));
+        conversation.push(ConversationTurn::UserText(format!(
+            "STOP LIFECYCLE VERIFICATION GATE FAILED:\n{}\nFix the underlying code or test issue using edit_file / edit_lines so the Stop hook passes with exit code 0.",
+            failing_hooks.join("\n")
+        )));
 
-        match call_provider_with_tools(route, &system_prompt, &conversation, &tools).await {
+        match run_cancellable(
+            &control.cancel,
+            call_provider_with_tools(route, &system_prompt, &conversation, &tools),
+        )
+        .await
+        {
             Ok(resp) => {
                 total_usage.accumulate(&resp.usage);
+                if resp.tool_calls.is_empty() {
+                    break;
+                }
+                let mut tool_results = Vec::with_capacity(resp.tool_calls.len());
                 for tc in &resp.tool_calls {
-                    let _ = dispatch_native_tool(
+                    if control.is_cancelled() {
+                        bail!("Mission cancelled by user.");
+                    }
+                    let obs = dispatch_native_tool(
                         workspace_root,
                         repo_index,
                         agent_name,
@@ -1028,14 +1309,29 @@ WORKFLOW:\n\
                         &tc.name,
                         &tc.arguments,
                         owned_files_scope,
+                        false,
+                        control,
                         &mut edited_files,
                         trace_tx,
                     )
                     .await;
+                    tool_results.push(ToolResultEntry {
+                        tool_call_id: tc.id.clone(),
+                        tool_name: tc.name.clone(),
+                        output: obs,
+                    });
                 }
+                conversation.push(ConversationTurn::AssistantTurn {
+                    text: resp.text,
+                    tool_calls: resp.tool_calls,
+                });
+                conversation.push(ConversationTurn::ToolResults(tool_results));
                 diagnostics = run_workspace_diagnostics(workspace_root);
             }
             Err(e) => {
+                if control.is_cancelled() {
+                    return Err(e);
+                }
                 notes.push(format!("Stop-hook self-heal error: {}", e));
                 break;
             }
@@ -1053,6 +1349,92 @@ WORKFLOW:\n\
     ))
 }
 
+async fn request_operator_approval(
+    control: &AgentExecutionControl,
+    trace_tx: &mpsc::UnboundedSender<AgentTraceStep>,
+    agent_name: &str,
+    worktree_branch: Option<String>,
+    turn: usize,
+    tool_name: &str,
+    allow_key: &str,
+    target: &str,
+    detail: &str,
+) -> std::result::Result<(), String> {
+    if let Ok(guard) = control.session_allowlist.lock() {
+        if guard.contains(allow_key) {
+            return Ok(());
+        }
+    }
+
+    let Some(tx) = &control.approval_tx else {
+        // Headless CLI / background workflow runner without an interactive approval channel
+        return Ok(());
+    };
+
+    emit_trace(
+        trace_tx,
+        agent_name,
+        worktree_branch.clone(),
+        turn,
+        tool_name,
+        "running",
+        format!("Awaiting operator approval for {} ({})", tool_name, target),
+        if target.is_empty() {
+            None
+        } else {
+            Some(target.to_string())
+        },
+        Some(detail.to_string()),
+    );
+
+    let (resp_tx, resp_rx) = oneshot::channel();
+    let req = PendingAgentApproval {
+        id: format!("apr-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+        agent_name: agent_name.to_string(),
+        tool_name: tool_name.to_string(),
+        target: target.to_string(),
+        detail: detail.to_string(),
+        responder: Some(resp_tx),
+    };
+
+    if tx.send(req).is_err() {
+        return Err("Approval channel closed before operator responded.".to_string());
+    }
+
+    tokio::select! {
+        res = resp_rx => {
+            match res {
+                Ok(ApprovalDecision::AllowOnce) => Ok(()),
+                Ok(ApprovalDecision::AllowAlways) => {
+                    if let Ok(mut guard) = control.session_allowlist.lock() {
+                        guard.insert(allow_key.to_string());
+                    }
+                    Ok(())
+                }
+                Ok(ApprovalDecision::Deny) | Err(_) => {
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        tool_name,
+                        "error",
+                        format!("Operator denied {} on '{}'", tool_name, target),
+                        None,
+                        None,
+                    );
+                    Err(format!("Operator denied {} on '{}'. Adjust your approach or ask for guidance.", tool_name, target))
+                }
+            }
+        }
+        _ = async {
+            while !control.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        } => Err("Mission cancelled while awaiting operator approval.".to_string()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_native_tool(
     workspace_root: &Path,
@@ -1063,10 +1445,24 @@ async fn dispatch_native_tool(
     tool_name: &str,
     args: &serde_json::Value,
     owned_files_scope: Option<&[String]>,
+    read_only_plan: bool,
+    control: &AgentExecutionControl,
     edited_files: &mut Vec<AutonomousFileEdit>,
     trace_tx: &mpsc::UnboundedSender<AgentTraceStep>,
 ) -> String {
-    let check_scope = |path: &str| -> Result<(), String> {
+    if read_only_plan
+        && matches!(
+            tool_name,
+            "edit_file" | "edit_lines" | "create_file" | "delete_file" | "run_command" | "mcp_call"
+        )
+    {
+        return format!(
+            "PLAN MODE ERROR: '{}' is disabled during Read-Only Plan Mode. Inspect files and produce your plan first.",
+            tool_name
+        );
+    }
+
+    let check_scope = |path: &str| -> std::result::Result<(), String> {
         if let Some(allowed) = owned_files_scope {
             let norm = path.replace('\\', "/");
             if !allowed.iter().any(|a| a.replace('\\', "/") == norm) {
@@ -1274,10 +1670,34 @@ async fn dispatch_native_tool(
             if let Err(lock_err) = check_scope(path) {
                 return format!("ERROR: {}", lock_err);
             }
+            let old_str = args["old_str"].as_str().unwrap_or("").to_string();
+            let new_str = args["new_str"].as_str().unwrap_or("").to_string();
+            if control.permission_mode == PermissionMode::Ask {
+                let preview = format!(
+                    "- {}\n+ {}",
+                    old_str.lines().take(5).collect::<Vec<_>>().join("\n- "),
+                    new_str.lines().take(5).collect::<Vec<_>>().join("\n+ ")
+                );
+                if let Err(deny_msg) = request_operator_approval(
+                    control,
+                    trace_tx,
+                    agent_name,
+                    worktree_branch.clone(),
+                    turn,
+                    "edit_file",
+                    "edit_file",
+                    path,
+                    &preview,
+                )
+                .await
+                {
+                    return format!("DENIED: {}", deny_msg);
+                }
+            }
             let req = SurgicalPatchRequest {
                 path: path.to_string(),
-                old_str: args["old_str"].as_str().unwrap_or("").to_string(),
-                new_str: args["new_str"].as_str().unwrap_or("").to_string(),
+                old_str,
+                new_str,
                 replace_all: args["replace_all"].as_bool().unwrap_or(false),
             };
             let note = args["change_note"].as_str().unwrap_or("Surgical patch");
@@ -1306,15 +1726,22 @@ async fn dispatch_native_tool(
                         Some(path.to_string()),
                         Some(outcome.diff_preview.clone()),
                     );
-                    edited_files.push(AutonomousFileEdit {
+                    let edit = AutonomousFileEdit {
                         path: path.to_string(),
                         content: outcome.updated_content,
                         change_note: note.to_string(),
                         agent_name: agent_name.to_string(),
-                    });
+                    };
+                    if let Some(tx) = &control.live_edit_tx {
+                        let _ = tx.send(edit.clone());
+                    }
+                    edited_files.push(edit);
                     format!(
                         "PATCH APPLIED (+{} -{}, {} hunk(s)):\n{}",
-                        outcome.added_lines, outcome.removed_lines, outcome.hunks_count, outcome.diff_preview
+                        outcome.added_lines,
+                        outcome.removed_lines,
+                        outcome.hunks_count,
+                        outcome.diff_preview
                     )
                 }
                 Err(err) => {
@@ -1341,6 +1768,33 @@ async fn dispatch_native_tool(
             let start = args["start_line"].as_u64().unwrap_or(1) as usize;
             let end = args["end_line"].as_u64().unwrap_or(start as u64) as usize;
             let replacement = args["replacement"].as_str().unwrap_or("");
+            if control.permission_mode == PermissionMode::Ask {
+                let preview = format!(
+                    "Replace lines {}-{}\n+ {}",
+                    start,
+                    end,
+                    replacement
+                        .lines()
+                        .take(6)
+                        .collect::<Vec<_>>()
+                        .join("\n+ ")
+                );
+                if let Err(deny_msg) = request_operator_approval(
+                    control,
+                    trace_tx,
+                    agent_name,
+                    worktree_branch.clone(),
+                    turn,
+                    "edit_lines",
+                    "edit_lines",
+                    path,
+                    &preview,
+                )
+                .await
+                {
+                    return format!("DENIED: {}", deny_msg);
+                }
+            }
             let note = args["change_note"].as_str().unwrap_or("Line range patch");
             match apply_line_range_edit(workspace_root, path, start, end, replacement) {
                 Ok(outcome) => {
@@ -1351,16 +1805,23 @@ async fn dispatch_native_tool(
                         turn,
                         "edit_lines",
                         "done",
-                        format!("Patched {} L{}-{} (+{} -{})", path, start, end, outcome.added_lines, outcome.removed_lines),
+                        format!(
+                            "Patched {} L{}-{} (+{} -{})",
+                            path, start, end, outcome.added_lines, outcome.removed_lines
+                        ),
                         Some(path.to_string()),
                         Some(outcome.diff_preview.clone()),
                     );
-                    edited_files.push(AutonomousFileEdit {
+                    let edit = AutonomousFileEdit {
                         path: path.to_string(),
                         content: outcome.updated_content,
                         change_note: note.to_string(),
                         agent_name: agent_name.to_string(),
-                    });
+                    };
+                    if let Some(tx) = &control.live_edit_tx {
+                        let _ = tx.send(edit.clone());
+                    }
+                    edited_files.push(edit);
                     format!("PATCH APPLIED:\n{}", outcome.diff_preview)
                 }
                 Err(err) => format!("ERROR: {}", err),
@@ -1373,6 +1834,29 @@ async fn dispatch_native_tool(
             }
             let content = args["content"].as_str().unwrap_or("");
             let note = args["change_note"].as_str().unwrap_or("Created file");
+            if control.permission_mode == PermissionMode::Ask {
+                let preview = format!(
+                    "Create {} ({} bytes)\n{}",
+                    path,
+                    content.len(),
+                    content.lines().take(6).collect::<Vec<_>>().join("\n")
+                );
+                if let Err(deny_msg) = request_operator_approval(
+                    control,
+                    trace_tx,
+                    agent_name,
+                    worktree_branch.clone(),
+                    turn,
+                    "create_file",
+                    "create_file",
+                    path,
+                    &preview,
+                )
+                .await
+                {
+                    return format!("DENIED: {}", deny_msg);
+                }
+            }
             match write_confined_file(workspace_root, path, content) {
                 Ok(_) => {
                     record_event(
@@ -1395,12 +1879,16 @@ async fn dispatch_native_tool(
                         Some(path.to_string()),
                         None,
                     );
-                    edited_files.push(AutonomousFileEdit {
+                    let edit = AutonomousFileEdit {
                         path: path.to_string(),
                         content: content.to_string(),
                         change_note: note.to_string(),
                         agent_name: agent_name.to_string(),
-                    });
+                    };
+                    if let Some(tx) = &control.live_edit_tx {
+                        let _ = tx.send(edit.clone());
+                    }
+                    edited_files.push(edit);
                     format!("CREATED {} ({} bytes)", path, content.len())
                 }
                 Err(err) => format!("ERROR: {}", err),
@@ -1417,6 +1905,23 @@ async fn dispatch_native_tool(
                     .to_string();
             }
             let reason = args["reason"].as_str().unwrap_or("Removed obsolete file");
+            if control.permission_mode == PermissionMode::Ask {
+                if let Err(deny_msg) = request_operator_approval(
+                    control,
+                    trace_tx,
+                    agent_name,
+                    worktree_branch.clone(),
+                    turn,
+                    "delete_file",
+                    "delete_file",
+                    path,
+                    &format!("Delete '{}' — reason: {}", path, reason),
+                )
+                .await
+                {
+                    return format!("DENIED: {}", deny_msg);
+                }
+            }
             match resolve_confined_path(workspace_root, path).and_then(|p| Ok(fs::remove_file(p)?)) {
                 Ok(_) => {
                     record_event(
@@ -1452,7 +1957,11 @@ async fn dispatch_native_tool(
                 worktree_branch,
                 turn,
                 "run_diagnostics",
-                if report.error_count == 0 { "done" } else { "error" },
+                if report.error_count == 0 {
+                    "done"
+                } else {
+                    "error"
+                },
                 report.raw_summary.clone(),
                 report.diagnostics.first().map(|d| d.file.clone()),
                 None,
@@ -1461,13 +1970,71 @@ async fn dispatch_native_tool(
         }
         "run_command" => {
             let cmd = args["command"].as_str().unwrap_or("");
-            let res = execute_workspace_command(workspace_root, cmd, ShellBackend::DirectTool, false);
+            let verdict = evaluate_command_policy(cmd);
+            let mut approved_override = false;
+            match &verdict {
+                PolicyVerdict::Deny { .. } => {}
+                PolicyVerdict::RequireApproval { operation, reason } => {
+                    if control.approval_tx.is_some() {
+                        match request_operator_approval(
+                            control,
+                            trace_tx,
+                            agent_name,
+                            worktree_branch.clone(),
+                            turn,
+                            "run_command",
+                            &format!("run_command:op:{}", operation),
+                            cmd,
+                            reason,
+                        )
+                        .await
+                        {
+                            Ok(()) => approved_override = true,
+                            Err(deny_msg) => return format!("DENIED: {}", deny_msg),
+                        }
+                    }
+                }
+                PolicyVerdict::Allow => {
+                    if control.permission_mode == PermissionMode::Ask
+                        && control.approval_tx.is_some()
+                    {
+                        let bin = cmd.split_whitespace().next().unwrap_or("cmd").to_lowercase();
+                        match request_operator_approval(
+                            control,
+                            trace_tx,
+                            agent_name,
+                            worktree_branch.clone(),
+                            turn,
+                            "run_command",
+                            &format!("run_command:bin:{}", bin),
+                            cmd,
+                            "Permission mode is set to 'Ask before edits & commands'.",
+                        )
+                        .await
+                        {
+                            Ok(()) => approved_override = true,
+                            Err(deny_msg) => return format!("DENIED: {}", deny_msg),
+                        }
+                    }
+                }
+            }
+
+            let res = execute_workspace_command(
+                workspace_root,
+                cmd,
+                ShellBackend::DirectTool,
+                approved_override,
+            );
             record_event(
                 workspace_root,
                 agent_name,
                 "RUN_COMMAND",
                 cmd,
-                if res.ok { RiskTier::ReadOnly } else { RiskTier::Blocked },
+                if res.ok {
+                    RiskTier::ReadOnly
+                } else {
+                    RiskTier::Blocked
+                },
                 if res.ok { "ok" } else { "denied_or_failed" },
                 &format!("exit {}", res.exit_code),
             );
@@ -1493,8 +2060,18 @@ async fn dispatch_native_tool(
             format!(
                 "EXIT {}\nSTDOUT:\n{}\nSTDERR:\n{}",
                 res.exit_code,
-                res.stdout.iter().take(80).cloned().collect::<Vec<_>>().join("\n"),
-                res.stderr.iter().take(40).cloned().collect::<Vec<_>>().join("\n")
+                res.stdout
+                    .iter()
+                    .take(80)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                res.stderr
+                    .iter()
+                    .take(40)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n")
             )
         }
         "git_ops" => {
@@ -1513,12 +2090,8 @@ async fn dispatch_native_tool(
                 "branches" => "git branch -a".to_string(),
                 _ => "git status --short".to_string(),
             };
-            let res = execute_workspace_command(
-                workspace_root,
-                &git_cmd,
-                ShellBackend::DirectTool,
-                false,
-            );
+            let res =
+                execute_workspace_command(workspace_root, &git_cmd, ShellBackend::DirectTool, false);
             emit_trace(
                 trace_tx,
                 agent_name,
@@ -1601,14 +2174,19 @@ async fn dispatch_native_tool(
             }
         }
         "todo_write" => {
+            let mut structured_todos = Vec::new();
             let items: Vec<String> = args["todos"]
                 .as_array()
                 .map(|arr| {
                     arr.iter()
                         .map(|item| {
-                            let status = item["status"].as_str().unwrap_or("pending");
-                            let task = item["task"].as_str().unwrap_or("");
-                            let badge = match status {
+                            let status = item["status"].as_str().unwrap_or("pending").to_string();
+                            let task = item["task"].as_str().unwrap_or("").to_string();
+                            structured_todos.push(AgentTodoItem {
+                                task: task.clone(),
+                                status: status.clone(),
+                            });
+                            let badge = match status.as_str() {
                                 "completed" | "done" => "[x]",
                                 "in_progress" => "[/]",
                                 _ => "[ ]",
@@ -1618,6 +2196,10 @@ async fn dispatch_native_tool(
                         .collect()
                 })
                 .unwrap_or_default();
+
+            if let Some(tx) = &control.todo_tx {
+                let _ = tx.send(structured_todos);
+            }
             emit_trace(
                 trace_tx,
                 agent_name,
@@ -1662,6 +2244,24 @@ async fn dispatch_native_tool(
             let server = args["server"].as_str().unwrap_or("");
             let tool = args["tool"].as_str().unwrap_or("");
             let tool_args = args["arguments"].clone();
+            if control.permission_mode == PermissionMode::Ask {
+                let detail = serde_json::to_string_pretty(&tool_args).unwrap_or_default();
+                if let Err(deny_msg) = request_operator_approval(
+                    control,
+                    trace_tx,
+                    agent_name,
+                    worktree_branch.clone(),
+                    turn,
+                    "mcp_call",
+                    &format!("mcp:{}", server),
+                    &format!("{}::{}", server, tool),
+                    &detail,
+                )
+                .await
+                {
+                    return format!("DENIED: {}", deny_msg);
+                }
+            }
             match invoke_workspace_mcp_tool(workspace_root, server, tool, tool_args).await {
                 Ok(out) => {
                     record_event(
@@ -1718,7 +2318,11 @@ async fn dispatch_native_tool(
                 None,
                 turn,
                 "hook_post_tool",
-                if post_res.exit_code == 0 { "done" } else { "error" },
+                if post_res.exit_code == 0 {
+                    "done"
+                } else {
+                    "error"
+                },
                 format!(
                     "PostToolUse '{}' (exit {})",
                     post_res.rule_name, post_res.exit_code
@@ -1742,29 +2346,55 @@ async fn dispatch_native_tool(
     tool_output
 }
 
-/// Compacts older middle turns into a single concise memory block so long 14+ turn missions never overflow context.
-pub fn compact_conversation_history(conversation: &mut Vec<serde_json::Value>) {
+/// Turn-boundary-safe context compaction: preserves `conversation[0]` and guarantees no
+/// `ConversationTurn::ToolResults` is ever orphaned from its preceding `AssistantTurn`.
+pub fn compact_conversation_turns(conversation: &mut Vec<ConversationTurn>) {
     if conversation.len() <= 5 {
         return;
     }
+    let mut split_idx = conversation.len().saturating_sub(4);
+    while split_idx > 1 && matches!(conversation[split_idx], ConversationTurn::ToolResults(_)) {
+        split_idx -= 1;
+    }
+    if split_idx <= 1 {
+        return;
+    }
+
     let first = conversation[0].clone();
-    let keep_tail = conversation.split_off(conversation.len() - 4);
+    let keep_tail = conversation.split_off(split_idx);
     let dropped_summary: String = conversation[1..]
         .iter()
-        .map(|m| {
-            let role = m["role"].as_str().unwrap_or("msg");
-            let snippet: String = m["content"].as_str().unwrap_or("").chars().take(180).collect();
-            format!("[{}] {}", role, snippet.replace('\n', " "))
+        .map(|turn| match turn {
+            ConversationTurn::UserText(txt) => {
+                let s: String = txt.chars().take(180).collect();
+                format!("[user] {}", s.replace('\n', " "))
+            }
+            ConversationTurn::AssistantTurn { text, tool_calls } => {
+                let names: Vec<&str> = tool_calls.iter().map(|c| c.name.as_str()).collect();
+                let snippet: String = text.chars().take(120).collect();
+                format!("[assistant tools={:?}] {}", names, snippet.replace('\n', " "))
+            }
+            ConversationTurn::ToolResults(entries) => {
+                let summary = entries
+                    .iter()
+                    .map(|e| {
+                        let s: String = e.output.chars().take(90).collect();
+                        format!("{}: {}", e.tool_name, s.replace('\n', " "))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                format!("[tool_results] {}", summary)
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");
 
     conversation.clear();
     conversation.push(first);
-    conversation.push(serde_json::json!({
-        "role": "user",
-        "content": format!("COMPACTED EARLIER TOOL MEMORY:\n{}", dropped_summary)
-    }));
+    conversation.push(ConversationTurn::UserText(format!(
+        "COMPACTED EARLIER TOOL MEMORY:\n{}",
+        dropped_summary
+    )));
     conversation.extend(keep_tail);
 }
 
@@ -1805,21 +2435,38 @@ pub fn apply_edits_preserving_baseline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::llm_router::NativeToolCall;
 
     #[test]
-    fn compacts_long_tool_conversations_preserving_initial_and_recent_turns() {
-        let mut conv: Vec<serde_json::Value> = (0..10)
-            .map(|i| serde_json::json!({ "role": "user", "content": format!("Turn {}", i) }))
-            .collect();
-        compact_conversation_history(&mut conv);
-        assert_eq!(conv.len(), 6);
-        assert_eq!(conv[0]["content"], "Turn 0");
-        assert!(conv[1]["content"].as_str().unwrap().contains("COMPACTED"));
-        assert_eq!(conv[5]["content"], "Turn 9");
+    fn compacts_long_tool_conversations_preserving_turn_boundaries() {
+        let mut conv: Vec<ConversationTurn> = vec![ConversationTurn::UserText("Initial".into())];
+        for i in 1..=5 {
+            let tid = format!("tc_{}", i);
+            conv.push(ConversationTurn::AssistantTurn {
+                text: format!("Step {}", i),
+                tool_calls: vec![NativeToolCall {
+                    id: tid.clone(),
+                    name: "read_file_lines".into(),
+                    arguments: serde_json::json!({"path": "a.rs"}),
+                    thought_signature: None,
+                }],
+            });
+            conv.push(ConversationTurn::ToolResults(vec![ToolResultEntry {
+                tool_call_id: tid,
+                tool_name: "read_file_lines".into(),
+                output: format!("line {}", i),
+            }]));
+        }
+
+        compact_conversation_turns(&mut conv);
+        assert!(matches!(&conv[0], ConversationTurn::UserText(t) if t == "Initial"));
+        assert!(matches!(&conv[1], ConversationTurn::UserText(t) if t.contains("COMPACTED")));
+        // First kept turn in tail must NEVER be an orphaned ToolResults!
+        assert!(!matches!(&conv[2], ConversationTurn::ToolResults(_)));
     }
 
     #[test]
-    fn exposes_all_sixteen_claude_code_and_codex_native_tools() {
+    fn exposes_all_sixteen_claude_code_and_codex_native_tools_and_read_only_subset() {
         let specs = build_native_tool_specs(&[]);
         assert_eq!(specs.len(), 16);
         let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
@@ -1831,5 +2478,15 @@ mod tests {
         assert!(names.contains(&"web_fetch"));
         assert!(names.contains(&"todo_write"));
         assert!(names.contains(&"spawn_subagent"));
+
+        let ro_specs = build_read_only_tool_specs(&[]);
+        let ro_names: Vec<&str> = ro_specs.iter().map(|s| s.name.as_str()).collect();
+        assert!(!ro_names.contains(&"edit_file"));
+        assert!(!ro_names.contains(&"edit_lines"));
+        assert!(!ro_names.contains(&"create_file"));
+        assert!(!ro_names.contains(&"delete_file"));
+        assert!(!ro_names.contains(&"run_command"));
+        assert!(ro_names.contains(&"read_file_lines"));
+        assert!(ro_names.contains(&"search_repo"));
     }
 }
