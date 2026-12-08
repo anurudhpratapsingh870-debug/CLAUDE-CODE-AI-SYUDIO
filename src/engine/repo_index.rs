@@ -5,8 +5,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-const MAX_INDEXED_REPO_FILES: usize = 50_000;
-const MAX_SINGLE_FILE_BYTES: u64 = 512 * 1024;
+const MAX_INDEXED_REPO_FILES: usize = 15_000;
+const MAX_SINGLE_FILE_BYTES: u64 = 192 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexedSymbol {
@@ -65,13 +65,21 @@ impl LargeRepoIndex {
         let Ok(canonical_root) = fs::canonicalize(workspace_root) else {
             return Self::default();
         };
+        let is_generic_lib =
+            crate::engine::workspace::is_generic_user_library_without_project(&canonical_root);
+        let max_depth = if is_generic_lib { 3 } else { 12 };
+        let max_files = if is_generic_lib {
+            400
+        } else {
+            MAX_INDEXED_REPO_FILES
+        };
 
         let walker = WalkBuilder::new(&canonical_root)
             .hidden(false)
             .git_ignore(true)
             .git_global(false)
             .git_exclude(true)
-            .max_depth(Some(14))
+            .max_depth(Some(max_depth))
             .filter_entry(|entry| {
                 let name = entry.file_name().to_string_lossy();
                 if entry.depth() > 0 && entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -87,7 +95,7 @@ impl LargeRepoIndex {
         let mut skipped_secret_files = 0usize;
 
         for result in walker {
-            if entries.len() >= MAX_INDEXED_REPO_FILES {
+            if entries.len() >= max_files {
                 break;
             }
             let Ok(dent) = result else {
@@ -111,7 +119,9 @@ impl LargeRepoIndex {
                 skipped_secret_files += 1;
                 continue;
             }
-            if crate::engine::workspace::is_likely_binary_extension(&rel) {
+            if crate::engine::workspace::is_likely_binary_extension(&rel)
+                || crate::engine::workspace::is_heavy_generated_or_lockfile(&rel)
+            {
                 continue;
             }
 
@@ -585,17 +595,19 @@ fn build_term_frequencies(
         }
     }
 
-    // Index up to 1,200 body tokens per file so 50,000-file repos stay sub-50MB RAM
+    // Cap unique vocabulary per file at 180 terms so 15,000-file repos stay under ~40MB RAM
     let mut body_tokens = 0usize;
     for raw in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
         if raw.len() < 2 || raw.len() > 64 {
             continue;
         }
         let low = raw.to_lowercase();
-        *freq.entry(low).or_insert(0) += 1;
-        total += 1;
+        if freq.len() < 180 || freq.contains_key(&low) {
+            *freq.entry(low).or_insert(0) += 1;
+            total += 1;
+        }
         body_tokens += 1;
-        if body_tokens >= 1200 {
+        if body_tokens >= 600 {
             break;
         }
     }

@@ -242,18 +242,29 @@ pub fn default_model_routes() -> Vec<ModelRoute> {
     ]
 }
 
+static SHARED_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+fn shared_http_client() -> reqwest::Client {
+    SHARED_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent("Castforge-Native-Rust/3.5")
+                .http1_only()
+                .connect_timeout(Duration::from_secs(15))
+                .pool_idle_timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(180))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
 /// Probes local offline inference servers (Ollama `/api/tags`, LM Studio `:1234/v1/models`,
 /// llama.cpp / vLLM `:8080/v1/models`) so offline users immediately see their installed models.
 pub async fn discover_local_models() -> Vec<ModelRoute> {
     let mut found = Vec::new();
-    let client = match reqwest::Client::builder()
-        .user_agent("Castforge-Native-Rust/3.5")
-        .timeout(Duration::from_millis(850))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return found,
-    };
+    let client = shared_http_client();
+    let probe_timeout = Duration::from_millis(850);
 
     let ollama_base = resolve_secret_for_http(ProviderId::OllamaUrl)
         .unwrap_or_else(|| "http://127.0.0.1:11434".to_string())
@@ -262,7 +273,7 @@ pub async fn discover_local_models() -> Vec<ModelRoute> {
 
     if ollama_base.ends_with("/v1") {
         let models_url = format!("{}/models", ollama_base);
-        if let Ok(resp) = client.get(&models_url).send().await {
+        if let Ok(resp) = client.get(&models_url).timeout(probe_timeout).send().await {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<serde_json::Value>().await {
                     let chat_ep = format!("{}/chat/completions", ollama_base);
@@ -272,7 +283,7 @@ pub async fn discover_local_models() -> Vec<ModelRoute> {
         }
     } else {
         let tags_url = format!("{}/api/tags", ollama_base);
-        if let Ok(resp) = client.get(&tags_url).send().await {
+        if let Ok(resp) = client.get(&tags_url).timeout(probe_timeout).send().await {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<serde_json::Value>().await {
                     found.extend(parse_ollama_tags_json(&val, &ollama_base));
@@ -286,7 +297,7 @@ pub async fn discover_local_models() -> Vec<ModelRoute> {
         ("llama.cpp / vLLM", "http://127.0.0.1:8080/v1"),
     ] {
         let url = format!("{}/models", base);
-        if let Ok(resp) = client.get(&url).send().await {
+        if let Ok(resp) = client.get(&url).timeout(probe_timeout).send().await {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<serde_json::Value>().await {
                     let chat_ep = format!("{}/chat/completions", base);
@@ -421,14 +432,8 @@ pub fn parse_cloud_models_json(
 /// so deprecated slugs never strand the user with HTTP 404/410 errors.
 pub async fn discover_live_cloud_models() -> Vec<ModelRoute> {
     let mut found = Vec::new();
-    let client = match reqwest::Client::builder()
-        .user_agent("Castforge-Native-Rust/3.5")
-        .timeout(Duration::from_secs(6))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return found,
-    };
+    let client = shared_http_client();
+    let req_timeout = Duration::from_secs(6);
 
     let targets = [
         (ProviderId::Nvidia, "https://integrate.api.nvidia.com/v1/models", 25usize),
@@ -440,7 +445,7 @@ pub async fn discover_live_cloud_models() -> Vec<ModelRoute> {
         let Some(key) = resolve_secret_for_http(prov) else {
             continue;
         };
-        if let Ok(resp) = client.get(url).bearer_auth(key).send().await {
+        if let Ok(resp) = client.get(url).timeout(req_timeout).bearer_auth(key).send().await {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<serde_json::Value>().await {
                     found.extend(parse_cloud_models_json(&val, prov, limit));
@@ -453,6 +458,7 @@ pub async fn discover_live_cloud_models() -> Vec<ModelRoute> {
     if let Some(key) = resolve_secret_for_http(ProviderId::Anthropic) {
         if let Ok(resp) = client
             .get("https://api.anthropic.com/v1/models")
+            .timeout(req_timeout)
             .header("x-api-key", key)
             .header("anthropic-version", "2023-06-01")
             .send()
@@ -470,6 +476,7 @@ pub async fn discover_live_cloud_models() -> Vec<ModelRoute> {
     if let Some(key) = resolve_secret_for_http(ProviderId::Gemini) {
         if let Ok(resp) = client
             .get("https://generativelanguage.googleapis.com/v1beta/models")
+            .timeout(req_timeout)
             .header("x-goog-api-key", key)
             .send()
             .await
@@ -1023,17 +1030,48 @@ fn serialize_openai_messages(
     messages
 }
 
-async fn drain_byte_lines<F>(resp: &mut reqwest::Response, mut on_line: F) -> Result<()>
+fn is_stream_eof_decode_error(err: &reqwest::Error) -> bool {
+    let msg = err.to_string().to_lowercase();
+    err.is_decode()
+        || err.is_body()
+        || msg.contains("error decoding response body")
+        || msg.contains("unexpected eof")
+        || msg.contains("incomplete")
+        || msg.contains("chunk")
+}
+
+async fn drain_byte_lines<F>(
+    resp: &mut reqwest::Response,
+    done_seen: &mut bool,
+    has_events: &mut bool,
+    mut on_line: F,
+) -> Result<()>
 where
     F: FnMut(&str),
 {
-    let mut buf: Vec<u8> = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        buf.extend_from_slice(&chunk);
-        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes);
-            on_line(line.trim_end_matches(['\r', '\n']));
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                buf.extend_from_slice(&chunk);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    on_line(line.trim_end_matches(['\r', '\n']));
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                if !buf.is_empty() {
+                    let line = String::from_utf8_lossy(&buf);
+                    on_line(line.trim_end_matches(['\r', '\n']));
+                    buf.clear();
+                }
+                if *done_seen || (*has_events && is_stream_eof_decode_error(&e)) {
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
         }
     }
     if !buf.is_empty() {
@@ -1111,10 +1149,8 @@ async fn call_gemini_native_tools_stream(
         body["tools"] = serde_json::json!([{ "functionDeclarations": decls }]);
     }
 
-    let client = reqwest::Client::builder()
-        .user_agent("Castforge-Native-Rust/3.5")
-        .timeout(Duration::from_secs(120))
-        .build()?;
+    let client = shared_http_client();
+    let req_timeout = Duration::from_secs(120);
 
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
@@ -1124,6 +1160,7 @@ async fn call_gemini_native_tools_stream(
     for attempt in 0..2 {
         match client
             .post(&url)
+            .timeout(req_timeout)
             .header("x-goog-api-key", &api_key)
             .json(&body)
             .send()
@@ -1159,18 +1196,25 @@ async fn call_gemini_native_tools_stream(
     let mut in_tok = 0u64;
     let mut cached_tok = 0u64;
     let mut out_tok = 0u64;
+    let mut done_seen = false;
+    let mut has_events = false;
 
-    drain_byte_lines(&mut resp, |line| {
+    let stream_res = drain_byte_lines(&mut resp, &mut done_seen, &mut has_events, |line| {
         let Some(data) = line.strip_prefix("data:") else {
             return;
         };
         let payload = data.trim();
-        if payload.is_empty() || payload == "[DONE]" {
+        if payload == "[DONE]" {
+            done_seen = true;
+            return;
+        }
+        if payload.is_empty() {
             return;
         }
         let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else {
             return;
         };
+        has_events = true;
         if let Some(parts) = json["candidates"][0]["content"]["parts"].as_array() {
             for (idx, part) in parts.iter().enumerate() {
                 if let Some(t) = part["text"].as_str() {
@@ -1217,7 +1261,83 @@ async fn call_gemini_native_tools_stream(
             }
         }
     })
-    .await?;
+    .await;
+
+    if let Err(stream_err) = stream_res {
+        if !text_out.is_empty() || !reasoning_out.is_empty() || !tool_calls.is_empty() {
+            return Ok(NativeTurnResponse {
+                text: text_out,
+                reasoning: reasoning_out,
+                tool_calls,
+                usage: TokenUsage {
+                    input_tokens: in_tok,
+                    cached_input_tokens: cached_tok,
+                    output_tokens: out_tok,
+                    estimated_cost_usd: estimate_cost_usd(model, in_tok, cached_tok, out_tok),
+                },
+                model_used: model.to_string(),
+            });
+        }
+        // Fallback to non-streaming `:generateContent` JSON endpoint
+        let non_stream_url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+            model
+        );
+        let fb_resp = client
+            .post(&non_stream_url)
+            .timeout(req_timeout)
+            .header("x-goog-api-key", &api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| stream_err)?;
+        if !fb_resp.status().is_success() {
+            let status = fb_resp.status();
+            let err_t = fb_resp.text().await.unwrap_or_default();
+            bail!("{}", classify_provider_error(status.as_u16(), "Gemini", model, &err_t));
+        }
+        let fb_bytes = fb_resp.bytes().await?;
+        let fb_json: serde_json::Value = serde_json::from_slice(&fb_bytes)?;
+        if let Some(parts) = fb_json["candidates"][0]["content"]["parts"].as_array() {
+            for (idx, part) in parts.iter().enumerate() {
+                if let Some(t) = part["text"].as_str() {
+                    if !t.is_empty() {
+                        if part["thought"].as_bool() == Some(true) {
+                            reasoning_out.push_str(t);
+                            if let Some(tx) = &stream_tx {
+                                let _ = tx.send(StreamDelta::Reasoning(t.to_string()));
+                            }
+                        } else {
+                            text_out.push_str(t);
+                            if let Some(tx) = &stream_tx {
+                                let _ = tx.send(StreamDelta::Text(t.to_string()));
+                            }
+                        }
+                    }
+                }
+                if let Some(fc) = part.get("functionCall") {
+                    if let Some(name) = fc["name"].as_str() {
+                        let thought_sig = part
+                            .get("thoughtSignature")
+                            .or_else(|| part.get("thought_signature"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        tool_calls.push(NativeToolCall {
+                            id: format!("gem-tc-{}-{}", idx, uuid::Uuid::new_v4().simple()),
+                            name: name.to_string(),
+                            arguments: fc["args"].clone(),
+                            thought_signature: thought_sig,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(um) = fb_json.get("usageMetadata") {
+            in_tok = um["promptTokenCount"].as_u64().unwrap_or(in_tok);
+            cached_tok = um["cachedContentTokenCount"].as_u64().unwrap_or(cached_tok);
+            out_tok = um["candidatesTokenCount"].as_u64().unwrap_or(out_tok);
+        }
+    }
 
     Ok(NativeTurnResponse {
         text: text_out,
@@ -1270,15 +1390,14 @@ async fn call_anthropic_native_tools_stream(
         body["tools"] = serde_json::Value::Array(claude_tools);
     }
 
-    let client = reqwest::Client::builder()
-        .user_agent("Castforge-Native-Rust/3.5")
-        .timeout(Duration::from_secs(120))
-        .build()?;
+    let client = shared_http_client();
+    let req_timeout = Duration::from_secs(120);
 
     let mut resp = None;
     for attempt in 0..2 {
         match client
             .post("https://api.anthropic.com/v1/messages")
+            .timeout(req_timeout)
             .header("x-api-key", &api_key)
             .header("anthropic-version", "2023-06-01")
             .header("anthropic-beta", "prompt-caching-2024-07-31")
@@ -1321,24 +1440,34 @@ async fn call_anthropic_native_tools_stream(
     let mut in_tok = 0u64;
     let mut cached_tok = 0u64;
     let mut out_tok = 0u64;
+    let mut done_seen = false;
+    let mut has_events = false;
 
-    drain_byte_lines(&mut resp, |line| {
+    let stream_res = drain_byte_lines(&mut resp, &mut done_seen, &mut has_events, |line| {
         let Some(data) = line.strip_prefix("data:") else {
             return;
         };
         let payload = data.trim();
-        if payload.is_empty() || payload == "[DONE]" {
+        if payload == "[DONE]" {
+            done_seen = true;
+            return;
+        }
+        if payload.is_empty() {
             return;
         }
         let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else {
             return;
         };
+        has_events = true;
         match json["type"].as_str() {
             Some("message_start") => {
                 if let Some(u) = json["message"].get("usage") {
                     in_tok = u["input_tokens"].as_u64().unwrap_or(in_tok);
                     cached_tok = u["cache_read_input_tokens"].as_u64().unwrap_or(cached_tok);
                 }
+            }
+            Some("message_stop") => {
+                done_seen = true;
             }
             Some("content_block_start") => {
                 let idx = json["index"].as_u64().unwrap_or(0) as usize;
@@ -1392,7 +1521,7 @@ async fn call_anthropic_native_tools_stream(
             _ => {}
         }
     })
-    .await?;
+    .await;
 
     let mut tool_calls = Vec::new();
     for (_idx, b) in tool_blocks {
@@ -1404,6 +1533,65 @@ async fn call_anthropic_native_tools_stream(
                 arguments: args,
                 thought_signature: None,
             });
+        }
+    }
+
+    if let Err(stream_err) = stream_res {
+        if text_out.is_empty() && reasoning_out.is_empty() && tool_calls.is_empty() {
+            body["stream"] = serde_json::Value::Bool(false);
+            let fb_resp = client
+                .post("https://api.anthropic.com/v1/messages")
+                .timeout(req_timeout)
+                .header("x-api-key", &api_key)
+                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-beta", "prompt-caching-2024-07-31")
+                .json(&body)
+                .send()
+                .await
+                .map_err(|_| stream_err)?;
+            if !fb_resp.status().is_success() {
+                let status = fb_resp.status();
+                let err_t = fb_resp.text().await.unwrap_or_default();
+                bail!("{}", classify_provider_error(status.as_u16(), "Anthropic", model, &err_t));
+            }
+            let fb_bytes = fb_resp.bytes().await?;
+            let fb_json: serde_json::Value = serde_json::from_slice(&fb_bytes)?;
+            if let Some(blocks) = fb_json["content"].as_array() {
+                for block in blocks {
+                    match block["type"].as_str() {
+                        Some("text") => {
+                            if let Some(t) = block["text"].as_str() {
+                                text_out.push_str(t);
+                                if let Some(tx) = &stream_tx {
+                                    let _ = tx.send(StreamDelta::Text(t.to_string()));
+                                }
+                            }
+                        }
+                        Some("thinking") => {
+                            if let Some(t) = block["thinking"].as_str() {
+                                reasoning_out.push_str(t);
+                                if let Some(tx) = &stream_tx {
+                                    let _ = tx.send(StreamDelta::Reasoning(t.to_string()));
+                                }
+                            }
+                        }
+                        Some("tool_use") => {
+                            if let Some(name) = block["name"].as_str() {
+                                tool_calls.push(NativeToolCall {
+                                    id: block["id"].as_str().unwrap_or("claude-tc").to_string(),
+                                    name: name.to_string(),
+                                    arguments: block["input"].clone(),
+                                    thought_signature: None,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            in_tok = fb_json["usage"]["input_tokens"].as_u64().unwrap_or(in_tok);
+            cached_tok = fb_json["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(cached_tok);
+            out_tok = fb_json["usage"]["output_tokens"].as_u64().unwrap_or(out_tok);
         }
     }
 
@@ -1464,10 +1652,8 @@ async fn call_openai_native_tools_stream(
         .collect();
 
     let messages = serialize_openai_messages(system, conversation);
-    let client = reqwest::Client::builder()
-        .user_agent("Castforge-Native-Rust/3.5")
-        .timeout(Duration::from_secs(120))
-        .build()?;
+    let client = shared_http_client();
+    let req_timeout = Duration::from_secs(120);
 
     let mut active_model = model.to_string();
     let mut include_stream_usage = !matches!(provider, ProviderId::OllamaUrl);
@@ -1488,7 +1674,7 @@ async fn call_openai_native_tools_stream(
             body["tool_choice"] = serde_json::Value::String("auto".to_string());
         }
 
-        let mut req = client.post(endpoint).json(&body);
+        let mut req = client.post(endpoint).timeout(req_timeout).json(&body);
         if !api_key.is_empty() && api_key != "local-none" {
             req = req.bearer_auth(&api_key);
         }
@@ -1537,6 +1723,7 @@ async fn call_openai_native_tools_stream(
             };
             let live_fallback = if let Ok(cat_resp) = client
                 .get(models_url)
+                .timeout(Duration::from_secs(8))
                 .bearer_auth(&api_key)
                 .send()
                 .await
@@ -1587,8 +1774,10 @@ async fn call_openai_native_tools_stream(
     let mut in_tok = 0u64;
     let mut cached_tok = 0u64;
     let mut out_tok = 0u64;
+    let mut done_seen = false;
+    let mut has_events = false;
 
-    drain_byte_lines(&mut resp, |line| {
+    let stream_res = drain_byte_lines(&mut resp, &mut done_seen, &mut has_events, |line| {
         let payload = if let Some(d) = line.strip_prefix("data:") {
             d.trim()
         } else if line.trim_start().starts_with('{') {
@@ -1597,12 +1786,17 @@ async fn call_openai_native_tools_stream(
         } else {
             return;
         };
-        if payload.is_empty() || payload == "[DONE]" {
+        if payload == "[DONE]" {
+            done_seen = true;
+            return;
+        }
+        if payload.is_empty() {
             return;
         }
         let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else {
             return;
         };
+        has_events = true;
 
         if let Some(u) = json.get("usage").filter(|v| v.is_object()) {
             in_tok = u["prompt_tokens"].as_u64().unwrap_or(in_tok);
@@ -1661,7 +1855,7 @@ async fn call_openai_native_tools_stream(
             }
         }
     })
-    .await?;
+    .await;
 
     filter.flush(&mut text_out, &mut reasoning_out, stream_tx.as_ref());
 
@@ -1680,6 +1874,83 @@ async fn call_openai_native_tools_stream(
                 arguments: args_val,
                 thought_signature: None,
             });
+        }
+    }
+
+    if let Err(stream_err) = stream_res {
+        if text_out.is_empty() && reasoning_out.is_empty() && tool_calls.is_empty() {
+            let mut fb_body = serde_json::json!({
+                "model": active_model,
+                "messages": messages,
+                "stream": false,
+            });
+            if !oa_tools.is_empty() {
+                fb_body["tools"] = serde_json::Value::Array(oa_tools);
+                fb_body["tool_choice"] = serde_json::Value::String("auto".to_string());
+            }
+            let mut fb_req = client.post(endpoint).timeout(req_timeout).json(&fb_body);
+            if !api_key.is_empty() && api_key != "local-none" {
+                fb_req = fb_req.bearer_auth(&api_key);
+            }
+            let fb_resp = fb_req.send().await.map_err(|_| stream_err)?;
+            if !fb_resp.status().is_success() {
+                let status = fb_resp.status();
+                let err_t = fb_resp.text().await.unwrap_or_default();
+                bail!(
+                    "{}",
+                    classify_provider_error(status.as_u16(), provider.display_name(), &active_model, &err_t)
+                );
+            }
+            let fb_bytes = fb_resp.bytes().await?;
+            let fb_json: serde_json::Value = serde_json::from_slice(&fb_bytes)?;
+            if let Some(u) = fb_json.get("usage").filter(|v| v.is_object()) {
+                in_tok = u["prompt_tokens"].as_u64().unwrap_or(in_tok);
+                cached_tok = u["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(cached_tok);
+                out_tok = u["completion_tokens"].as_u64().unwrap_or(out_tok);
+            }
+            let msg = &fb_json["choices"][0]["message"];
+            if let Some(r) = msg["reasoning_content"]
+                .as_str()
+                .or_else(|| msg["reasoning"].as_str())
+            {
+                if !r.is_empty() {
+                    reasoning_out.push_str(r);
+                    if let Some(tx) = &stream_tx {
+                        let _ = tx.send(StreamDelta::Reasoning(r.to_string()));
+                    }
+                }
+            }
+            if let Some(c) = msg["content"].as_str() {
+                if !c.is_empty() {
+                    let mut fb_filter = ThinkTagStreamFilter::default();
+                    fb_filter.push(c, &mut text_out, &mut reasoning_out, stream_tx.as_ref());
+                    fb_filter.flush(&mut text_out, &mut reasoning_out, stream_tx.as_ref());
+                }
+            }
+            if let Some(tc_arr) = msg["tool_calls"].as_array() {
+                for (idx, tc) in tc_arr.iter().enumerate() {
+                    if let Some(name) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
+                        let id = tc["id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("call_{}_{}", idx, uuid::Uuid::new_v4().simple()));
+                        let args_val = match &tc["function"]["arguments"] {
+                            serde_json::Value::String(s) => parse_tool_args_tolerant(s),
+                            obj if obj.is_object() => obj.clone(),
+                            _ => serde_json::json!({}),
+                        };
+                        tool_calls.push(NativeToolCall {
+                            id,
+                            name: name.to_string(),
+                            arguments: args_val,
+                            thought_signature: None,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1710,9 +1981,7 @@ async fn call_ollama_tools_stream(
         .or_else(|| resolve_secret_for_http(ProviderId::OllamaUrl))
         .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
     let url = format!("{}/api/chat", base.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()?;
+    let client = shared_http_client();
 
     let messages = serialize_openai_messages(system, conversation);
     let oa_tools: Vec<serde_json::Value> = tools
@@ -1738,7 +2007,12 @@ async fn call_ollama_tools_stream(
         body["tools"] = serde_json::Value::Array(oa_tools);
     }
 
-    let mut resp = client.post(url).json(&body).send().await?;
+    let mut resp = client
+        .post(url)
+        .timeout(Duration::from_secs(180))
+        .json(&body)
+        .send()
+        .await?;
     if !resp.status().is_success() {
         let status = resp.status();
         let err_txt = resp.text().await.unwrap_or_default();
@@ -1751,8 +2025,10 @@ async fn call_ollama_tools_stream(
     let mut tool_calls = Vec::new();
     let mut in_tok = 0u64;
     let mut out_tok = 0u64;
+    let mut done_seen = false;
+    let mut has_events = false;
 
-    drain_byte_lines(&mut resp, |line| {
+    drain_byte_lines(&mut resp, &mut done_seen, &mut has_events, |line| {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return;
@@ -1760,6 +2036,10 @@ async fn call_ollama_tools_stream(
         let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             return;
         };
+        has_events = true;
+        if json["done"].as_bool() == Some(true) {
+            done_seen = true;
+        }
         let msg = &json["message"];
         if let Some(thinking) = msg["thinking"].as_str() {
             if !thinking.is_empty() {
@@ -1818,10 +2098,8 @@ fn is_transient_json_status(code: u16) -> bool {
 async fn call_gemini_json(model: &str, system: &str, prompt: &str) -> Result<(String, TokenUsage)> {
     let api_key = resolve_secret_for_http(ProviderId::Gemini)
         .context("Google Gemini API key not found in Credential Vault.")?;
-    let client = reqwest::Client::builder()
-        .user_agent("Castforge-Native-Rust/3.5")
-        .timeout(Duration::from_secs(75))
-        .build()?;
+    let client = shared_http_client();
+    let req_timeout = Duration::from_secs(75);
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
         model
@@ -1836,6 +2114,7 @@ async fn call_gemini_json(model: &str, system: &str, prompt: &str) -> Result<(St
     for attempt in 0..3u8 {
         match client
             .post(&url)
+            .timeout(req_timeout)
             .header("x-goog-api-key", &api_key)
             .json(&body)
             .send()
@@ -1844,31 +2123,43 @@ async fn call_gemini_json(model: &str, system: &str, prompt: &str) -> Result<(St
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    let json: serde_json::Value = resp.json().await?;
-                    let in_tok = json["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(0);
-                    let out_tok = json["usageMetadata"]["candidatesTokenCount"].as_u64().unwrap_or(0);
-                    let text = json["candidates"][0]["content"]["parts"]
-                        .as_array()
-                        .and_then(|parts| {
-                            parts.iter().find_map(|p| {
-                                if p["thought"].as_bool() == Some(true) {
-                                    None
-                                } else {
-                                    p["text"].as_str()
-                                }
-                            })
-                        })
-                        .unwrap_or("{}")
-                        .to_string();
-                    return Ok((
-                        text,
-                        TokenUsage {
-                            input_tokens: in_tok,
-                            cached_input_tokens: 0,
-                            output_tokens: out_tok,
-                            estimated_cost_usd: estimate_cost_usd(model, in_tok, 0, out_tok),
-                        },
-                    ));
+                    match resp.bytes().await {
+                        Ok(bytes) => {
+                            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+                            let in_tok = json["usageMetadata"]["promptTokenCount"].as_u64().unwrap_or(0);
+                            let out_tok = json["usageMetadata"]["candidatesTokenCount"].as_u64().unwrap_or(0);
+                            let text = json["candidates"][0]["content"]["parts"]
+                                .as_array()
+                                .and_then(|parts| {
+                                    parts.iter().find_map(|p| {
+                                        if p["thought"].as_bool() == Some(true) {
+                                            None
+                                        } else {
+                                            p["text"].as_str()
+                                        }
+                                    })
+                                })
+                                .unwrap_or("{}")
+                                .to_string();
+                            return Ok((
+                                text,
+                                TokenUsage {
+                                    input_tokens: in_tok,
+                                    cached_input_tokens: 0,
+                                    output_tokens: out_tok,
+                                    estimated_cost_usd: estimate_cost_usd(model, in_tok, 0, out_tok),
+                                },
+                            ));
+                        }
+                        Err(e) => {
+                            last_err = e.to_string();
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                                continue;
+                            }
+                            return Err(e.into());
+                        }
+                    }
                 }
                 let code = status.as_u16();
                 let err_txt = resp.text().await.unwrap_or_default();
@@ -1900,10 +2191,8 @@ async fn call_anthropic_json(
 ) -> Result<(String, TokenUsage)> {
     let api_key = resolve_secret_for_http(ProviderId::Anthropic)
         .context("Anthropic API key not found in Credential Vault.")?;
-    let client = reqwest::Client::builder()
-        .user_agent("Castforge-Native-Rust/3.5")
-        .timeout(Duration::from_secs(75))
-        .build()?;
+    let client = shared_http_client();
+    let req_timeout = Duration::from_secs(75);
     let body = serde_json::json!({
         "model": model,
         "max_tokens": 8192,
@@ -1919,6 +2208,7 @@ async fn call_anthropic_json(
     for attempt in 0..3u8 {
         match client
             .post("https://api.anthropic.com/v1/messages")
+            .timeout(req_timeout)
             .header("x-api-key", &api_key)
             .header("anthropic-version", "2023-06-01")
             .header("anthropic-beta", "prompt-caching-2024-07-31")
@@ -1929,20 +2219,32 @@ async fn call_anthropic_json(
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    let json: serde_json::Value = resp.json().await?;
-                    let in_tok = json["usage"]["input_tokens"].as_u64().unwrap_or(0);
-                    let cached = json["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
-                    let out_tok = json["usage"]["output_tokens"].as_u64().unwrap_or(0);
-                    let text = json["content"][0]["text"].as_str().unwrap_or("{}").to_string();
-                    return Ok((
-                        text,
-                        TokenUsage {
-                            input_tokens: in_tok + cached,
-                            cached_input_tokens: cached,
-                            output_tokens: out_tok,
-                            estimated_cost_usd: estimate_cost_usd(model, in_tok + cached, cached, out_tok),
-                        },
-                    ));
+                    match resp.bytes().await {
+                        Ok(bytes) => {
+                            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+                            let in_tok = json["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                            let cached = json["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                            let out_tok = json["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                            let text = json["content"][0]["text"].as_str().unwrap_or("{}").to_string();
+                            return Ok((
+                                text,
+                                TokenUsage {
+                                    input_tokens: in_tok + cached,
+                                    cached_input_tokens: cached,
+                                    output_tokens: out_tok,
+                                    estimated_cost_usd: estimate_cost_usd(model, in_tok + cached, cached, out_tok),
+                                },
+                            ));
+                        }
+                        Err(e) => {
+                            last_err = e.to_string();
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                                continue;
+                            }
+                            return Err(e.into());
+                        }
+                    }
                 }
                 let code = status.as_u16();
                 let err_txt = resp.text().await.unwrap_or_default();
@@ -1986,10 +2288,8 @@ async fn call_openai_json(
         ProviderId::Nvidia => "https://integrate.api.nvidia.com/v1/chat/completions",
         _ => "https://api.openai.com/v1/chat/completions",
     };
-    let client = reqwest::Client::builder()
-        .user_agent("Castforge-Native-Rust/3.5")
-        .timeout(Duration::from_secs(75))
-        .build()?;
+    let client = shared_http_client();
+    let req_timeout = Duration::from_secs(75);
     let mut body = serde_json::json!({
         "model": model,
         "messages": [
@@ -2005,6 +2305,7 @@ async fn call_openai_json(
     for attempt in 0..3u8 {
         match client
             .post(endpoint)
+            .timeout(req_timeout)
             .bearer_auth(&api_key)
             .json(&body)
             .send()
@@ -2013,22 +2314,34 @@ async fn call_openai_json(
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {
-                    let json: serde_json::Value = resp.json().await?;
-                    let in_tok = json["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-                    let out_tok = json["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-                    let raw = json["choices"][0]["message"]["content"]
-                        .as_str()
-                        .unwrap_or("{}");
-                    let text = strip_think_tags(raw);
-                    return Ok((
-                        text,
-                        TokenUsage {
-                            input_tokens: in_tok,
-                            cached_input_tokens: 0,
-                            output_tokens: out_tok,
-                            estimated_cost_usd: estimate_cost_usd(model, in_tok, 0, out_tok),
-                        },
-                    ));
+                    match resp.bytes().await {
+                        Ok(bytes) => {
+                            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+                            let in_tok = json["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+                            let out_tok = json["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+                            let raw = json["choices"][0]["message"]["content"]
+                                .as_str()
+                                .unwrap_or("{}");
+                            let text = strip_think_tags(raw);
+                            return Ok((
+                                text,
+                                TokenUsage {
+                                    input_tokens: in_tok,
+                                    cached_input_tokens: 0,
+                                    output_tokens: out_tok,
+                                    estimated_cost_usd: estimate_cost_usd(model, in_tok, 0, out_tok),
+                                },
+                            ));
+                        }
+                        Err(e) => {
+                            last_err = e.to_string();
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                                continue;
+                            }
+                            return Err(e.into());
+                        }
+                    }
                 }
                 let code = status.as_u16();
                 let err_txt = resp.text().await.unwrap_or_default();
@@ -2061,15 +2374,14 @@ async fn call_ollama_json(model: &str, system: &str, prompt: &str) -> Result<(St
     let base = resolve_secret_for_http(ProviderId::OllamaUrl)
         .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
     let trimmed = base.trim().trim_end_matches('/');
+    let client = shared_http_client();
+    let req_timeout = Duration::from_secs(120);
     if trimmed.ends_with("/v1") || trimmed.ends_with("/v1/chat/completions") {
         let chat_url = if trimmed.ends_with("/chat/completions") {
             trimmed.to_string()
         } else {
             format!("{}/chat/completions", trimmed)
         };
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .build()?;
         let body = serde_json::json!({
             "model": model,
             "messages": [
@@ -2077,7 +2389,7 @@ async fn call_ollama_json(model: &str, system: &str, prompt: &str) -> Result<(St
                 { "role": "user", "content": prompt }
             ]
         });
-        let resp = client.post(chat_url).json(&body).send().await?;
+        let resp = client.post(chat_url).timeout(req_timeout).json(&body).send().await?;
         if !resp.status().is_success() {
             bail!(
                 "Local OpenAI-compat error ({}): {}",
@@ -2103,9 +2415,6 @@ async fn call_ollama_json(model: &str, system: &str, prompt: &str) -> Result<(St
     }
 
     let url = format!("{}/api/generate", trimmed);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()?;
     let body = serde_json::json!({
         "model": model,
         "system": system,
@@ -2113,7 +2422,7 @@ async fn call_ollama_json(model: &str, system: &str, prompt: &str) -> Result<(St
         "format": "json",
         "stream": false
     });
-    let resp = client.post(url).json(&body).send().await?;
+    let resp = client.post(url).timeout(req_timeout).json(&body).send().await?;
     if !resp.status().is_success() {
         bail!(
             "Local Ollama error ({}): {}",

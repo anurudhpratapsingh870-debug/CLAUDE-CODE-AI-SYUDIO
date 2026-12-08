@@ -336,6 +336,46 @@ fn configure_async_hidden_window(cmd: &mut AsyncCommand) {
     }
 }
 
+fn is_long_running_dev_server_cmd(raw: &str) -> bool {
+    let low = raw.trim().to_lowercase();
+    let has_dev = low.contains("npm run dev")
+        || low.contains("pnpm dev")
+        || low.contains("pnpm run dev")
+        || low.contains("yarn dev")
+        || low.contains("bun dev")
+        || low.contains("next dev")
+        || low.contains("vite")
+        || low.contains("http.server")
+        || low.contains("uvicorn")
+        || low.contains("cargo watch")
+        || low.ends_with(" &")
+        || low.ends_with('&');
+    // Do not misclassify `npx vite build` or `next build`
+    has_dev && !low.contains(" build") && !low.contains(" test")
+}
+
+async fn kill_process_tree(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        #[cfg(target_os = "windows")]
+        {
+            let mut killer = AsyncCommand::new("taskkill");
+            killer.args(["/F", "/T", "/PID", &pid.to_string()]);
+            killer.stdout(Stdio::null()).stderr(Stdio::null());
+            configure_async_hidden_window(&mut killer);
+            let _ = tokio::time::timeout(Duration::from_secs(2), killer.status()).await;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = pid;
+        }
+    }
+}
+
+fn should_use_windows_cmd_shell(raw_command: &str) -> bool {
+    let trim = raw_command.trim();
+    trim.contains("&&") || trim.contains("||") || trim.ends_with('&')
+}
+
 /// Executes an approved or policy-allowed command synchronously inside `workspace_root` using discrete argument arrays.
 /// Credential environment variables are scrubbed from child processes.
 pub fn execute_workspace_command(
@@ -388,9 +428,16 @@ pub fn execute_workspace_command(
         }
         ShellBackend::PowerShell => {
             if cfg!(target_os = "windows") {
-                let mut c = Command::new("powershell.exe");
-                c.args(["-NoProfile", "-NonInteractive", "-Command", raw_command]);
-                c
+                if should_use_windows_cmd_shell(raw_command) {
+                    let clean_cmd = raw_command.trim().trim_end_matches('&').trim();
+                    let mut c = Command::new("cmd.exe");
+                    c.args(["/C", clean_cmd]);
+                    c
+                } else {
+                    let mut c = Command::new("powershell.exe");
+                    c.args(["-NoProfile", "-NonInteractive", "-Command", raw_command]);
+                    c
+                }
             } else {
                 let mut c = Command::new("/bin/sh");
                 c.args(["-c", raw_command]);
@@ -492,6 +539,13 @@ pub async fn execute_workspace_command_async(
         };
     }
 
+    let is_dev_server = is_long_running_dev_server_cmd(raw_command);
+    let clean_cmd_owned = if cfg!(target_os = "windows") && should_use_windows_cmd_shell(raw_command) {
+        raw_command.trim().trim_end_matches('&').trim().to_string()
+    } else {
+        raw_command.to_string()
+    };
+
     let mut cmd = match backend {
         ShellBackend::DirectTool => {
             let mut c = AsyncCommand::new(&tokens[0]);
@@ -502,9 +556,15 @@ pub async fn execute_workspace_command_async(
         }
         ShellBackend::PowerShell => {
             if cfg!(target_os = "windows") {
-                let mut c = AsyncCommand::new("powershell.exe");
-                c.args(["-NoProfile", "-NonInteractive", "-Command", raw_command]);
-                c
+                if should_use_windows_cmd_shell(raw_command) {
+                    let mut c = AsyncCommand::new("cmd.exe");
+                    c.args(["/C", &clean_cmd_owned]);
+                    c
+                } else {
+                    let mut c = AsyncCommand::new("powershell.exe");
+                    c.args(["-NoProfile", "-NonInteractive", "-Command", &clean_cmd_owned]);
+                    c
+                }
             } else {
                 let mut c = AsyncCommand::new("/bin/sh");
                 c.args(["-c", raw_command]);
@@ -549,10 +609,11 @@ pub async fn execute_workspace_command_async(
             };
         }
     };
+    let child_pid = child.id();
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_task = tokio::spawn(async move {
+    let mut out_task = tokio::spawn(async move {
         let mut lines = Vec::new();
         if let Some(s) = stdout_pipe {
             let mut reader = BufReader::new(s).lines();
@@ -564,7 +625,7 @@ pub async fn execute_workspace_command_async(
         }
         lines
     });
-    let err_task = tokio::spawn(async move {
+    let mut err_task = tokio::spawn(async move {
         let mut lines = Vec::new();
         if let Some(s) = stderr_pipe {
             let mut reader = BufReader::new(s).lines();
@@ -577,10 +638,16 @@ pub async fn execute_workspace_command_async(
         lines
     });
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(5));
+    let effective_timeout = if is_dev_server {
+        timeout_secs.min(6).max(3)
+    } else {
+        timeout_secs.max(5)
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(effective_timeout);
     let mut killed_reason: Option<String> = None;
     let status = loop {
         if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            kill_process_tree(child_pid).await;
             let _ = child.kill().await;
             killed_reason = Some("Command terminated because mission was cancelled.".to_string());
             break None;
@@ -590,16 +657,34 @@ pub async fn execute_workspace_command_async(
                 break res.ok();
             }
             _ = tokio::time::sleep_until(deadline) => {
+                kill_process_tree(child_pid).await;
                 let _ = child.kill().await;
-                killed_reason = Some(format!("Command timed out after {}s and was terminated.", timeout_secs.max(5)));
+                if is_dev_server {
+                    killed_reason = Some("Bounded 6s dev-server boot probe completed (foreground dev servers do not exit automatically; use `npm run build` / `tsc --noEmit` or write preview HTML instead).".to_string());
+                } else {
+                    killed_reason = Some(format!("Command timed out after {}s and process tree was terminated.", effective_timeout));
+                }
                 break None;
             }
             _ = tokio::time::sleep(Duration::from_millis(120)) => {}
         }
     };
 
-    let stdout = out_task.await.unwrap_or_default();
-    let mut stderr = err_task.await.unwrap_or_default();
+    // Never block indefinitely waiting for orphaned descendant pipes on Windows
+    let stdout = match tokio::time::timeout(Duration::from_millis(800), &mut out_task).await {
+        Ok(Ok(lines)) => lines,
+        _ => {
+            out_task.abort();
+            Vec::new()
+        }
+    };
+    let mut stderr = match tokio::time::timeout(Duration::from_millis(800), &mut err_task).await {
+        Ok(Ok(lines)) => lines,
+        _ => {
+            err_task.abort();
+            Vec::new()
+        }
+    };
     if let Some(msg) = killed_reason {
         stderr.push(msg);
         return CommandExecResult {

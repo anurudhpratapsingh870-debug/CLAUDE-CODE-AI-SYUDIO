@@ -1,4 +1,7 @@
 use crate::engine::audit::TokenUsage;
+use crate::engine::autonomous_agent::{
+    run_autonomous_v3_mission_with_control, AgentExecutionControl, AgentTraceStep,
+};
 use crate::engine::checkpoints::{create_checkpoint, load_checkpoints, CheckpointTrigger};
 use crate::engine::credentials::{
     inspect_encrypted_vault_summary, resolve_secret_for_http, save_secrets_to_encrypted_git_vault,
@@ -7,14 +10,13 @@ use crate::engine::credentials::{
 use crate::engine::git_worktree::{
     create_agent_worktree, current_branch, list_worktrees, merge_agent_worktree,
 };
-use crate::engine::llm_router::{
-    call_provider_with_tools, default_model_routes, discover_local_models, ConversationTurn,
-};
+use crate::engine::llm_router::{default_model_routes, discover_local_models};
 use crate::engine::reliability_guard::{
     export_redacted_diagnostic_bundle, inspect_command_deep, is_workspace_trusted,
     run_prelaunch_reliability_suite, trust_workspace, DeepCommandVerdict,
 };
 use crate::engine::repo_index::LargeRepoIndex;
+use crate::engine::sessions::{PermissionMode, ReasoningEffort};
 use crate::engine::workspace::{
     load_app_preferences, load_workspace_from_disk, pick_local_folder, push_recent_workspace,
     save_app_preferences, write_confined_file,
@@ -27,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 
 // Embed all web-preview studio assets directly into the Rust binary so `cargo run --release`
@@ -40,9 +42,17 @@ const EMBEDDED_LOGIC_MJS: &str = include_str!("../../web-preview/logic.mjs");
 const EMBEDDED_ICONS_JS: &str = include_str!("../../web-preview/icons.js");
 const EMBEDDED_TAURI_BRIDGE_JS: &str = include_str!("../../web-preview/tauri-bridge.js");
 
+pub struct CachedRepoSnapshot {
+    pub root: PathBuf,
+    pub index: Arc<LargeRepoIndex>,
+    pub files: Vec<DesktopFileDto>,
+    pub built_at: Instant,
+}
+
 pub struct EmbeddedDesktopState {
     pub workspace_root: Mutex<Option<PathBuf>>,
     pub failed_pin_attempts: Mutex<u32>,
+    pub cached_repo: Mutex<Option<CachedRepoSnapshot>>,
     pub tokio_handle: Handle,
     pub last_activity_ms: Arc<AtomicU64>,
 }
@@ -54,12 +64,12 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Serialize)]
-struct DesktopFileDto {
-    path: String,
-    content: String,
+#[derive(Clone, Serialize)]
+pub struct DesktopFileDto {
+    pub path: String,
+    pub content: String,
     #[serde(rename = "originalContent")]
-    original_content: String,
+    pub original_content: String,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +131,7 @@ pub fn spawn_embedded_engine_server(
     let state = Arc::new(EmbeddedDesktopState {
         workspace_root: Mutex::new(initial_workspace),
         failed_pin_attempts: Mutex::new(0),
+        cached_repo: Mutex::new(None),
         tokio_handle,
         last_activity_ms: Arc::clone(&last_activity_ms),
     });
@@ -225,6 +236,9 @@ fn handle_http_connection(
             let _ = save_app_preferences(&prefs);
             if let Ok(mut guard) = state.workspace_root.lock() {
                 *guard = Some(dir);
+            }
+            if let Ok(mut cache) = state.cached_repo.lock() {
+                *cache = None;
             }
             let payload = build_desktop_state_json(&state, true);
             return write_json(&mut stream, 200, &payload);
@@ -417,6 +431,9 @@ fn handle_http_connection(
             let root = active_workspace_or_cwd(&state);
             match write_confined_file(&root, &req.path, &req.content) {
                 Ok(_) => {
+                    if let Ok(mut cache) = state.cached_repo.lock() {
+                        *cache = None;
+                    }
                     return write_json(
                         &mut stream,
                         200,
@@ -455,6 +472,9 @@ fn handle_http_connection(
                 }
                 match merge_agent_worktree(&root, &req.branch) {
                     Ok(msg) => {
+                        if let Ok(mut cache) = state.cached_repo.lock() {
+                            *cache = None;
+                        }
                         return write_json(&mut stream, 200, &json!({ "ok": true, "message": msg }))
                     }
                     Err(e) => {
@@ -606,6 +626,52 @@ fn build_worktrees_dto(root: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn get_or_build_cached_repo(
+    state: &EmbeddedDesktopState,
+    root: &Path,
+    force_refresh: bool,
+) -> (Arc<LargeRepoIndex>, Vec<DesktopFileDto>) {
+    if !force_refresh {
+        if let Ok(guard) = state.cached_repo.lock() {
+            if let Some(snap) = guard.as_ref() {
+                if snap.root == root && snap.built_at.elapsed().as_secs() < 30 {
+                    return (Arc::clone(&snap.index), snap.files.clone());
+                }
+            }
+        }
+    }
+
+    let prev_index = state
+        .cached_repo
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|s| s.root == root).map(|s| Arc::clone(&s.index)));
+
+    let files_raw = load_workspace_from_disk(root).unwrap_or_default();
+    let files_dto: Vec<DesktopFileDto> = files_raw
+        .into_iter()
+        .take(120)
+        .map(|f| DesktopFileDto {
+            path: f.relative_path.replace('\\', "/"),
+            content: f.content,
+            original_content: f.original_content,
+        })
+        .collect();
+
+    let index = Arc::new(LargeRepoIndex::build(root, prev_index.as_deref()));
+
+    if let Ok(mut guard) = state.cached_repo.lock() {
+        *guard = Some(CachedRepoSnapshot {
+            root: root.to_path_buf(),
+            index: Arc::clone(&index),
+            files: files_dto.clone(),
+            built_at: Instant::now(),
+        });
+    }
+
+    (index, files_dto)
+}
+
 fn build_desktop_state_json(state: &EmbeddedDesktopState, picked: bool) -> Value {
     let root = active_workspace_or_cwd(state);
     let ws_name = root
@@ -614,8 +680,7 @@ fn build_desktop_state_json(state: &EmbeddedDesktopState, picked: bool) -> Value
         .unwrap_or_else(|| "workspace".to_string());
     let branch = current_branch(&root);
     let trusted = is_workspace_trusted(&root);
-    let files_raw = load_workspace_from_disk(&root).unwrap_or_default();
-    let index = LargeRepoIndex::build(&root, None);
+    let (index, files_dto) = get_or_build_cached_repo(state, &root, picked);
     let worktrees = build_worktrees_dto(&root);
     let checkpoints: Vec<Value> = load_checkpoints(&root)
         .into_iter()
@@ -626,16 +691,6 @@ fn build_desktop_state_json(state: &EmbeddedDesktopState, picked: bool) -> Value
                 "time": cp.created_at,
                 "files": cp.file_count,
             })
-        })
-        .collect();
-
-    let files_dto: Vec<DesktopFileDto> = files_raw
-        .iter()
-        .take(120)
-        .map(|f| DesktopFileDto {
-            path: f.relative_path.replace('\\', "/"),
-            content: f.content.clone(),
-            original_content: f.original_content.clone(),
         })
         .collect();
 
@@ -715,10 +770,28 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
         .filter(|b| !b.trim().is_empty())
         .unwrap_or_else(|| current_branch(&root));
     let mut routes = default_model_routes();
-    let local_routes = state.tokio_handle.block_on(discover_local_models());
-    routes.extend(local_routes);
 
-    // Pick requested route or first route that has credentials / local endpoint
+    let requested_local = req
+        .model_id
+        .as_deref()
+        .map(|m| {
+            let low = m.to_lowercase();
+            low.contains("ollama") || low.contains("local") || low.contains("lmstudio")
+        })
+        .unwrap_or(false);
+
+    // Avoid blocking 2.5s on local port discovery unless a local route is explicitly requested or no cloud key exists
+    let any_cloud_key = routes.iter().any(|r| {
+        r.provider != ProviderId::OllamaUrl
+            && resolve_secret_for_http(r.provider)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+    });
+    if requested_local || !any_cloud_key {
+        let local_routes = state.tokio_handle.block_on(discover_local_models());
+        routes.extend(local_routes);
+    }
+
     let chosen_route = req
         .model_id
         .as_ref()
@@ -729,16 +802,16 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
                 .cloned()
         })
         .or_else(|| {
-            routes
-                .iter()
-                .find(|r| {
-                    r.provider == ProviderId::OllamaUrl
-                        || resolve_secret_for_http(r.provider)
-                            .map(|s| !s.trim().is_empty())
-                            .unwrap_or(false)
-                })
-                .cloned()
-        });
+            routes.iter().find(|r| {
+                r.provider != ProviderId::OllamaUrl
+                    && resolve_secret_for_http(r.provider)
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+            }).cloned()
+        })
+        .or_else(|| routes.into_iter().next());
+
+    let (cached_index, _) = get_or_build_cached_repo(state, &root, false);
 
     if let Some(route) = chosen_route {
         let has_cred = route.provider == ProviderId::OllamaUrl
@@ -746,41 +819,91 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
         if has_cred {
-            let mode_label = req.mode.as_deref().unwrap_or("Local");
-            let effort_label = req.effort.as_deref().unwrap_or("Medium");
-            let sys_prompt = format!(
-                "You are Castforge Autonomous Coding Agent operating on workspace '{}' (branch '{}', mode '{}', effort '{}'). Provide concise, senior-engineer answers and surgical code solutions.",
-                clean_display_path(&root),
-                branch,
-                mode_label,
-                effort_label
-            );
-            let conversation = [ConversationTurn::UserText(req.prompt.clone())];
-            let res = state.tokio_handle.block_on(call_provider_with_tools(
+            let effort = match req.effort.as_deref().unwrap_or("Medium") {
+                "Low" => ReasoningEffort::Low,
+                "High" => ReasoningEffort::High,
+                "ExtraHigh" => ReasoningEffort::ExtraHigh,
+                _ => ReasoningEffort::Medium,
+            };
+            let plan_only = matches!(req.mode.as_deref(), Some("Plan"));
+            let mut control = AgentExecutionControl::default();
+            control.permission_mode = if plan_only {
+                PermissionMode::Plan
+            } else {
+                PermissionMode::Auto
+            };
+            let (trace_tx, mut trace_rx) = tokio::sync::mpsc::unbounded_channel::<AgentTraceStep>();
+            let res = state.tokio_handle.block_on(run_autonomous_v3_mission_with_control(
+                &root,
+                &cached_index,
+                &req.prompt,
                 &route,
-                &sys_prompt,
-                &conversation,
-                &[],
+                effort,
+                false,
+                plan_only,
+                false,
+                trace_tx,
+                control,
             ));
-            if let Ok(resp) = res {
-                return json!({
-                    "ok": true,
-                    "live": true,
-                    "prose": resp.text,
-                    "model": resp.model_used,
-                    "meta": format!("{} / {} tok · ${:.4} · Live Rust Engine", resp.usage.input_tokens, resp.usage.output_tokens, resp.usage.estimated_cost_usd),
-                    "traces": [
-                        { "verb": "Indexed", "arg": clean_display_path(&root), "detail": "BM25 symbol & workspace context loaded in Rust." },
-                        { "verb": "Streamed", "arg": route.model_slug, "detail": format!("Completed via {}", route.provider.display_name()) }
-                    ]
-                });
+
+            let mut captured_traces: Vec<Value> = Vec::new();
+            while let Ok(step) = trace_rx.try_recv() {
+                if step.status == "running" {
+                    continue;
+                }
+                captured_traces.push(json!({
+                    "verb": step.tool.to_uppercase(),
+                    "arg": step.file_path.unwrap_or_else(|| step.summary.clone()),
+                    "detail": step.summary,
+                }));
+            }
+
+            match res {
+                Ok(outcome) => {
+                    if !outcome.edited_files.is_empty() {
+                        if let Ok(mut cache) = state.cached_repo.lock() {
+                            *cache = None;
+                        }
+                    }
+                    if captured_traces.is_empty() {
+                        captured_traces.push(json!({
+                            "verb": "Streamed",
+                            "arg": outcome.model_used,
+                            "detail": format!("Completed via {}", route.provider.display_name()),
+                        }));
+                    }
+                    return json!({
+                        "ok": true,
+                        "live": true,
+                        "prose": outcome.architecture_summary,
+                        "model": outcome.model_used,
+                        "editedFiles": outcome.edited_files.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
+                        "meta": format!(
+                            "{} / {} tok · ${:.4} · {} edit(s)",
+                            outcome.total_usage.input_tokens,
+                            outcome.total_usage.output_tokens,
+                            outcome.total_usage.estimated_cost_usd,
+                            outcome.edited_files.len()
+                        ),
+                        "traces": captured_traces,
+                    });
+                }
+                Err(err) => {
+                    return json!({
+                        "ok": true,
+                        "live": true,
+                        "prose": format!("Agent stopped: {}", err),
+                        "model": route.model_slug,
+                        "meta": format!("Error via {}", route.provider.display_name()),
+                        "traces": captured_traces,
+                    });
+                }
             }
         }
     }
 
     // Offline / zero-key deterministic fallback so the UI always responds cleanly
-    let index = LargeRepoIndex::build(&root, None);
-    let top_hits = index.query_bm25(&req.prompt, 3);
+    let top_hits = cached_index.query_bm25(&req.prompt, 3);
     let matched_files: Vec<String> = top_hits.into_iter().map(|h| h.relative_path).collect();
     json!({
         "ok": true,
@@ -789,13 +912,13 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
             "Analyzed **`{}`** on branch `{}` across **{} indexed files** ({}ms BM25 scan). Configure an API key in **Customize -> Models & Vault** or start **Ollama / LM Studio** locally for live LLM token streaming.",
             req.prompt,
             branch,
-            index.files.len(),
-            index.index_duration_ms
+            cached_index.files.len(),
+            cached_index.index_duration_ms
         ),
         "model": req.model_id.clone().unwrap_or_else(|| "Castforge Local Engine".to_string()),
-        "meta": format!("{} files indexed · {}ms BM25 · Local Rust Engine", index.files.len(), index.index_duration_ms),
+        "meta": format!("{} files indexed · {}ms BM25 · Local Rust Engine", cached_index.files.len(), cached_index.index_duration_ms),
         "traces": [
-            { "verb": "Scanned", "arg": format!("{} workspace files", index.files.len()), "detail": format!("BM25 index completed in {}ms.", index.index_duration_ms) },
+            { "verb": "Scanned", "arg": format!("{} workspace files", cached_index.files.len()), "detail": format!("BM25 index completed in {}ms.", cached_index.index_duration_ms) },
             { "verb": "Matched", "arg": if matched_files.is_empty() { "workspace root".to_string() } else { matched_files.join(", ") }, "detail": "Ranked top relevant files via Rust BM25." }
         ]
     })

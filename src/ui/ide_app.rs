@@ -7076,13 +7076,19 @@ impl eframe::App for CastforgeNativeApp {
             || self.is_scanning_local
             || self.is_scanning_cloud
         {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(160));
         } else if self.drawer_open && self.drawer_tab == DrawerTab::Terminal {
-            ctx.request_repaint_after(Duration::from_millis(300));
+            ctx.request_repaint_after(Duration::from_millis(350));
         } else if self.pin_lockout_until.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
-        } else if self.live_daemon_enabled && self.workspace_root.is_some() {
-            ctx.request_repaint_after(Duration::from_secs(5));
+        } else if self.live_daemon_enabled
+            && self.workspace_root.is_some()
+            && self
+                .workflows
+                .iter()
+                .any(|w| w.enabled && !matches!(w.trigger, WorkflowTriggerKind::Manual))
+        {
+            ctx.request_repaint_after(Duration::from_secs(15));
         }
     }
 }

@@ -31,6 +31,15 @@ pub const IGNORED_DIRS: &[&str] = &[
     ".vs",
     "vendor",
     ".gradle",
+    ".turbo",
+    ".vercel",
+    ".svelte-kit",
+    ".nuxt",
+    ".output",
+    "coverage",
+    "__snapshots__",
+    "Pods",
+    ".expo",
 ];
 
 pub fn is_likely_binary_extension(rel_or_name: &str) -> bool {
@@ -45,8 +54,20 @@ pub fn is_likely_binary_extension(rel_or_name: &str) -> bool {
     EXTS.iter().any(|ext| lower.ends_with(ext))
 }
 
-const MAX_INDEXED_FILES: usize = 3000;
-const MAX_FILE_BYTES: u64 = 512 * 1024;
+pub fn is_heavy_generated_or_lockfile(rel_or_name: &str) -> bool {
+    let lower = rel_or_name.to_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(
+        base,
+        "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" | "cargo.lock" | "bun.lock"
+    ) || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".js.map")
+        || lower.ends_with(".css.map")
+}
+
+const MAX_INDEXED_FILES: usize = 600;
+const MAX_FILE_BYTES: u64 = 160 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceFile {
@@ -240,10 +261,13 @@ pub fn infer_language(path: &str) -> String {
 /// Scans a real directory on Windows/macOS/Linux disk into memory buffers for fast IDE editing.
 pub fn load_workspace_from_disk(workspace_root: &Path) -> Result<Vec<WorkspaceFile>> {
     let canonical_root = fs::canonicalize(workspace_root)?;
+    let is_generic_lib = is_generic_user_library_without_project(&canonical_root);
+    let max_depth = if is_generic_lib { 3 } else { 9 };
+    let file_cap = if is_generic_lib { 120 } else { MAX_INDEXED_FILES };
     let mut files = Vec::new();
 
     for entry in WalkDir::new(&canonical_root)
-        .max_depth(10)
+        .max_depth(max_depth)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
@@ -265,7 +289,7 @@ pub fn load_workspace_from_disk(workspace_root: &Path) -> Result<Vec<WorkspaceFi
         if !entry.file_type().is_file() {
             continue;
         }
-        if files.len() >= MAX_INDEXED_FILES {
+        if files.len() >= file_cap {
             break;
         }
         let meta = match entry.metadata() {
@@ -280,7 +304,10 @@ pub fn load_workspace_from_disk(workspace_root: &Path) -> Result<Vec<WorkspaceFi
             Err(_) => continue,
         };
         let lower_rel = rel.to_lowercase();
-        if is_protected_workspace_path(&rel) || is_likely_binary_extension(&lower_rel) {
+        if is_protected_workspace_path(&rel)
+            || is_likely_binary_extension(&lower_rel)
+            || is_heavy_generated_or_lockfile(&lower_rel)
+        {
             continue;
         }
         if let Ok(content) = fs::read_to_string(entry.path()) {
@@ -552,7 +579,10 @@ pub fn resolve_startup_workspace(
         }
     }
     if let Some(dir) = cwd {
-        if dir.is_dir() && !is_system_or_install_dir(dir) {
+        if dir.is_dir()
+            && !is_system_or_install_dir(dir)
+            && !is_generic_user_library_without_project(dir)
+        {
             let same_as_exe = exe_dir.map(|e| e == dir).unwrap_or(false);
             if !same_as_exe {
                 return Some(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
@@ -560,7 +590,10 @@ pub fn resolve_startup_workspace(
         }
     }
     if let Some(last) = saved_last {
-        if last.is_dir() && !is_system_or_install_dir(last) {
+        if last.is_dir()
+            && !is_system_or_install_dir(last)
+            && !is_generic_user_library_without_project(last)
+        {
             return Some(fs::canonicalize(last).unwrap_or_else(|_| last.to_path_buf()));
         }
     }

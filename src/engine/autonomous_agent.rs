@@ -1119,7 +1119,7 @@ WORKFLOW:\n\
 2. For engineering, debugging, or repo questions, use search_repo / grep_files / read_file_lines to inspect exact code lines before replying or editing.\n\
 3. Use todo_write on multi-step coding tasks to track progress live.\n\
 4. Always prefer surgical edit_file (exact old_str -> new_str) or edit_lines instead of rewriting whole files.\n\
-5. After editing files, call run_diagnostics and/or run_command to verify tests and compiler health.\n\
+5. After editing files, call run_diagnostics and/or non-blocking verification commands (e.g. cargo test, npx tsc --noEmit, npm run build). NEVER start blocking foreground or background dev servers (such as npm run dev, next dev, vite, yarn dev, or commands ending with &); to preview a UI or landing page, write clean HTML/CSS/TSX files directly.\n\
 6. When finished, respond with a clear Markdown engineering summary citing exact files, symbols, and verification results, with NO tool calls.{}{}",
             agent_name,
             effort.prompt_directive(),
@@ -1206,11 +1206,12 @@ WORKFLOW:\n\
             let ctx_tok = response.usage.input_tokens + response.usage.output_tokens;
             let _ = tx.send(ctx_tok);
         }
-        if !response.reasoning.trim().is_empty() {
+        if !response.reasoning.trim().is_empty() && reasoning_acc.len() < 16_000 {
             if !reasoning_acc.is_empty() {
                 reasoning_acc.push_str("\n---\n");
             }
-            reasoning_acc.push_str(response.reasoning.trim());
+            let remaining = 16_000usize.saturating_sub(reasoning_acc.len());
+            reasoning_acc.extend(response.reasoning.trim().chars().take(remaining));
         }
 
         if !response.text.trim().is_empty() {
@@ -1379,11 +1380,12 @@ WORKFLOW:\n\
         {
             Ok(resp) => {
                 total_usage.accumulate(&resp.usage);
-                if !resp.reasoning.trim().is_empty() {
+                if !resp.reasoning.trim().is_empty() && reasoning_acc.len() < 16_000 {
                     if !reasoning_acc.is_empty() {
                         reasoning_acc.push_str("\n---\n");
                     }
-                    reasoning_acc.push_str(resp.reasoning.trim());
+                    let remaining = 16_000usize.saturating_sub(reasoning_acc.len());
+                    reasoning_acc.extend(resp.reasoning.trim().chars().take(remaining));
                 }
                 if resp.tool_calls.is_empty() {
                     if !resp.text.trim().is_empty() {
@@ -1511,11 +1513,12 @@ WORKFLOW:\n\
         {
             Ok(resp) => {
                 total_usage.accumulate(&resp.usage);
-                if !resp.reasoning.trim().is_empty() {
+                if !resp.reasoning.trim().is_empty() && reasoning_acc.len() < 16_000 {
                     if !reasoning_acc.is_empty() {
                         reasoning_acc.push_str("\n---\n");
                     }
-                    reasoning_acc.push_str(resp.reasoning.trim());
+                    let remaining = 16_000usize.saturating_sub(reasoning_acc.len());
+                    reasoning_acc.extend(resp.reasoning.trim().chars().take(remaining));
                 }
                 if resp.tool_calls.is_empty() {
                     if !resp.text.trim().is_empty() {
@@ -2550,7 +2553,7 @@ async fn dispatch_native_tool(
                 cmd,
                 ShellBackend::PowerShell,
                 approved_override,
-                120,
+                45,
                 Some(&control.cancel),
             )
             .await;
