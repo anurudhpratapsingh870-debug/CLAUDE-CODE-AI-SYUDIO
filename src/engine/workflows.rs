@@ -396,6 +396,14 @@ async fn execute_single_workflow_node(
             }
         }
         WorkflowNodeKind::ShellVerification { command_template } => {
+            if !crate::engine::reliability_guard::is_workspace_trusted(workspace_root) {
+                return (
+                    "failed".to_string(),
+                    126,
+                    "Blocked ShellVerification node because workspace is untrusted. Trust this folder first."
+                        .to_string(),
+                );
+            }
             let cmd = interpolate_workflow_template(
                 command_template,
                 trigger_payload,
@@ -516,6 +524,14 @@ async fn execute_single_workflow_node(
             branch_name,
             commit_message_template,
         } => {
+            if !crate::engine::reliability_guard::is_workspace_trusted(workspace_root) {
+                return (
+                    "failed".to_string(),
+                    126,
+                    "Blocked GitCommitBranch node because workspace is untrusted. Trust this folder first."
+                        .to_string(),
+                );
+            }
             let msg = interpolate_workflow_template(
                 commit_message_template,
                 trigger_payload,
@@ -993,7 +1009,12 @@ pub fn spawn_localhost_webhook_listener(
                 }
 
                 if let Ok(expected_secret) = std::env::var("CASTFORGE_WEBHOOK_SECRET") {
-                    if !expected_secret.trim().is_empty() && supplied_secret != expected_secret.trim() {
+                    if !expected_secret.trim().is_empty()
+                        && !crate::engine::reliability_guard::constant_time_eq(
+                            &supplied_secret,
+                            expected_secret.trim(),
+                        )
+                    {
                         let _ = stream
                             .write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n{\"error\":\"Invalid webhook secret\"}")
                             .await;

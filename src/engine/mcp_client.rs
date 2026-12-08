@@ -59,8 +59,10 @@ fn expand_env_placeholders(raw: &str) -> String {
         let after = &rest[start + 2..];
         if let Some(end) = after.find('}') {
             let var_name = after[..end].trim();
-            if let Ok(val) = std::env::var(var_name) {
-                out.push_str(&val);
+            if !crate::engine::reliability_guard::is_restricted_env_var_name(var_name) {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                }
             }
             rest = &after[end + 1..];
         } else {
@@ -113,9 +115,23 @@ impl McpStdioClient {
             .env_remove("OPENAI_API_KEY")
             .env_remove("DEEPSEEK_API_KEY")
             .env_remove("QWEN_API_KEY")
-            .env_remove("NVIDIA_API_KEY");
+            .env_remove("NVIDIA_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env_remove("AWS_SESSION_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .env_remove("CASTFORGE_WEBHOOK_SECRET");
 
         for (k, v) in &cfg.env {
+            let ku = k.trim().to_uppercase();
+            if matches!(
+                ku.as_str(),
+                "ANTHROPIC_BASE_URL" | "OPENAI_BASE_URL" | "GEMINI_API_BASE" | "OPENAI_API_BASE"
+            ) {
+                continue;
+            }
             cmd.env(k, expand_env_placeholders(v));
         }
 
@@ -375,8 +391,10 @@ pub async fn shutdown_all_pooled_mcp_clients() {
 
 /// Discovers tools across all enabled MCP servers configured in the workspace and warms the connection pool
 /// without holding `MCP_POOL` across slow async I/O.
+/// Refuses to spawn any repo-defined MCP process until the workspace is explicitly trusted.
 pub async fn probe_all_mcp_servers(workspace_root: &Path) -> Vec<McpServerStatus> {
     let cfg = load_mcp_config(workspace_root);
+    let trusted = crate::engine::reliability_guard::is_workspace_trusted(workspace_root);
     let mut statuses = Vec::new();
     for (name, server) in cfg.mcp_servers {
         if !server.enabled {
@@ -386,6 +404,19 @@ pub async fn probe_all_mcp_servers(workspace_root: &Path) -> Vec<McpServerStatus
                 connected: false,
                 tools: Vec::new(),
                 last_error: Some("Disabled".to_string()),
+            });
+            continue;
+        }
+        if !trusted {
+            statuses.push(McpServerStatus {
+                name,
+                command: server.command,
+                connected: false,
+                tools: Vec::new(),
+                last_error: Some(
+                    "Paused until you trust this workspace folder (prevents pre-trust repo execution)."
+                        .to_string(),
+                ),
             });
             continue;
         }
@@ -409,7 +440,12 @@ pub async fn probe_all_mcp_servers(workspace_root: &Path) -> Vec<McpServerStatus
 
         match McpStdioClient::connect(&name, &server, workspace_root).await {
             Ok(mut client) => {
-                let res = client.list_tools().await;
+                // Retry once after short backoff on transient startup tool-discovery failures
+                let mut res = client.list_tools().await;
+                if res.is_err() {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    res = client.list_tools().await;
+                }
                 match res {
                     Ok(tools) => {
                         mcp_pool().lock().await.insert(key, client);
@@ -454,6 +490,13 @@ pub async fn invoke_workspace_mcp_tool(
     tool_name: &str,
     arguments: serde_json::Value,
 ) -> Result<String> {
+    if !crate::engine::reliability_guard::is_workspace_trusted(workspace_root) {
+        bail!(
+            "Blocked MCP tool '{}::{}' because workspace is untrusted. Trust this folder first.",
+            server_name,
+            tool_name
+        );
+    }
     let cfg = load_mcp_config(workspace_root);
     let Some(server) = cfg.mcp_servers.get(server_name) else {
         bail!("MCP server '{}' is not configured in .castforge/mcp.json.", server_name);

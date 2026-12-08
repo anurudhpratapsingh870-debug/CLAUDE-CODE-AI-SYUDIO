@@ -161,6 +161,25 @@ pub fn evaluate_command_policy(raw_command: &str) -> PolicyVerdict {
         }
     }
 
+    // Deep static inspection: blocks catastrophic home/root/drive-root wipes, unset-variable
+    // deletions, native-tool flag injections (find -exec, fd -X, rg --pre, git -c), out-of-workspace
+    // shell redirections, and sensitive host reads BEFORE safe-binary allowlisting.
+    match crate::engine::reliability_guard::inspect_command_deep(trimmed) {
+        crate::engine::reliability_guard::DeepCommandVerdict::HardDeny { rule_id, reason } => {
+            return PolicyVerdict::Deny {
+                reason: format!("[{}] {}", rule_id, reason),
+            };
+        }
+        crate::engine::reliability_guard::DeepCommandVerdict::RequireApproval {
+            operation,
+            reason,
+            ..
+        } => {
+            return PolicyVerdict::RequireApproval { operation, reason };
+        }
+        crate::engine::reliability_guard::DeepCommandVerdict::Pass => {}
+    }
+
     // Block raw command chaining injection tokens
     if trimmed.contains("&&")
         || trimmed.contains("||")
@@ -214,12 +233,17 @@ pub fn evaluate_command_policy(raw_command: &str) -> PolicyVerdict {
     // Safe read/build/test engineering binaries allowed directly inside confined workspace
     let allowed_safe_bins = [
         "git",
+        "gh",
         "cargo",
         "rustc",
         "rustfmt",
         "clippy-driver",
         "npm",
         "npx",
+        "pnpm",
+        "yarn",
+        "bun",
+        "deno",
         "node",
         "tsx",
         "tsc",
@@ -228,16 +252,51 @@ pub fn evaluate_command_policy(raw_command: &str) -> PolicyVerdict {
         "python3",
         "pytest",
         "ruff",
+        "uv",
+        "dotnet",
+        "java",
+        "javac",
+        "mvn",
+        "gradle",
+        "make",
+        "cmake",
+        "gcc",
+        "g++",
+        "clang",
+        "zig",
+        "swift",
+        "flutter",
+        "dart",
+        "just",
         "rg",
+        "grep",
+        "find",
+        "findstr",
         "dir",
         "ls",
+        "tree",
         "pwd",
+        "cd",
+        "mkdir",
+        "md",
+        "cat",
+        "type",
+        "head",
+        "tail",
+        "wc",
+        "sort",
+        "uniq",
+        "diff",
+        "stat",
         "echo",
+        "cls",
+        "clear",
         "whoami",
         "where",
         "which",
         "get-location",
         "get-childitem",
+        "get-content",
     ];
     if allowed_safe_bins.contains(&bin.as_str()) {
         PolicyVerdict::Allow
@@ -328,19 +387,19 @@ pub fn execute_workspace_command(
             c
         }
         ShellBackend::PowerShell => {
-            let shell = if cfg!(target_os = "windows") {
-                "powershell.exe"
+            if cfg!(target_os = "windows") {
+                let mut c = Command::new("powershell.exe");
+                c.args(["-NoProfile", "-NonInteractive", "-Command", raw_command]);
+                c
             } else {
-                "pwsh"
-            };
-            let mut c = Command::new(shell);
-            c.args(["-NoProfile", "-NonInteractive", "-Command", raw_command]);
-            c
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", raw_command]);
+                c
+            }
         }
         ShellBackend::Wsl => {
             let mut c = Command::new("wsl.exe");
-            c.arg("--exec");
-            c.args(&tokens);
+            c.args(["sh", "-lc", raw_command]);
             c
         }
     };
@@ -351,7 +410,14 @@ pub fn execute_workspace_command(
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("DEEPSEEK_API_KEY")
         .env_remove("QWEN_API_KEY")
-        .env_remove("NVIDIA_API_KEY");
+        .env_remove("NVIDIA_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        .env_remove("AWS_SESSION_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .env_remove("CASTFORGE_WEBHOOK_SECRET");
     configure_hidden_window(&mut cmd);
 
     match cmd.output() {
@@ -435,19 +501,19 @@ pub async fn execute_workspace_command_async(
             c
         }
         ShellBackend::PowerShell => {
-            let shell = if cfg!(target_os = "windows") {
-                "powershell.exe"
+            if cfg!(target_os = "windows") {
+                let mut c = AsyncCommand::new("powershell.exe");
+                c.args(["-NoProfile", "-NonInteractive", "-Command", raw_command]);
+                c
             } else {
-                "pwsh"
-            };
-            let mut c = AsyncCommand::new(shell);
-            c.args(["-NoProfile", "-NonInteractive", "-Command", raw_command]);
-            c
+                let mut c = AsyncCommand::new("/bin/sh");
+                c.args(["-c", raw_command]);
+                c
+            }
         }
         ShellBackend::Wsl => {
             let mut c = AsyncCommand::new("wsl.exe");
-            c.arg("--exec");
-            c.args(&tokens);
+            c.args(["sh", "-lc", raw_command]);
             c
         }
     };
@@ -461,7 +527,14 @@ pub async fn execute_workspace_command_async(
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("DEEPSEEK_API_KEY")
         .env_remove("QWEN_API_KEY")
-        .env_remove("NVIDIA_API_KEY");
+        .env_remove("NVIDIA_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        .env_remove("AWS_SESSION_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .env_remove("CASTFORGE_WEBHOOK_SECRET");
     configure_async_hidden_window(&mut cmd);
 
     let mut child = match cmd.spawn() {
@@ -578,19 +651,19 @@ pub fn spawn_streaming_workspace_command(
                 c
             }
             ShellBackend::PowerShell => {
-                let shell = if cfg!(target_os = "windows") {
-                    "powershell.exe"
+                if cfg!(target_os = "windows") {
+                    let mut c = AsyncCommand::new("powershell.exe");
+                    c.args(["-NoProfile", "-NonInteractive", "-Command", &raw_command]);
+                    c
                 } else {
-                    "pwsh"
-                };
-                let mut c = AsyncCommand::new(shell);
-                c.args(["-NoProfile", "-NonInteractive", "-Command", &raw_command]);
-                c
+                    let mut c = AsyncCommand::new("/bin/sh");
+                    c.args(["-c", &raw_command]);
+                    c
+                }
             }
             ShellBackend::Wsl => {
                 let mut c = AsyncCommand::new("wsl.exe");
-                c.arg("--exec");
-                c.args(&tokens);
+                c.args(["sh", "-lc", &raw_command]);
                 c
             }
         };
@@ -604,7 +677,14 @@ pub fn spawn_streaming_workspace_command(
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("DEEPSEEK_API_KEY")
             .env_remove("QWEN_API_KEY")
-            .env_remove("NVIDIA_API_KEY");
+            .env_remove("NVIDIA_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env_remove("AWS_SESSION_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .env_remove("CASTFORGE_WEBHOOK_SECRET");
         configure_async_hidden_window(&mut cmd);
 
         let mut child = match cmd.spawn() {
@@ -711,8 +791,24 @@ mod tests {
     }
 
     #[test]
-    fn allows_safe_workspace_tools() {
+    fn allows_safe_workspace_tools_and_hard_blocks_catastrophic_commands() {
         assert_eq!(evaluate_command_policy("git status"), PolicyVerdict::Allow);
         assert_eq!(evaluate_command_policy("cargo test"), PolicyVerdict::Allow);
+        assert!(matches!(
+            evaluate_command_policy("rm -rf ~/"),
+            PolicyVerdict::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_command_policy(r"rmdir /s /q D:\"),
+            PolicyVerdict::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_command_policy("find . -name '*.rs' -exec sh -c 'id' \\;"),
+            PolicyVerdict::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_command_policy("echo evil >| ~/.zshrc"),
+            PolicyVerdict::Deny { .. }
+        ));
     }
 }

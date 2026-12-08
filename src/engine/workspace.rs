@@ -85,15 +85,83 @@ pub fn pick_local_folder() -> Option<PathBuf> {
         .pick_folder()
 }
 
+/// Returns `true` if a workspace-relative path targets secrets, Git hooks/config,
+/// encrypted vaults, or agent hook/MCP configs that agents must never overwrite or delete.
+pub fn is_protected_workspace_path(relative_path: &str) -> bool {
+    let norm = relative_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    file_name == ".env"
+        || file_name.starts_with(".env.")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.starts_with("id_rsa")
+        || file_name.starts_with("id_ed25519")
+        || file_name == ".castforge-vault.enc.json"
+        || file_name == ".mcp.json"
+        || file_name == "secrets.json"
+        || file_name == "credentials.json"
+        || norm == ".git/config"
+        || norm.starts_with(".git/hooks/")
+        || norm == ".castforge/hooks.json"
+        || norm == ".castforge/mcp.json"
+}
+
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment).to_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Resolves a user/agent-supplied relative path strictly inside `workspace_root`,
-/// preventing path traversal (`..`, absolute paths, drive prefixes, or symlink escapes).
+/// preventing path traversal (`..`, absolute paths, drive prefixes, Windows reserved names,
+/// NTFS alternate data streams, or nested symlink/junction escapes).
 pub fn resolve_confined_path(workspace_root: &Path, relative_path: &str) -> Result<PathBuf> {
     let canonical_root = fs::canonicalize(workspace_root)
         .with_context(|| format!("Workspace root not accessible: {}", workspace_root.display()))?;
 
+    if relative_path.contains('\0') {
+        bail!("Null byte rejected in relative path.");
+    }
     let cleaned = relative_path.trim().trim_start_matches(['/', '\\']);
     if cleaned.is_empty() {
         bail!("Relative file path cannot be empty.");
+    }
+    if cleaned.contains(':') {
+        bail!(
+            "Drive prefix or alternate data stream blocked in relative path: {}",
+            relative_path
+        );
     }
 
     let rel = Path::new(cleaned);
@@ -102,7 +170,16 @@ pub fn resolve_confined_path(workspace_root: &Path, relative_path: &str) -> Resu
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 bail!("Path traversal blocked outside workspace: {}", relative_path);
             }
-            Component::CurDir | Component::Normal(_) => {}
+            Component::Normal(os_seg) => {
+                let seg = os_seg.to_string_lossy();
+                if is_windows_reserved_name(&seg) {
+                    bail!(
+                        "Reserved OS device filename blocked in workspace path: {}",
+                        relative_path
+                    );
+                }
+            }
+            Component::CurDir => {}
         }
     }
 
@@ -115,13 +192,21 @@ pub fn resolve_confined_path(workspace_root: &Path, relative_path: &str) -> Resu
         return Ok(canonical_target);
     }
 
-    if let Some(parent) = candidate.parent() {
-        if parent.exists() {
-            let canonical_parent = fs::canonicalize(parent)?;
-            if !canonical_parent.starts_with(&canonical_root) {
-                bail!("Target parent escapes workspace root: {}", relative_path);
+    // Walk up the ancestor chain to the nearest existing directory and verify its canonical path
+    // stays strictly inside `canonical_root` (prevents nested mkdir through a symlink pointing outside).
+    let mut anc = candidate.parent();
+    while let Some(dir) = anc {
+        if dir.exists() {
+            let canonical_anc = fs::canonicalize(dir)?;
+            if !canonical_anc.starts_with(&canonical_root) {
+                bail!(
+                    "Symlink ancestor escape blocked outside workspace: {}",
+                    relative_path
+                );
             }
+            break;
         }
+        anc = dir.parent();
     }
 
     Ok(candidate)
@@ -169,6 +254,14 @@ pub fn load_workspace_from_disk(workspace_root: &Path) -> Result<Vec<WorkspaceFi
         })
         .filter_map(|e| e.ok())
     {
+        if entry.path_is_symlink() {
+            let Ok(target) = fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            if !target.starts_with(&canonical_root) {
+                continue;
+            }
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -187,13 +280,7 @@ pub fn load_workspace_from_disk(workspace_root: &Path) -> Result<Vec<WorkspaceFi
             Err(_) => continue,
         };
         let lower_rel = rel.to_lowercase();
-        if lower_rel == ".env"
-            || lower_rel.ends_with("/.env")
-            || lower_rel.contains(".env.")
-            || lower_rel.ends_with(".pem")
-            || lower_rel.ends_with(".key")
-            || is_likely_binary_extension(&lower_rel)
-        {
+        if is_protected_workspace_path(&rel) || is_likely_binary_extension(&lower_rel) {
             continue;
         }
         if let Ok(content) = fs::read_to_string(entry.path()) {
@@ -240,9 +327,11 @@ pub fn write_confined_file(
     relative_path: &str,
     content: &str,
 ) -> Result<PathBuf> {
-    let lower = relative_path.to_lowercase();
-    if lower == ".env" || lower.ends_with("/.env") || lower.ends_with(".pem") {
-        bail!("Security policy forbids modifying secret or credential files via agent write.");
+    if is_protected_workspace_path(relative_path) {
+        bail!(
+            "Security policy forbids modifying protected secret, Git hook, vault, or agent config file '{}'.",
+            relative_path
+        );
     }
     let target = resolve_confined_path(workspace_root, relative_path)?;
     if let Some(parent) = target.parent() {
@@ -467,10 +556,16 @@ mod tests {
     }
 
     #[test]
-    fn blocks_secret_file_writes() {
+    fn blocks_secret_and_protected_config_file_writes() {
         let dir = std::env::temp_dir().join(format!("cf-ws-sec-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         assert!(write_confined_file(&dir, ".env", "API_KEY=123").is_err());
+        assert!(write_confined_file(&dir, ".env.local", "API_KEY=123").is_err());
+        assert!(write_confined_file(&dir, ".git/hooks/pre-commit", "#!/bin/sh").is_err());
+        assert!(write_confined_file(&dir, ".mcp.json", "{}").is_err());
+        assert!(write_confined_file(&dir, ".castforge/hooks.json", "[]").is_err());
+        assert!(resolve_confined_path(&dir, "src/NUL.txt").is_err());
+        assert!(resolve_confined_path(&dir, "src/main.rs:hidden").is_err());
         assert!(write_confined_file(&dir, "src/lib.rs", "pub fn ok() -> bool { true }").is_ok());
         let _ = fs::remove_dir_all(&dir);
     }

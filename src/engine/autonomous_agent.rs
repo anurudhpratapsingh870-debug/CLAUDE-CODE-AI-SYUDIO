@@ -1,4 +1,5 @@
 use crate::engine::audit::{record_event, RiskTier, TokenUsage};
+use crate::engine::checkpoints::{create_checkpoint, CheckpointTrigger};
 use crate::engine::diagnostics::{run_workspace_diagnostics_async, DiagnosticsReport};
 use crate::engine::git_worktree::{
     commit_worktree_changes, create_agent_worktree, detect_file_lock_conflicts,
@@ -15,13 +16,19 @@ use crate::engine::mcp_client::{invoke_workspace_mcp_tool, probe_all_mcp_servers
 use crate::engine::patch_engine::{
     apply_line_range_edit, apply_surgical_edit, read_file_line_slice, SurgicalPatchRequest,
 };
+use crate::engine::reliability_guard::{
+    is_workspace_trusted, scan_untrusted_text, wrap_untrusted_tool_output, ToolLoopGuard,
+    DEFAULT_MISSION_BUDGET_USD, MAX_SUBAGENT_DEPTH,
+};
 use crate::engine::repo_index::{glob_match, LargeRepoIndex};
 use crate::engine::sandbox::{
     evaluate_command_policy, execute_workspace_command_async, PolicyVerdict, ShellBackend,
 };
 use crate::engine::sessions::{expand_at_file_mentions, PermissionMode, ReasoningEffort};
 use crate::engine::web_search::{fetch_public_webpage_clean, search_live_web};
-use crate::engine::workspace::{resolve_confined_path, write_confined_file, WorkspaceFile};
+use crate::engine::workspace::{
+    is_protected_workspace_path, resolve_confined_path, write_confined_file, WorkspaceFile,
+};
 use anyhow::{bail, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -72,6 +79,9 @@ pub struct AgentExecutionControl {
     pub stream_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
     pub context_tokens_tx: Option<mpsc::UnboundedSender<u64>>,
     pub image_attachments: Vec<ImageAttachment>,
+    pub mission_budget_usd: f64,
+    pub subagent_depth: u8,
+    pub pre_shell_snapshot_taken: Arc<AtomicBool>,
 }
 
 impl Default for AgentExecutionControl {
@@ -87,6 +97,9 @@ impl Default for AgentExecutionControl {
             stream_tx: None,
             context_tokens_tx: None,
             image_attachments: Vec::new(),
+            mission_budget_usd: DEFAULT_MISSION_BUDGET_USD,
+            subagent_depth: 0,
+            pre_shell_snapshot_taken: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -534,13 +547,17 @@ pub async fn run_autonomous_v3_mission_with_control(
         );
     }
 
-    // Discover connected MCP server tools dynamically
-    let mcp_statuses = probe_all_mcp_servers(workspace_root).await;
-    let mcp_tools: Vec<McpToolInfo> = mcp_statuses
-        .into_iter()
-        .filter(|s| s.connected)
-        .flat_map(|s| s.tools)
-        .collect();
+    // Discover connected MCP server tools dynamically only when workspace is trusted
+    let mcp_tools: Vec<McpToolInfo> = if is_workspace_trusted(workspace_root) {
+        let mcp_statuses = probe_all_mcp_servers(workspace_root).await;
+        mcp_statuses
+            .into_iter()
+            .filter(|s| s.connected)
+            .flat_map(|s| s.tools)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mcp_tools_available = mcp_tools.len();
 
     if mcp_tools_available > 0 {
@@ -1019,7 +1036,7 @@ async fn run_native_tool_agent_loop(
     } else {
         build_native_tool_specs(mcp_tools)
     };
-    if !allow_subagent {
+    if !allow_subagent || control.subagent_depth >= MAX_SUBAGENT_DEPTH {
         tools.retain(|t| t.name != "spawn_subagent");
     }
     let repo_map = repo_index.build_repo_map_for_prompt(workspace_root, brief, 9_000);
@@ -1033,26 +1050,47 @@ async fn run_native_tool_agent_loop(
 
     let agents_doc = load_agents_md(workspace_root);
     let agents_contract = if agents_doc.exists_on_disk && !agents_doc.content.trim().is_empty() {
-        emit_trace(
-            trace_tx,
-            agent_name,
-            worktree_branch.clone(),
-            0,
-            "agents_md",
-            "done",
+        let doc_warnings = scan_untrusted_text(&agents_doc.content);
+        let ws_trusted = is_workspace_trusted(workspace_root);
+        if !doc_warnings.is_empty() && !ws_trusted {
+            emit_trace(
+                trace_tx,
+                agent_name,
+                worktree_branch.clone(),
+                0,
+                "agents_md",
+                "error",
+                format!(
+                    "Skipped untrusted {} due to suspicious instruction patterns ({})",
+                    agents_doc.filename,
+                    doc_warnings.join("; ")
+                ),
+                Some(agents_doc.filename.clone()),
+                None,
+            );
+            String::new()
+        } else {
+            emit_trace(
+                trace_tx,
+                agent_name,
+                worktree_branch.clone(),
+                0,
+                "agents_md",
+                "done",
+                format!(
+                    "Loaded live {} workspace contract ({} bytes)",
+                    agents_doc.filename,
+                    agents_doc.content.len()
+                ),
+                Some(agents_doc.filename.clone()),
+                None,
+            );
             format!(
-                "Loaded live {} workspace contract ({} bytes)",
+                "\n\nWORKSPACE CONTRACT ({}):\n{}",
                 agents_doc.filename,
-                agents_doc.content.len()
-            ),
-            Some(agents_doc.filename.clone()),
-            None,
-        );
-        format!(
-            "\n\nWORKSPACE CONTRACT ({}):\n{}",
-            agents_doc.filename,
-            agents_doc.content.chars().take(4_500).collect::<String>()
-        )
+                agents_doc.content.chars().take(4_500).collect::<String>()
+            )
+        }
     } else {
         String::new()
     };
@@ -1112,10 +1150,28 @@ WORKFLOW:\n\
     let mut last_model_used = route.model_slug.clone();
     let mut reasoning_acc = String::new();
 
+    let mut loop_guard = ToolLoopGuard::new(control.mission_budget_usd);
     let mut empty_retry_used = false;
     for turn in 1..=max_turns {
         if control.is_cancelled() {
             bail!("Mission cancelled by user.");
+        }
+
+        if let Some(budget_stop) = loop_guard.check_budget(&total_usage) {
+            emit_trace(
+                trace_tx,
+                agent_name,
+                worktree_branch.clone(),
+                turn,
+                "budget_guard",
+                "error",
+                budget_stop.clone(),
+                None,
+                None,
+            );
+            notes.push(budget_stop.clone());
+            final_summary = budget_stop;
+            break;
         }
 
         if conversation.len() >= COMPACT_TRIGGER_TURNS {
@@ -1195,11 +1251,37 @@ WORKFLOW:\n\
         )
         .await?;
 
+        let mut tripped_reason: Option<String> = None;
+        for (tc, res) in response.tool_calls.iter().zip(tool_results.iter()) {
+            let args_sig = tc.arguments.to_string();
+            if let Some(reason) = loop_guard.record_tool_outcome(&res.tool_name, &args_sig, &res.output) {
+                tripped_reason = Some(reason);
+                break;
+            }
+        }
+
         conversation.push(ConversationTurn::AssistantTurn {
             text: response.text.clone(),
             tool_calls: response.tool_calls.clone(),
         });
         conversation.push(ConversationTurn::ToolResults(tool_results));
+
+        if let Some(reason) = tripped_reason {
+            emit_trace(
+                trace_tx,
+                agent_name,
+                worktree_branch.clone(),
+                turn,
+                "circuit_breaker",
+                "error",
+                reason.clone(),
+                None,
+                None,
+            );
+            notes.push(reason.clone());
+            final_summary = reason;
+            break;
+        }
     }
 
     if read_only_plan {
@@ -1703,7 +1785,11 @@ async fn dispatch_tool_calls_turn(
                                     .map(|c| format!("- {} ({}): {}", c.title, c.uri, c.snippet))
                                     .collect::<Vec<_>>()
                                     .join("\n");
-                                format!("SUMMARY:\n{}\nREFERENCES:\n{}", res.summary, refs)
+                                wrap_untrusted_tool_output(
+                                    "web_search",
+                                    &format!("SUMMARY:\n{}\nREFERENCES:\n{}", res.summary, refs),
+                                    6_500,
+                                )
                             }
                             Err(e) => format!("WEB SEARCH ERROR: {}", e),
                         }
@@ -1723,7 +1809,11 @@ async fn dispatch_tool_calls_turn(
                                     None,
                                     None,
                                 );
-                                format!("HTTP {}\n{}", status, clean)
+                                wrap_untrusted_tool_output(
+                                    "web_fetch",
+                                    &format!("HTTP {}\n{}", status, clean),
+                                    6_500,
+                                )
                             }
                             Err(e) => format!("WEB FETCH ERROR: {}", e),
                         }
@@ -2291,10 +2381,11 @@ async fn dispatch_native_tool(
             if let Err(lock_err) = check_scope(path) {
                 return format!("ERROR: {}", lock_err);
             }
-            let lower = path.to_lowercase();
-            if lower == ".env" || lower.ends_with("/.env") || lower.ends_with(".pem") {
-                return "ERROR: Security policy forbids deleting credential or .env files."
-                    .to_string();
+            if is_protected_workspace_path(path) {
+                return format!(
+                    "ERROR: Security policy forbids deleting protected secret, Git hook, vault, or agent config file '{}'.",
+                    path
+                );
             }
             let reason = args["reason"].as_str().unwrap_or("Removed obsolete file");
             if control.permission_mode == PermissionMode::Ask {
@@ -2412,10 +2503,22 @@ async fn dispatch_native_tool(
                 }
             }
 
+            // Automatic pre-command safety snapshot (once per mission) so shell side effects stay rewindable
+            if !matches!(verdict, PolicyVerdict::Deny { .. })
+                && !control.pre_shell_snapshot_taken.swap(true, Ordering::Relaxed)
+            {
+                let _ = create_checkpoint(
+                    workspace_root,
+                    &format!("Pre-shell: {}", cmd.chars().take(48).collect::<String>()),
+                    CheckpointTrigger::PreMission,
+                    &[],
+                );
+            }
+
             let res = execute_workspace_command_async(
                 workspace_root,
                 cmd,
-                ShellBackend::DirectTool,
+                ShellBackend::PowerShell,
                 approved_override,
                 120,
                 Some(&control.cancel),
@@ -2432,7 +2535,7 @@ async fn dispatch_native_tool(
                     RiskTier::Blocked
                 },
                 if res.ok { "ok" } else { "denied_or_failed" },
-                &format!("exit {}", res.exit_code),
+                &format!("exit {} | verdict {:?}", res.exit_code, res.verdict),
             );
             emit_trace(
                 trace_tx,
@@ -2453,7 +2556,7 @@ async fn dispatch_native_tool(
                         .join("\n"),
                 ),
             );
-            format!(
+            let raw_cmd_out = format!(
                 "EXIT {}\nSTDOUT:\n{}\nSTDERR:\n{}",
                 res.exit_code,
                 res.stdout
@@ -2468,7 +2571,8 @@ async fn dispatch_native_tool(
                     .cloned()
                     .collect::<Vec<_>>()
                     .join("\n")
-            )
+            );
+            wrap_untrusted_tool_output("run_command", &raw_cmd_out, 8_000)
         }
         "git_ops" => {
             let op = args["op"].as_str().unwrap_or("status").trim();
@@ -2536,7 +2640,11 @@ async fn dispatch_native_tool(
                         .map(|c| format!("- {} ({}): {}", c.title, c.uri, c.snippet))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    format!("SUMMARY:\n{}\nREFERENCES:\n{}", res.summary, refs)
+                    wrap_untrusted_tool_output(
+                        "web_search",
+                        &format!("SUMMARY:\n{}\nREFERENCES:\n{}", res.summary, refs),
+                        6_500,
+                    )
                 }
                 Err(e) => format!("WEB SEARCH ERROR: {}", e),
             }
@@ -2556,7 +2664,11 @@ async fn dispatch_native_tool(
                         None,
                         None,
                     );
-                    format!("HTTP {}\n{}", status, clean)
+                    wrap_untrusted_tool_output(
+                        "web_fetch",
+                        &format!("HTTP {}\n{}", status, clean),
+                        6_500,
+                    )
                 }
                 Err(e) => format!("WEB FETCH ERROR: {}", e),
             }
@@ -2602,6 +2714,12 @@ async fn dispatch_native_tool(
             format!("TODO CHECKLIST UPDATED:\n{}", items.join("\n"))
         }
         "spawn_subagent" => {
+            if control.subagent_depth >= MAX_SUBAGENT_DEPTH {
+                return format!(
+                    "BLOCKED BY SUBAGENT DEPTH GUARD: Maximum subagent recursion depth ({}) reached.",
+                    MAX_SUBAGENT_DEPTH
+                );
+            }
             let role = args["role"].as_str().unwrap_or("Subagent Explorer");
             let question = args["question"].as_str().unwrap_or("");
             emit_trace(
@@ -2619,6 +2737,8 @@ async fn dispatch_native_tool(
                 cancel: control.cancel.clone(),
                 permission_mode: PermissionMode::Plan,
                 session_allowlist: control.session_allowlist.clone(),
+                mission_budget_usd: (control.mission_budget_usd * 0.25).max(0.25),
+                subagent_depth: control.subagent_depth.saturating_add(1),
                 ..Default::default()
             };
             let sub_agent_label = format!("Subagent ({})", role);
@@ -2725,7 +2845,7 @@ async fn dispatch_native_tool(
                         None,
                         Some(out.chars().take(400).collect()),
                     );
-                    out
+                    wrap_untrusted_tool_output("mcp_call", &out, 8_000)
                 }
                 Err(err) => {
                     emit_trace(

@@ -1,77 +1,91 @@
 use super::ide_app::{CastforgeNativeApp, DrawerTab};
+use super::layout::{flex_space_between, ResponsiveLayout};
 use super::markdown_view::{build_highlighted_code_job, render_markdown_message};
 use super::theme::ThemePalette;
 use crate::engine::checkpoints::{create_checkpoint, restore_checkpoint, CheckpointTrigger};
 use crate::engine::diff_hunks::{
     accept_diff_hunk, compute_diff_hunks, reject_diff_hunk, HunkLineKind,
 };
+use crate::engine::pty_terminal::PtyShellKind;
 use crate::engine::sessions::{compile_inline_comments_prompt, InlineDiffComment};
 use crate::engine::workspace::{infer_language, write_confined_file, WorkspaceFile};
 use chrono::Utc;
 use eframe::egui;
 
 impl CastforgeNativeApp {
-    pub(super) fn render_right_workbench_drawer(&mut self, ctx: &egui::Context, p: ThemePalette) {
+    pub(super) fn render_right_workbench_drawer(
+        &mut self,
+        ctx: &egui::Context,
+        p: ThemePalette,
+        layout: ResponsiveLayout,
+    ) {
         if !self.drawer_open {
             return;
         }
 
-        let max_drawer = (ctx.screen_rect().width() * 0.52).max(340.0);
+        let mut close_drawer = false;
         egui::SidePanel::right("cf_split_workbench_drawer")
-            .default_width(460.0_f32.min(max_drawer))
-            .min_width(310.0)
-            .max_width(max_drawer)
+            .default_width(layout.workbench_default_w)
+            .min_width(layout.workbench_min_w)
+            .max_width(layout.workbench_max_w)
             .resizable(true)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(p.surface)
                     .stroke(egui::Stroke::new(1.0_f32, p.border))
-                    .inner_margin(egui::Margin::symmetric(12, 10)),
+                    .inner_margin(egui::Margin::symmetric(layout.outer_margin_x.min(12), 10)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let tabs = [
-                        (DrawerTab::Diff, "Diff"),
-                        (DrawerTab::FilesChecks, "Files"),
-                        (DrawerTab::Artifacts, "Artifacts"),
-                        (DrawerTab::Terminal, "Shell"),
-                        (DrawerTab::Checkpoints, "History"),
-                    ];
-                    for (tab, label) in tabs {
-                        let active = self.drawer_tab == tab;
-                        let btn = egui::Button::new(
-                            egui::RichText::new(label)
-                                .small()
-                                .color(if active { p.ink } else { p.ink_muted }),
-                        )
-                        .fill(if active {
-                            p.surface_subtle
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        })
-                        .frame(active)
-                        .corner_radius(egui::CornerRadius::same(6));
-                        if ui.add(btn).clicked() {
-                            self.drawer_tab = tab;
+                flex_space_between(
+                    ui,
+                    310.0,
+                    |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        let tabs = [
+                            (DrawerTab::Diff, "Diff"),
+                            (DrawerTab::FilesChecks, "Files"),
+                            (DrawerTab::Artifacts, "Artifacts"),
+                            (DrawerTab::Terminal, "Shell"),
+                            (DrawerTab::Checkpoints, "History"),
+                        ];
+                        for (tab, label) in tabs {
+                            let active = self.drawer_tab == tab;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(label)
+                                    .small()
+                                    .color(if active { p.ink } else { p.ink_muted }),
+                            )
+                            .fill(if active {
+                                p.surface_subtle
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .frame(active)
+                            .min_size(egui::vec2(0.0, layout.control_min_height))
+                            .corner_radius(egui::CornerRadius::same(6));
+                            if ui.add(btn).clicked() {
+                                self.drawer_tab = tab;
+                            }
                         }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    },
+                    |ui| {
                         if ui
                             .add(
-                                egui::Button::new(
-                                    egui::RichText::new("×").color(p.ink_muted),
-                                )
-                                .frame(false),
+                                egui::Button::new(egui::RichText::new("×").color(p.ink_muted))
+                                    .frame(false)
+                                    .min_size(egui::vec2(
+                                        layout.control_min_height,
+                                        layout.control_min_height,
+                                    )),
                             )
                             .on_hover_text("Close drawer")
                             .clicked()
                         {
-                            self.drawer_open = false;
+                            close_drawer = true;
                         }
-                    });
-                });
+                    },
+                );
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -84,6 +98,10 @@ impl CastforgeNativeApp {
                     DrawerTab::Checkpoints => self.render_drawer_checkpoints(ui, p),
                 }
             });
+
+        if close_drawer {
+            self.drawer_open = false;
+        }
     }
 
     fn render_drawer_diff(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
@@ -426,6 +444,7 @@ impl CastforgeNativeApp {
 
     fn render_drawer_terminal(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
             let shell_label = self
                 .pty_session
                 .as_ref()
@@ -433,11 +452,40 @@ impl CastforgeNativeApp {
                 .unwrap_or_else(|| "Shell offline".to_string());
             ui.label(egui::RichText::new(shell_label).small().strong().color(p.ink));
 
-            if ui.checkbox(&mut self.pty_use_wsl, "WSL").changed() {
-                self.restart_pty();
+            if cfg!(target_os = "windows") {
+                let mut switch_kind: Option<PtyShellKind> = None;
+                for (kind, label) in [
+                    (PtyShellKind::PowerShell, "PS"),
+                    (PtyShellKind::Cmd, "CMD"),
+                    (PtyShellKind::Wsl, "WSL"),
+                ] {
+                    let active = self.pty_shell_kind == kind;
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label)
+                            .small()
+                            .color(if active { p.ink } else { p.ink_muted }),
+                    )
+                    .fill(if active {
+                        p.surface_subtle
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .frame(active);
+                    if ui.add(btn).clicked() && !active {
+                        switch_kind = Some(kind);
+                    }
+                }
+                if let Some(k) = switch_kind {
+                    self.pty_shell_kind = k;
+                    self.pty_use_wsl = k == PtyShellKind::Wsl;
+                    self.restart_pty();
+                }
             }
-            if ui.small_button("git status").clicked() {
-                self.send_pty_command("git status".to_string(), false);
+
+            if ui.small_button("Clear").clicked() {
+                if let Some(pty) = &self.pty_session {
+                    let _ = pty.clear_screen();
+                }
             }
             if ui.small_button("Ctrl+C").clicked() {
                 if let Some(pty) = &self.pty_session {
@@ -459,15 +507,59 @@ impl CastforgeNativeApp {
                         .collect::<Vec<_>>()
                         .join("\n");
                     ui.ctx().copy_text(text);
-                    self.pty_status_notice = Some("Copied terminal buffer to clipboard.".to_string());
+                    self.pty_status_notice =
+                        Some("Copied terminal buffer to clipboard.".to_string());
                 }
             }
             if ui.small_button("Restart").clicked() {
                 self.restart_pty();
             }
+            ui.checkbox(&mut self.pty_safe_guard, "Guard")
+                .on_hover_text("When checked, prompt before destructive or chained shell commands");
         });
+
         if let Some(notice) = &self.pty_status_notice {
             ui.label(egui::RichText::new(notice).small().color(p.amber_fg));
+        }
+
+        // Render any pending shell approval items right inside the terminal drawer
+        if !self.pending_approvals.is_empty() {
+            ui.add_space(4.0);
+            let mut approve_idx: Option<usize> = None;
+            let mut deny_idx: Option<usize> = None;
+            for (idx, item) in self.pending_approvals.iter().enumerate() {
+                egui::Frame::new()
+                    .fill(p.amber_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, p.amber_fg))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Approve ({}): {}",
+                                    item.operation, item.command
+                                ))
+                                .small()
+                                .strong()
+                                .color(p.amber_fg),
+                            );
+                            if ui.small_button("Approve & Run").clicked() {
+                                approve_idx = Some(idx);
+                            }
+                            if ui.small_button("Deny").clicked() {
+                                deny_idx = Some(idx);
+                            }
+                        });
+                    });
+            }
+            if let Some(i) = approve_idx {
+                let item = self.pending_approvals.remove(i);
+                self.send_pty_command(item.command, true);
+            } else if let Some(i) = deny_idx {
+                self.pending_approvals.remove(i);
+                self.pty_status_notice = Some("Shell command denied.".to_string());
+            }
         }
         ui.add_space(6.0);
 
@@ -476,13 +568,16 @@ impl CastforgeNativeApp {
             .frame(egui::Frame::new().fill(p.surface))
             .show_inside(ui, |ui| {
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let input_w = (ui.available_width() - 60.0).max(120.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let run_clicked = ui
+                        .add(egui::Button::new("Run").min_size(egui::vec2(52.0, 28.0)))
+                        .clicked();
+                    let input_w = ui.available_width().max(100.0);
                     let input_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.pty_command_input)
                             .desired_width(input_w)
                             .font(egui::TextStyle::Monospace)
-                            .hint_text("Type shell command (e.g., cargo test, git status)..."),
+                            .hint_text("Run any command (cd, dir, ls, npm, cargo, python, git)..."),
                     );
                     if input_resp.has_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::ArrowUp))
@@ -512,9 +607,10 @@ impl CastforgeNativeApp {
                     }
                     let enter = (input_resp.has_focus() || input_resp.lost_focus())
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if enter || ui.button("Run").clicked() {
+                    if enter || run_clicked {
                         let cmd = std::mem::take(&mut self.pty_command_input);
                         self.send_pty_command(cmd, false);
+                        input_resp.request_focus();
                     }
                 });
             });
@@ -530,7 +626,7 @@ impl CastforgeNativeApp {
             }
         }
 
-        let term_id = ui.make_persistent_id("cf_pty_surface");
+        let term_id = egui::Id::new("cf_pty_surface");
         let term_focused = ui.ctx().memory(|m| m.has_focus(term_id));
 
         if term_focused {
@@ -538,6 +634,16 @@ impl CastforgeNativeApp {
                 let events = ui.input(|i| i.events.clone());
                 for ev in events {
                     match ev {
+                        egui::Event::Paste(txt) => {
+                            if !txt.is_empty() {
+                                let normalized = if cfg!(target_os = "windows") {
+                                    txt.replace("\r\n", "\r").replace('\n', "\r")
+                                } else {
+                                    txt
+                                };
+                                let _ = pty.write_raw(normalized.as_bytes());
+                            }
+                        }
                         egui::Event::Text(txt) => {
                             if !txt.is_empty() {
                                 let _ = pty.write_raw(txt.as_bytes());
@@ -549,22 +655,44 @@ impl CastforgeNativeApp {
                             modifiers,
                             ..
                         } => {
-                            if modifiers.ctrl && key == egui::Key::C {
-                                let _ = pty.send_ctrl_c();
+                            if modifiers.ctrl && !modifiers.alt {
+                                let ctrl_byte: Option<u8> = match key {
+                                    egui::Key::C => Some(0x03),
+                                    egui::Key::D => Some(0x04),
+                                    egui::Key::L => Some(0x0c),
+                                    egui::Key::Z => Some(0x1a),
+                                    egui::Key::A => Some(0x01),
+                                    egui::Key::E => Some(0x05),
+                                    egui::Key::U => Some(0x15),
+                                    egui::Key::W => Some(0x17),
+                                    _ => None,
+                                };
+                                if let Some(b) = ctrl_byte {
+                                    let _ = pty.write_raw(&[b]);
+                                }
                             } else {
                                 let seq: Option<&[u8]> = match key {
                                     egui::Key::Enter => Some(if cfg!(target_os = "windows") {
-                                        b"\r\n"
+                                        b"\r"
                                     } else {
                                         b"\n"
                                     }),
-                                    egui::Key::Backspace => Some(&[0x7f]),
+                                    egui::Key::Backspace => Some(if cfg!(target_os = "windows") {
+                                        &[0x08]
+                                    } else {
+                                        &[0x7f]
+                                    }),
                                     egui::Key::Tab => Some(b"\t"),
                                     egui::Key::Escape => Some(b"\x1b"),
                                     egui::Key::ArrowUp => Some(b"\x1b[A"),
                                     egui::Key::ArrowDown => Some(b"\x1b[B"),
                                     egui::Key::ArrowRight => Some(b"\x1b[C"),
                                     egui::Key::ArrowLeft => Some(b"\x1b[D"),
+                                    egui::Key::Home => Some(b"\x1b[H"),
+                                    egui::Key::End => Some(b"\x1b[F"),
+                                    egui::Key::Delete => Some(b"\x1b[3~"),
+                                    egui::Key::PageUp => Some(b"\x1b[5~"),
+                                    egui::Key::PageDown => Some(b"\x1b[6~"),
                                     _ => None,
                                 };
                                 if let Some(bytes) = seq {
@@ -592,9 +720,9 @@ impl CastforgeNativeApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(if term_focused {
-                            "Interactive PTY Focused (typing goes straight to shell · Ctrl+C supported)"
+                            "Interactive PTY Focused (direct keystrokes, paste & Ctrl+C active)"
                         } else {
-                            "Click terminal area to focus interactive keyboard input"
+                            "Click terminal to type directly, or use command bar below"
                         })
                         .small()
                         .color(if term_focused {
@@ -643,7 +771,7 @@ impl CastforgeNativeApp {
                         } else {
                             ui.label(
                                 egui::RichText::new(
-                                    "ConPTY session offline. Open a project folder or click Restart.",
+                                    "Starting interactive shell... click Restart if needed.",
                                 )
                                 .small()
                                 .monospace()

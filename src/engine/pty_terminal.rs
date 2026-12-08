@@ -7,6 +7,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PtyShellKind {
+    PowerShell,
+    Cmd,
+    Wsl,
+    UnixShell,
+}
+
+impl PtyShellKind {
+    pub fn default_for_os() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::PowerShell
+        } else {
+            Self::UnixShell
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StyledSpan {
     pub text: String,
@@ -28,10 +46,25 @@ pub struct PersistentPtySession {
     parser: Arc<Mutex<vt100::Parser>>,
     output_seq: Arc<AtomicU64>,
     shell_label: String,
+    shell_kind: PtyShellKind,
 }
 
 impl PersistentPtySession {
     pub fn spawn(workspace_root: &Path, rows: u16, cols: u16, use_wsl: bool) -> Result<Self> {
+        let kind = if use_wsl && cfg!(target_os = "windows") {
+            PtyShellKind::Wsl
+        } else {
+            PtyShellKind::default_for_os()
+        };
+        Self::spawn_with_kind(workspace_root, rows, cols, kind)
+    }
+
+    pub fn spawn_with_kind(
+        workspace_root: &Path,
+        rows: u16,
+        cols: u16,
+        kind: PtyShellKind,
+    ) -> Result<Self> {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -42,32 +75,104 @@ impl PersistentPtySession {
             })
             .context("Failed allocating OS ConPTY / PTY device")?;
 
-        let (shell_bin, shell_label) = if use_wsl && cfg!(target_os = "windows") {
-            ("wsl.exe", "WSL (ConPTY)")
-        } else if cfg!(target_os = "windows") {
-            ("powershell.exe", "PowerShell (Windows ConPTY)")
-        } else {
-            ("/bin/bash", "Bash (Unix PTY)")
-        };
+        let candidates: Vec<(String, Vec<&'static str>, &'static str, PtyShellKind)> =
+            if cfg!(target_os = "windows") {
+                match kind {
+                    PtyShellKind::Wsl => vec![
+                        ("wsl.exe".to_string(), vec![], "WSL (ConPTY)", PtyShellKind::Wsl),
+                        (
+                            "powershell.exe".to_string(),
+                            vec!["-NoLogo", "-NoProfile"],
+                            "PowerShell (ConPTY)",
+                            PtyShellKind::PowerShell,
+                        ),
+                        ("cmd.exe".to_string(), vec![], "CMD (ConPTY)", PtyShellKind::Cmd),
+                    ],
+                    PtyShellKind::Cmd => vec![
+                        ("cmd.exe".to_string(), vec![], "CMD (ConPTY)", PtyShellKind::Cmd),
+                        (
+                            "powershell.exe".to_string(),
+                            vec!["-NoLogo", "-NoProfile"],
+                            "PowerShell (ConPTY)",
+                            PtyShellKind::PowerShell,
+                        ),
+                    ],
+                    _ => vec![
+                        (
+                            "powershell.exe".to_string(),
+                            vec!["-NoLogo", "-NoProfile"],
+                            "PowerShell (ConPTY)",
+                            PtyShellKind::PowerShell,
+                        ),
+                        ("cmd.exe".to_string(), vec![], "CMD (ConPTY)", PtyShellKind::Cmd),
+                    ],
+                }
+            } else {
+                let mut list = Vec::new();
+                if let Ok(user_sh) = std::env::var("SHELL") {
+                    if !user_sh.trim().is_empty() && Path::new(&user_sh).exists() {
+                        list.push((
+                            user_sh,
+                            vec!["-i"],
+                            "Shell (Unix PTY)",
+                            PtyShellKind::UnixShell,
+                        ));
+                    }
+                }
+                list.push((
+                    "/bin/bash".to_string(),
+                    vec!["-i"],
+                    "Bash (Unix PTY)",
+                    PtyShellKind::UnixShell,
+                ));
+                list.push((
+                    "/bin/sh".to_string(),
+                    vec![],
+                    "sh (Unix PTY)",
+                    PtyShellKind::UnixShell,
+                ));
+                list
+            };
 
-        let mut cmd = CommandBuilder::new(shell_bin);
-        if shell_bin == "powershell.exe" {
-            cmd.args(["-NoLogo", "-NoProfile"]);
+        let mut spawned: Option<(Box<dyn Child + Send + Sync>, &'static str, PtyShellKind)> = None;
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for (bin, args, label, chosen_kind) in candidates {
+            let mut cmd = CommandBuilder::new(&bin);
+            if !args.is_empty() {
+                cmd.args(args);
+            }
+            if workspace_root.is_dir() {
+                cmd.cwd(workspace_root);
+            }
+            // Scrub provider API keys from interactive child shell environment
+            cmd.env_remove("GEMINI_API_KEY");
+            cmd.env_remove("ANTHROPIC_API_KEY");
+            cmd.env_remove("OPENAI_API_KEY");
+            cmd.env_remove("DEEPSEEK_API_KEY");
+            cmd.env_remove("QWEN_API_KEY");
+            cmd.env_remove("NVIDIA_API_KEY");
+            cmd.env("TERM", "xterm-256color");
+
+            match pair.slave.spawn_command(cmd) {
+                Ok(child) => {
+                    spawned = Some((child, label, chosen_kind));
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(anyhow::anyhow!("Failed spawning '{}': {}", bin, err));
+                }
+            }
         }
-        cmd.cwd(workspace_root);
-        // Scrub all provider API keys from interactive child shell environment
-        cmd.env_remove("GEMINI_API_KEY");
-        cmd.env_remove("ANTHROPIC_API_KEY");
-        cmd.env_remove("OPENAI_API_KEY");
-        cmd.env_remove("DEEPSEEK_API_KEY");
-        cmd.env_remove("QWEN_API_KEY");
-        cmd.env_remove("NVIDIA_API_KEY");
-        cmd.env("TERM", "xterm-256color");
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .with_context(|| format!("Failed spawning persistent shell '{}'", shell_bin))?;
+        let (child, shell_label, resolved_kind) = match spawned {
+            Some(s) => s,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    anyhow::anyhow!("No usable OS shell binary found for PTY")
+                }));
+            }
+        };
 
         let mut reader = pair
             .master
@@ -106,6 +211,7 @@ impl PersistentPtySession {
             parser,
             output_seq,
             shell_label: shell_label.to_string(),
+            shell_kind: resolved_kind,
         })
     }
 
@@ -113,17 +219,51 @@ impl PersistentPtySession {
         &self.shell_label
     }
 
+    pub fn shell_kind(&self) -> PtyShellKind {
+        self.shell_kind
+    }
+
+    fn line_ending(&self) -> &'static str {
+        // Windows ConPTY expects CR (`\r`) to avoid double-submitting PSReadLine/cmd prompts.
+        if cfg!(target_os = "windows") {
+            "\r"
+        } else {
+            "\n"
+        }
+    }
+
+    /// Sends any interactive command typed directly by the human user to the persistent PTY shell.
+    pub fn send_user_command(&self, raw_command: &str) -> Result<()> {
+        let trimmed = raw_command.trim();
+        if trimmed.is_empty() {
+            return self.write_raw(self.line_ending().as_bytes());
+        }
+        self.write_raw(format!("{}{}", trimmed, self.line_ending()).as_bytes())
+    }
+
     /// Validates a command against Castforge's deterministic security policy before sending it to the persistent PTY.
-    pub fn send_command_checked(&self, raw_command: &str, approved_override: bool) -> Result<PolicyVerdict> {
+    pub fn send_command_checked(
+        &self,
+        raw_command: &str,
+        approved_override: bool,
+    ) -> Result<PolicyVerdict> {
         let verdict = evaluate_command_policy(raw_command);
         match &verdict {
             PolicyVerdict::Deny { reason } => bail!("{}", reason),
             PolicyVerdict::RequireApproval { .. } if !approved_override => return Ok(verdict),
             _ => {}
         }
-        let line_ending = if cfg!(target_os = "windows") { "\r\n" } else { "\n" };
-        self.write_raw(format!("{}{}", raw_command.trim(), line_ending).as_bytes())?;
+        self.send_user_command(raw_command)?;
         Ok(verdict)
+    }
+
+    /// Clears the terminal viewport cleanly for the active shell backend.
+    pub fn clear_screen(&self) -> Result<()> {
+        let clear_cmd = match self.shell_kind {
+            PtyShellKind::PowerShell | PtyShellKind::Cmd => "cls",
+            PtyShellKind::Wsl | PtyShellKind::UnixShell => "clear",
+        };
+        self.send_user_command(clear_cmd)
     }
 
     /// Sends raw bytes directly to interactive PTY stdin (e.g., interactive `y\n`, arrow keys, or `Ctrl+C` `\x03`).

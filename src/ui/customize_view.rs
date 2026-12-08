@@ -10,6 +10,10 @@ use crate::engine::hooks_memory::{
     load_agents_md, save_agents_md, save_hooks_config, HookAction, HookEvent, LifecycleHookRule,
 };
 use crate::engine::mcp_client::{load_mcp_config, save_mcp_config, McpServerConfig};
+use crate::engine::reliability_guard::{
+    catalog_domains, compute_cache_hit_rate_pct, inspect_workspace_trust_risks,
+    AGENT_SAFETY_CATALOG,
+};
 use eframe::egui;
 use std::collections::HashMap;
 
@@ -53,6 +57,11 @@ impl CastforgeNativeApp {
                             );
                             ui.selectable_value(
                                 &mut self.customize_tab,
+                                CustomizeTab::SafetyGuard,
+                                "Safety & Reliability (100)",
+                            );
+                            ui.selectable_value(
+                                &mut self.customize_tab,
                                 CustomizeTab::AuditLog,
                                 "Security Audit",
                             );
@@ -65,6 +74,7 @@ impl CastforgeNativeApp {
                             CustomizeTab::Hooks => self.render_customize_hooks(ui, p),
                             CustomizeTab::Mcp => self.render_customize_mcp(ui, p),
                             CustomizeTab::ModelsVault => self.render_customize_vault(ui, p),
+                            CustomizeTab::SafetyGuard => self.render_customize_safety_guard(ui, p),
                             CustomizeTab::AuditLog => self.render_customize_audit(ui, p),
                         }
                 });
@@ -1072,5 +1082,229 @@ impl CastforgeNativeApp {
                 );
             }
         }
+    }
+
+    fn render_customize_safety_guard(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        // 1. Workspace Trust & Pre-Trust Execution Gate
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Workspace Trust & Pre-Trust Gating")
+                            .strong()
+                            .size(15.0)
+                            .color(p.ink),
+                    );
+                    let (badge_text, badge_color) = if self.workspace_trusted {
+                        ("Trusted Workspace", p.green_fg)
+                    } else {
+                        ("Safe Mode (Untrusted)", p.amber_fg)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("· {}", badge_text))
+                            .small()
+                            .strong()
+                            .color(badge_color),
+                    );
+                });
+                ui.add_space(4.0);
+                if let Some(root) = self.workspace_root.clone() {
+                    ui.label(
+                        egui::RichText::new(format!("Active folder: {}", root.display()))
+                            .small()
+                            .monospace()
+                            .color(p.ink_muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if !self.workspace_trusted {
+                            if ui.button("Trust This Folder").clicked() {
+                                self.trust_active_workspace();
+                            }
+                        } else if ui.button("Revoke Trust (Return to Safe Mode)").clicked() {
+                            self.revoke_active_workspace_trust();
+                        }
+                        if ui.button("Re-Scan Workspace Risks").clicked() {
+                            self.workspace_trust_report = inspect_workspace_trust_risks(&root);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if self.workspace_trust_report.findings.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "No repo-defined MCP servers, shell RunCommand hooks, escaping symlinks, or suspicious instruction patterns found.",
+                            )
+                            .small()
+                            .color(p.green_fg),
+                        );
+                    } else {
+                        for finding in &self.workspace_trust_report.findings {
+                            ui.label(
+                                egui::RichText::new(format!("• {}", finding))
+                                    .small()
+                                    .color(p.amber_fg),
+                            );
+                        }
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("Open a workspace folder to inspect or change trust status.")
+                            .small()
+                            .color(p.ink_muted),
+                    );
+                }
+            });
+
+        ui.add_space(10.0);
+
+        // 2. Mission Cost Budget Ceiling & Prompt-Cache Hit-Rate Monitor
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Mission Spend Cap & Prompt-Cache Telemetry")
+                        .strong()
+                        .size(15.0)
+                        .color(p.ink),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Per-mission USD ceiling:")
+                            .small()
+                            .color(p.ink_muted),
+                    );
+                    for cap in [0.50_f64, 1.00, 2.50, 5.00, 10.00] {
+                        let label = format!("${:.2}", cap);
+                        if ui
+                            .selectable_label((self.mission_budget_usd - cap).abs() < 0.01, label)
+                            .clicked()
+                        {
+                            self.mission_budget_usd = cap;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                let cache_pct = compute_cache_hit_rate_pct(&self.session_usage);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Session Spend: ${:.4}  ·  Input: {} ({} cached, {:.1}% cache hit)  ·  Output: {}",
+                        self.session_usage.estimated_cost_usd,
+                        self.session_usage.input_tokens,
+                        self.session_usage.cached_input_tokens,
+                        cache_pct,
+                        self.session_usage.output_tokens,
+                    ))
+                    .small()
+                    .monospace()
+                    .color(p.ink_muted),
+                );
+            });
+
+        ui.add_space(10.0);
+
+        // 3. Complete 100-Rule Engineering Reliability & Safety Catalog
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Active Reliability & Safety Guardrails ({} Rules)",
+                            AGENT_SAFETY_CATALOG.len()
+                        ))
+                        .strong()
+                        .size(15.0)
+                        .color(p.ink),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.safety_catalog_query)
+                            .hint_text("Filter rules (e.g. symlink, cache, rm, MCP, budget)...")
+                            .desired_width(280.0),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(self.safety_catalog_domain == "All", "All (100)")
+                        .clicked()
+                    {
+                        self.safety_catalog_domain = "All".to_string();
+                    }
+                    for dom in catalog_domains() {
+                        if ui
+                            .selectable_label(self.safety_catalog_domain == dom, dom)
+                            .clicked()
+                        {
+                            self.safety_catalog_domain = dom.to_string();
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                let q = self.safety_catalog_query.trim().to_lowercase();
+                let mut shown = 0usize;
+                for rule in AGENT_SAFETY_CATALOG.iter() {
+                    if self.safety_catalog_domain != "All"
+                        && rule.domain != self.safety_catalog_domain
+                    {
+                        continue;
+                    }
+                    if !q.is_empty()
+                        && !rule.id.to_lowercase().contains(&q)
+                        && !rule.title.to_lowercase().contains(&q)
+                        && !rule.failure_prevented.to_lowercase().contains(&q)
+                        && !rule.domain.to_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
+                    shown += 1;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(rule.id)
+                                .small()
+                                .monospace()
+                                .strong()
+                                .color(p.green_fg),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("[{}]", rule.domain))
+                                .small()
+                                .color(p.accent),
+                        );
+                        ui.label(
+                            egui::RichText::new(rule.title)
+                                .small()
+                                .strong()
+                                .color(p.ink),
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "    {}  ({})",
+                            rule.failure_prevented, rule.enforcement_layer
+                        ))
+                        .small()
+                        .color(p.ink_muted),
+                    );
+                    ui.add_space(3.0);
+                }
+                if shown == 0 {
+                    ui.label(
+                        egui::RichText::new("No rules matched your filter.")
+                            .small()
+                            .color(p.ink_muted),
+                    );
+                }
+            });
     }
 }

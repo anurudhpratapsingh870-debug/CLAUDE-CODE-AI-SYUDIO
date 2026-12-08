@@ -242,7 +242,14 @@ fn execute_hook_shell_command(
         .env_remove("OPENAI_API_KEY")
         .env_remove("DEEPSEEK_API_KEY")
         .env_remove("QWEN_API_KEY")
-        .env_remove("NVIDIA_API_KEY");
+        .env_remove("NVIDIA_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        .env_remove("AWS_SESSION_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .env_remove("CASTFORGE_WEBHOOK_SECRET");
 
     #[cfg(target_os = "windows")]
     {
@@ -293,6 +300,18 @@ pub fn evaluate_pre_tool_hooks(
                 }
             }
             HookAction::RunCommand => {
+                if !crate::engine::reliability_guard::is_workspace_trusted(workspace_root) {
+                    results.push(HookExecutionResult {
+                        rule_id: rule.id,
+                        rule_name: rule.name,
+                        event: HookEvent::PreToolUse,
+                        blocked: false,
+                        exit_code: 0,
+                        output: "Skipped RunCommand hook because workspace is not yet trusted."
+                            .to_string(),
+                    });
+                    continue;
+                }
                 match execute_hook_shell_command(
                     workspace_root,
                     &rule.command_or_pattern,
@@ -342,6 +361,9 @@ pub fn run_post_tool_hooks(
             continue;
         }
         if rule.action == HookAction::RunCommand {
+            if !crate::engine::reliability_guard::is_workspace_trusted(workspace_root) {
+                continue;
+            }
             match execute_hook_shell_command(
                 workspace_root,
                 &rule.command_or_pattern,
@@ -372,6 +394,9 @@ pub fn run_post_tool_hooks(
 
 /// Executes all enabled `Stop` hooks before an autonomous mission finishes.
 pub fn run_stop_hooks(workspace_root: &Path) -> Vec<HookExecutionResult> {
+    if !crate::engine::reliability_guard::is_workspace_trusted(workspace_root) {
+        return Vec::new();
+    }
     let rules = load_hooks_config(workspace_root);
     let mut results = Vec::new();
     for rule in rules {

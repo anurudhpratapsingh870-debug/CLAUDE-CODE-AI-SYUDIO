@@ -40,7 +40,8 @@ pub fn validate_public_url(raw_url: &str) -> Result<String> {
         bail!("Private or loopback host '{}' is blocked by network policy.", host);
     }
 
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
         let is_private = match ip {
             IpAddr::V4(v4) => {
                 v4.is_loopback()
@@ -48,8 +49,26 @@ pub fn validate_public_url(raw_url: &str) -> Result<String> {
                     || v4.is_link_local()
                     || v4.is_unspecified()
                     || v4.is_broadcast()
+                    || v4.is_multicast()
             }
-            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+            IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                let mapped_private = v6.to_ipv4_mapped().map(|v4| {
+                    v4.is_loopback()
+                        || v4.is_private()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4.is_broadcast()
+                }).unwrap_or(false);
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_ula
+                    || is_link_local
+                    || mapped_private
+            }
         };
         if is_private {
             bail!("Private or loopback IP '{}' is blocked by network policy.", ip);

@@ -1,3 +1,4 @@
+pub mod attachments;
 pub mod audit;
 pub mod autonomous_agent;
 pub mod benchmarks;
@@ -11,6 +12,7 @@ pub mod llm_router;
 pub mod mcp_client;
 pub mod patch_engine;
 pub mod pty_terminal;
+pub mod reliability_guard;
 pub mod repo_index;
 pub mod sandbox;
 pub mod search;
