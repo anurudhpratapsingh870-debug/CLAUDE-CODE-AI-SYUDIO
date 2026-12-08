@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub struct ThemePalette {
+    pub is_dark: bool,
     pub canvas: egui::Color32,
     pub rail: egui::Color32,
     pub surface: egui::Color32,
     pub surface_subtle: egui::Color32,
+    pub active_row: egui::Color32,
     pub user_bubble_bg: egui::Color32,
     pub code_chip_bg: egui::Color32,
     pub border: egui::Color32,
@@ -15,6 +17,7 @@ pub struct ThemePalette {
     pub ink_muted: egui::Color32,
     pub accent: egui::Color32,
     pub accent_soft: egui::Color32,
+    pub teal_fg: egui::Color32,
     pub green_fg: egui::Color32,
     pub green_bg: egui::Color32,
     pub red_fg: egui::Color32,
@@ -29,46 +32,52 @@ impl ThemePalette {
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Light => Self {
-                canvas: egui::Color32::from_rgb(252, 252, 250),
-                rail: egui::Color32::from_rgb(243, 242, 238),
+                is_dark: false,
+                canvas: egui::Color32::from_rgb(255, 255, 255),
+                rail: egui::Color32::from_rgb(247, 247, 245),
                 surface: egui::Color32::from_rgb(255, 255, 255),
-                surface_subtle: egui::Color32::from_rgb(235, 234, 228),
-                user_bubble_bg: egui::Color32::from_rgb(218, 232, 252),
-                code_chip_bg: egui::Color32::from_rgb(240, 239, 233),
-                border: egui::Color32::from_rgb(225, 223, 217),
-                ink: egui::Color32::from_rgb(24, 24, 23),
-                ink_muted: egui::Color32::from_rgb(107, 106, 100),
-                accent: egui::Color32::from_rgb(204, 102, 66),
-                accent_soft: egui::Color32::from_rgb(252, 239, 234),
-                green_fg: egui::Color32::from_rgb(22, 130, 62),
-                green_bg: egui::Color32::from_rgb(224, 249, 233),
-                red_fg: egui::Color32::from_rgb(185, 28, 28),
-                red_bg: egui::Color32::from_rgb(254, 229, 229),
-                amber_fg: egui::Color32::from_rgb(175, 82, 10),
-                amber_bg: egui::Color32::from_rgb(254, 244, 206),
+                surface_subtle: egui::Color32::from_rgb(239, 239, 237),
+                active_row: egui::Color32::from_rgb(229, 229, 227),
+                user_bubble_bg: egui::Color32::from_rgb(255, 255, 255),
+                code_chip_bg: egui::Color32::from_rgb(241, 241, 238),
+                border: egui::Color32::from_rgb(235, 235, 232),
+                ink: egui::Color32::from_rgb(29, 29, 31),
+                ink_muted: egui::Color32::from_rgb(134, 134, 139),
+                accent: egui::Color32::from_rgb(22, 22, 24),
+                accent_soft: egui::Color32::from_rgb(243, 243, 240),
+                teal_fg: egui::Color32::from_rgb(31, 122, 111),
+                green_fg: egui::Color32::from_rgb(30, 142, 73),
+                green_bg: egui::Color32::from_rgb(238, 249, 242),
+                red_fg: egui::Color32::from_rgb(217, 48, 37),
+                red_bg: egui::Color32::from_rgb(253, 241, 240),
+                amber_fg: egui::Color32::from_rgb(180, 83, 9),
+                amber_bg: egui::Color32::from_rgb(254, 247, 224),
                 blue_fg: egui::Color32::from_rgb(37, 99, 235),
-                blue_bg: egui::Color32::from_rgb(219, 234, 254),
+                blue_bg: egui::Color32::from_rgb(229, 229, 227),
             },
             ThemeMode::Dark => Self {
-                canvas: egui::Color32::from_rgb(22, 23, 27),
-                rail: egui::Color32::from_rgb(16, 17, 20),
-                surface: egui::Color32::from_rgb(30, 32, 37),
-                surface_subtle: egui::Color32::from_rgb(40, 43, 50),
-                user_bubble_bg: egui::Color32::from_rgb(34, 54, 82),
-                code_chip_bg: egui::Color32::from_rgb(44, 47, 55),
-                border: egui::Color32::from_rgb(52, 55, 64),
-                ink: egui::Color32::from_rgb(241, 243, 246),
-                ink_muted: egui::Color32::from_rgb(154, 160, 170),
-                accent: egui::Color32::from_rgb(217, 119, 87),
-                accent_soft: egui::Color32::from_rgb(54, 34, 28),
+                is_dark: true,
+                canvas: egui::Color32::from_rgb(26, 26, 29),
+                rail: egui::Color32::from_rgb(20, 20, 22),
+                surface: egui::Color32::from_rgb(32, 32, 36),
+                surface_subtle: egui::Color32::from_rgb(40, 40, 46),
+                active_row: egui::Color32::from_rgb(46, 46, 53),
+                user_bubble_bg: egui::Color32::from_rgb(32, 32, 36),
+                code_chip_bg: egui::Color32::from_rgb(42, 42, 49),
+                border: egui::Color32::from_rgb(46, 46, 53),
+                ink: egui::Color32::from_rgb(242, 242, 245),
+                ink_muted: egui::Color32::from_rgb(138, 138, 148),
+                accent: egui::Color32::from_rgb(110, 86, 207),
+                accent_soft: egui::Color32::from_rgb(46, 42, 68),
+                teal_fg: egui::Color32::from_rgb(79, 209, 197),
                 green_fg: egui::Color32::from_rgb(74, 222, 128),
-                green_bg: egui::Color32::from_rgb(20, 48, 32),
+                green_bg: egui::Color32::from_rgb(21, 46, 30),
                 red_fg: egui::Color32::from_rgb(248, 113, 113),
-                red_bg: egui::Color32::from_rgb(60, 24, 24),
+                red_bg: egui::Color32::from_rgb(54, 25, 27),
                 amber_fg: egui::Color32::from_rgb(251, 191, 36),
-                amber_bg: egui::Color32::from_rgb(56, 42, 18),
+                amber_bg: egui::Color32::from_rgb(50, 38, 16),
                 blue_fg: egui::Color32::from_rgb(96, 165, 250),
-                blue_bg: egui::Color32::from_rgb(23, 37, 68),
+                blue_bg: egui::Color32::from_rgb(46, 46, 53),
             },
         }
     }
@@ -103,6 +112,7 @@ pub fn install_system_fonts(ctx: &egui::Context) {
 
     let bold_candidates: &[&str] = if cfg!(target_os = "windows") {
         &[
+            r"C:\Windows\Fonts\seguisb.ttf",
             r"C:\Windows\Fonts\segoeuib.ttf",
             r"C:\Windows\Fonts\arialbd.ttf",
         ]
@@ -197,10 +207,20 @@ pub fn apply_workbench_theme(ctx: &egui::Context, mode: ThemeMode) {
     let p = ThemePalette::for_mode(mode);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.text_styles = [
+        (egui::TextStyle::Small, egui::FontId::proportional(11.5)),
+        (egui::TextStyle::Body, egui::FontId::proportional(13.5)),
+        (egui::TextStyle::Button, egui::FontId::proportional(12.5)),
+        (egui::TextStyle::Monospace, egui::FontId::monospace(12.0)),
+        (egui::TextStyle::Heading, bold_font_id(18.0)),
+    ]
+    .into();
+    style.spacing.item_spacing = egui::vec2(7.0, 5.0);
+    style.spacing.button_padding = egui::vec2(9.0, 4.5);
     style.spacing.window_margin = egui::Margin::same(14);
-    style.spacing.scroll.bar_width = 8.0;
+    style.spacing.combo_height = 280.0;
+    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.scroll.floating = true;
 
     let mut visuals = match mode {
         ThemeMode::Light => egui::Visuals::light(),
@@ -212,18 +232,18 @@ pub fn apply_workbench_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.panel_fill = p.canvas;
     visuals.extreme_bg_color = p.surface;
     visuals.faint_bg_color = p.surface_subtle;
-    visuals.selection.bg_fill = p.accent;
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    visuals.selection.bg_fill = p.blue_bg;
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, p.blue_fg);
 
-    visuals.widgets.inactive.bg_fill = p.surface_subtle;
-    visuals.widgets.inactive.weak_bg_fill = p.surface_subtle;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.bg_fill = p.surface;
+    visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(0.75_f32, p.border);
     visuals.widgets.inactive.fg_stroke.color = p.ink;
     visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(7);
 
-    visuals.widgets.hovered.bg_fill = p.border;
-    visuals.widgets.hovered.weak_bg_fill = p.border;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.hovered.bg_fill = p.surface_subtle;
+    visuals.widgets.hovered.weak_bg_fill = p.surface_subtle;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.hovered.fg_stroke.color = p.ink;
     visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(7);
 
@@ -232,7 +252,12 @@ pub fn apply_workbench_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.active.fg_stroke.color = p.ink;
     visuals.widgets.active.corner_radius = egui::CornerRadius::same(7);
 
-    visuals.widgets.noninteractive.bg_stroke.color = p.border;
+    visuals.widgets.open.bg_fill = p.surface_subtle;
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.open.fg_stroke.color = p.ink;
+    visuals.widgets.open.corner_radius = egui::CornerRadius::same(7);
+
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.noninteractive.fg_stroke.color = p.ink;
 
     style.visuals = visuals;

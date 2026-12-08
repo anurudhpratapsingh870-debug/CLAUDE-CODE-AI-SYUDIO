@@ -1,3 +1,4 @@
+use super::icons::{paint_icon, StudioIcon};
 use super::ide_app::{render_centered_column, CastforgeNativeApp};
 use super::theme::ThemePalette;
 use crate::engine::sessions::{PermissionMode, ReasoningEffort, ScheduledAutomation};
@@ -28,14 +29,62 @@ impl CastforgeNativeApp {
             .show(ui, |ui| {
                 ui.add_space(14.0);
                 render_centered_column(ui, 920.0, |ui| {
+                        // Image 3 Launch Bot & Human-in-the-Loop Approval Gate Card
+                        egui::Frame::new()
+                            .fill(p.rail)
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
+                            .corner_radius(egui::CornerRadius::same(14))
+                            .inner_margin(egui::Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::Frame::new()
+                                    .fill(p.surface)
+                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                                    .corner_radius(egui::CornerRadius::same(12))
+                                    .inner_margin(egui::Margin::symmetric(14, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (bot_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(32.0, 32.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            paint_icon(
+                                                ui.painter(),
+                                                bot_rect.center(),
+                                                30.0,
+                                                StudioIcon::BotMascot,
+                                                p.teal_fg,
+                                                p.is_dark,
+                                            );
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Launch Bot · Autonomous Pipelines")
+                                                        .small()
+                                                        .color(p.ink_muted),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} DAG pipeline(s) configured · Tokio scheduler {}",
+                                                        self.workflows.len(),
+                                                        if self.live_daemon_enabled { "active" } else { "paused" }
+                                                    ))
+                                                    .size(13.5)
+                                                    .color(p.ink),
+                                                );
+                                            });
+                                        });
+                                    });
+                            });
+                        ui.add_space(14.0);
 
                         // -------------------------------------------------------------
                         // Make/Integromat Visual Multi-Node DAG Pipeline Builder
                         // -------------------------------------------------------------
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                egui::RichText::new("Make / Integromat Multi-Node DAG Pipelines")
-                                    .size(22.0)
+                                egui::RichText::new("Automations & DAG Pipelines")
+                                    .size(20.0)
                                     .strong()
                                     .color(p.ink),
                             );

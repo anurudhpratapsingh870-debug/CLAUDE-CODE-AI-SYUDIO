@@ -6,9 +6,81 @@ use std::hash::{Hash, Hasher};
 /// Renders Markdown (syntax-highlighted fenced code blocks with Copy button, GFM pipe tables,
 /// headings with real bold font weight, lists, blockquotes, horizontal rules, inline `code`,
 /// **bold**, *italic*, ~~strikethrough~~, and clickable `[label](url)` links) cleanly in egui 0.31.
+/// Contiguous prose blocks (headings, paragraphs, bullets without interactive hyperlinks) are
+/// merged into a single selectable `LayoutJob` so users can drag-select across multiple blocks.
 pub fn render_markdown_message(ui: &mut egui::Ui, text: &str, p: ThemePalette, id_prefix: &str) {
     let blocks = parse_markdown_blocks(text);
+    let mut prose_job = egui::text::LayoutJob::default();
+    let mut has_prose = false;
+
+    let flush_prose = |ui: &mut egui::Ui, prose_job: &mut egui::text::LayoutJob, has_prose: &mut bool| {
+        if *has_prose {
+            let job = std::mem::take(prose_job);
+            ui.add(egui::Label::new(job).wrap().selectable(true));
+            ui.add_space(4.0);
+            *has_prose = false;
+        }
+    };
+
     for (idx, block) in blocks.iter().enumerate() {
+        let can_merge_prose = match block {
+            MdBlock::Heading { text, .. } => !contains_markdown_http_link(text),
+            MdBlock::Paragraph(para) => !contains_markdown_http_link(para),
+            MdBlock::Bullet { body, .. } => !contains_markdown_http_link(body),
+            _ => false,
+        };
+
+        if can_merge_prose {
+            if has_prose {
+                let spacer = match block {
+                    MdBlock::Heading { level, .. } if *level <= 2 => "\n\n",
+                    MdBlock::Heading { .. } => "\n\n",
+                    MdBlock::Bullet { .. } => "\n",
+                    _ => "\n\n",
+                };
+                prose_job.append(
+                    spacer,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(10.0),
+                        color: p.ink,
+                        ..Default::default()
+                    },
+                );
+            }
+            match block {
+                MdBlock::Heading { level, text } => {
+                    let size = match level {
+                        1 => 18.0,
+                        2 => 15.5,
+                        3 => 14.2,
+                        _ => 13.5,
+                    };
+                    append_inline_into_job(&mut prose_job, text, p, size, true, p.ink);
+                }
+                MdBlock::Bullet { prefix, body } => {
+                    prose_job.append(
+                        &format!("  {}  ", prefix),
+                        0.0,
+                        egui::TextFormat {
+                            font_id: bold_font_id(13.5),
+                            color: p.accent,
+                            ..Default::default()
+                        },
+                    );
+                    append_inline_into_job(&mut prose_job, body, p, 13.5, false, p.ink);
+                }
+                MdBlock::Paragraph(para) => {
+                    append_inline_into_job(&mut prose_job, para, p, 13.5, false, p.ink);
+                }
+                _ => {}
+            }
+            has_prose = true;
+            continue;
+        }
+
+        flush_prose(ui, &mut prose_job, &mut has_prose);
+
         match block {
             MdBlock::CodeBlock { lang, code } => {
                 ui.add_space(4.0);
@@ -46,7 +118,7 @@ pub fn render_markdown_message(ui: &mut egui::Ui, text: &str, p: ThemePalette, i
                             .id_salt(format!("{}_code_{}", id_prefix, idx))
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                let job = build_highlighted_code_job(lang, code, p, 12.5);
+                                let job = build_highlighted_code_job(lang, code, p, 12.2);
                                 ui.add(egui::Label::new(job).selectable(true));
                             });
                     });
@@ -68,12 +140,16 @@ pub fn render_markdown_message(ui: &mut egui::Ui, text: &str, p: ThemePalette, i
                                 egui::Grid::new(format!("{}_tbl_{}", id_prefix, idx))
                                     .striped(true)
                                     .spacing([14.0, 6.0])
+                                    .max_col_width(280.0)
                                     .show(ui, |ui| {
                                         for h in headers {
-                                            ui.label(
-                                                egui::RichText::new(h)
-                                                    .font(bold_font_id(13.0))
-                                                    .color(p.ink),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(h)
+                                                        .font(bold_font_id(12.5))
+                                                        .color(p.ink),
+                                                )
+                                                .wrap(),
                                             );
                                         }
                                         ui.end_row();
@@ -95,9 +171,9 @@ pub fn render_markdown_message(ui: &mut egui::Ui, text: &str, p: ThemePalette, i
             MdBlock::Heading { level, text } => {
                 ui.add_space(if *level <= 2 { 6.0 } else { 4.0 });
                 let size = match level {
-                    1 => 18.5,
-                    2 => 16.0,
-                    3 => 14.5,
+                    1 => 18.0,
+                    2 => 15.5,
+                    3 => 14.2,
                     _ => 13.5,
                 };
                 render_inline_text(ui, text, p, size, true, p.ink);
@@ -111,13 +187,14 @@ pub fn render_markdown_message(ui: &mut egui::Ui, text: &str, p: ThemePalette, i
             MdBlock::Blockquote(quote) => {
                 egui::Frame::new()
                     .fill(p.surface_subtle)
-                    .stroke(egui::Stroke::new(1.0_f32, p.accent))
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
                     .corner_radius(egui::CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         render_inline_text(ui, quote, p, 13.0, false, p.ink_muted);
                     });
+                ui.add_space(4.0);
             }
             MdBlock::Bullet { prefix, body } => {
                 ui.horizontal_top(|ui| {
@@ -144,6 +221,8 @@ pub fn render_markdown_message(ui: &mut egui::Ui, text: &str, p: ThemePalette, i
             }
         }
     }
+
+    flush_prose(ui, &mut prose_job, &mut has_prose);
 }
 
 /// Renders unified diff hunks (`+`, `-`, `@@`) with semantic coloring and stateful expand/collapse toggle.
@@ -462,6 +541,18 @@ fn build_inline_layout_job(
     base_color: egui::Color32,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
+    append_inline_into_job(&mut job, text, p, size, all_bold, base_color);
+    job
+}
+
+fn append_inline_into_job(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    p: ThemePalette,
+    size: f32,
+    all_bold: bool,
+    base_color: egui::Color32,
+) {
     let mut rest = text;
 
     while !rest.is_empty() {
@@ -477,7 +568,7 @@ fn build_inline_layout_job(
 
         match next {
             Some((idx, 0)) => {
-                append_styled_segment(&mut job, &rest[..idx], size, all_bold, false, false, base_color);
+                append_styled_segment(job, &rest[..idx], size, all_bold, false, false, base_color);
                 let after = &rest[idx + 1..];
                 if let Some(end) = after.find('`') {
                     job.append(
@@ -492,27 +583,28 @@ fn build_inline_layout_job(
                     );
                     rest = &after[end + 1..];
                 } else {
-                    append_styled_segment(&mut job, rest, size, all_bold, false, false, base_color);
+                    append_styled_segment(job, rest, size, all_bold, false, false, base_color);
                     break;
                 }
             }
             Some((idx, 1)) => {
-                append_styled_segment(&mut job, &rest[..idx], size, all_bold, false, false, base_color);
+                append_styled_segment(job, &rest[..idx], size, all_bold, false, false, base_color);
                 let after = &rest[idx + 2..];
                 if let Some(end) = after.find("**") {
-                    append_styled_segment(&mut job, &after[..end], size + 0.2, true, false, false, p.ink);
+                    // Recursively parse inline code / italics nested inside **bold** spans (e.g. **`index.html`**)
+                    append_inline_into_job(job, &after[..end], p, size + 0.1, true, p.ink);
                     rest = &after[end + 2..];
                 } else {
-                    append_styled_segment(&mut job, rest, size, all_bold, false, false, base_color);
+                    append_styled_segment(job, rest, size, all_bold, false, false, base_color);
                     break;
                 }
             }
             Some((idx, 2)) => {
-                append_styled_segment(&mut job, &rest[..idx], size, all_bold, false, false, base_color);
+                append_styled_segment(job, &rest[..idx], size, all_bold, false, false, base_color);
                 let after = &rest[idx + 2..];
                 if let Some(end) = after.find("~~") {
                     append_styled_segment(
-                        &mut job,
+                        job,
                         &after[..end],
                         size,
                         all_bold,
@@ -522,16 +614,16 @@ fn build_inline_layout_job(
                     );
                     rest = &after[end + 2..];
                 } else {
-                    append_styled_segment(&mut job, rest, size, all_bold, false, false, base_color);
+                    append_styled_segment(job, rest, size, all_bold, false, false, base_color);
                     break;
                 }
             }
             Some((idx, 3)) => {
-                append_styled_segment(&mut job, &rest[..idx], size, all_bold, false, false, base_color);
+                append_styled_segment(job, &rest[..idx], size, all_bold, false, false, base_color);
                 let after = &rest[idx + 1..];
                 if let Some(end) = after.find('*') {
                     append_styled_segment(
-                        &mut job,
+                        job,
                         &after[..end],
                         size,
                         all_bold,
@@ -541,18 +633,16 @@ fn build_inline_layout_job(
                     );
                     rest = &after[end + 1..];
                 } else {
-                    append_styled_segment(&mut job, rest, size, all_bold, false, false, base_color);
+                    append_styled_segment(job, rest, size, all_bold, false, false, base_color);
                     break;
                 }
             }
             _ => {
-                append_styled_segment(&mut job, rest, size, all_bold, false, false, base_color);
+                append_styled_segment(job, rest, size, all_bold, false, false, base_color);
                 break;
             }
         }
     }
-
-    job
 }
 
 fn find_single_asterisk(s: &str) -> Option<usize> {

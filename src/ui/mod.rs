@@ -1,3 +1,4 @@
+pub mod icons;
 pub mod ide_app;
 pub mod theme;
 

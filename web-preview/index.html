@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light" data-accent="ink" data-density="comfortable">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Castforge — Autonomous Coding Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&family=JetBrains+Mono:wght@400;500&family=Manrope:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Full-Height Left Sidebar Rail -->
+    <aside id="sidebar" class="sidebar" aria-label="Workspace navigation">
+      <div class="sidebar-top">
+        <div class="sidebar-top-group">
+          <button id="btnCollapseRail" class="icon-btn" type="button" title="Toggle sidebar" aria-label="Toggle sidebar">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="11" rx="2" />
+              <line x1="6" y1="2.5" x2="6" y2="13.5" />
+            </svg>
+          </button>
+          <button id="btnOpenSearch" class="icon-btn" type="button" title="Search workspace (Ctrl+K)" aria-label="Search workspace">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="7.25" cy="7.25" r="4.5" />
+              <line x1="10.6" y1="10.6" x2="13.5" y2="13.5" />
+            </svg>
+          </button>
+        </div>
+        <div class="sidebar-top-group">
+          <button id="btnNavBack" class="icon-btn" type="button" title="Back" aria-label="Back">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="12.5" y1="8" x2="3.5" y2="8" />
+              <polyline points="7.5 4 3.5 8 7.5 12" />
+            </svg>
+          </button>
+          <button id="btnNavForward" class="icon-btn" type="button" title="Forward" aria-label="Forward">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="3.5" y1="8" x2="12.5" y2="8" />
+              <polyline points="8.5 4 12.5 8 8.5 12" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <nav class="primary-nav" aria-label="Primary sections">
+        <button class="rail-item" data-nav="new" type="button">
+          <svg class="rail-icon icon-new" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.5 2.5L2.5 7l4.2 1.8L8.5 13l5-10.5z" fill="currentColor" fill-opacity="0.12" />
+          </svg>
+          <span>New Chat</span>
+        </button>
+        <button class="rail-item" data-nav="automations" type="button">
+          <svg class="rail-icon icon-auto" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="5" width="10" height="7.5" rx="2" fill="currentColor" fill-opacity="0.1" />
+            <line x1="8" y1="2.5" x2="8" y2="5" />
+            <circle cx="6.2" cy="8.7" r="0.85" fill="currentColor" stroke="none" />
+            <circle cx="9.8" cy="8.7" r="0.85" fill="currentColor" stroke="none" />
+          </svg>
+          <span>Automations</span>
+        </button>
+        <button class="rail-item" data-nav="customize" type="button">
+          <svg class="rail-icon icon-custom" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1" fill="currentColor" fill-opacity="0.1" />
+            <rect x="9" y="2.5" width="4.5" height="4.5" rx="1" fill="currentColor" fill-opacity="0.1" />
+            <rect x="2.5" y="9" width="4.5" height="4.5" rx="1" fill="currentColor" fill-opacity="0.1" />
+            <line x1="11.25" y1="9.2" x2="11.25" y2="13.3" />
+            <line x1="9.2" y1="11.25" x2="13.3" y2="11.25" />
+          </svg>
+          <span>Customize</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-scroll">
+        <div class="rail-section-header">
+          <span>Projects</span>
+        </div>
+        <div id="projectsList" class="rail-list"></div>
+
+        <div class="rail-section-header rail-section-repos">
+          <span>Repositories</span>
+          <div class="rail-section-actions">
+            <button id="btnFilterRepos" class="mini-icon-btn" type="button" title="Filter repositories" aria-label="Filter repositories">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+                <line x1="2.5" y1="4.5" x2="13.5" y2="4.5" />
+                <line x1="4.5" y1="8" x2="11.5" y2="8" />
+                <line x1="6.5" y1="11.5" x2="9.5" y2="11.5" />
+              </svg>
+            </button>
+            <button id="btnAddRepo" class="mini-icon-btn" type="button" title="Open workspace folder" aria-label="Open workspace folder">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.5 4.5a1.5 1.5 0 0 1 1.5-1.5h2.6l1.3 1.5H12a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5H4a1.5 1.5 0 0 1-1.5-1.5v-7.5z" />
+                <line x1="8" y1="7.2" x2="8" y2="10.8" />
+                <line x1="6.2" y1="9" x2="9.8" y2="9" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="repoFilterWrap" class="repo-filter-wrap hidden">
+          <input id="repoFilterInput" class="repo-filter-input" type="text" placeholder="Filter threads..." aria-label="Filter repository threads" />
+        </div>
+        <div id="reposList" class="rail-list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="btnUserProfile" class="user-profile-btn" type="button">
+          <span class="user-avatar" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+              <defs>
+                <linearGradient id="avGrad" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#E7D7C9" />
+                  <stop offset="100%" stop-color="#C9A88E" />
+                </linearGradient>
+              </defs>
+              <circle cx="12" cy="12" r="12" fill="url(#avGrad)" />
+              <circle cx="12" cy="9.4" r="3.6" fill="#5A3E30" />
+              <path d="M5.5 21c.8-3.6 3.2-5.4 6.5-5.4s5.7 1.8 6.5 5.4" fill="#3D2B22" />
+            </svg>
+          </span>
+          <span class="user-name">Anurudh Pratap</span>
+        </button>
+        <button id="btnFooterSettings" class="icon-btn" type="button" title="Appearance, Models & Vault Settings" aria-label="Customize and Vault Settings">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.2" />
+            <path d="M13.1 9.6a1.1 1.1 0 0 0 .22 1.2l.04.04a1.3 1.3 0 1 1-1.84 1.84l-.04-.04a1.1 1.1 0 0 0-1.2-.22 1.1 1.1 0 0 0-.66 1v.12a1.3 1.3 0 1 1-2.6 0v-.06a1.1 1.1 0 0 0-.72-1 1.1 1.1 0 0 0-1.2.22l-.04.04a1.3 1.3 0 1 1-1.84-1.84l.04-.04a1.1 1.1 0 0 0 .22-1.2 1.1 1.1 0 0 0-1-.66h-.12a1.3 1.3 0 1 1 0-2.6h.06a1.1 1.1 0 0 0 1-.72 1.1 1.1 0 0 0-.22-1.2l-.04-.04a1.3 1.3 0 1 1 1.84-1.84l.04.04a1.1 1.1 0 0 0 1.2.22h.05a1.1 1.1 0 0 0 .66-1v-.12a1.3 1.3 0 1 1 2.6 0v.06a1.1 1.1 0 0 0 .66 1 1.1 1.1 0 0 0 1.2-.22l.04-.04a1.3 1.3 0 1 1 1.84 1.84l-.04.04a1.1 1.1 0 0 0-.22 1.2v.05a1.1 1.1 0 0 0 1 .66h.12a1.3 1.3 0 1 1 0 2.6h-.06a1.1 1.1 0 0 0-1 .66z" />
+          </svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Right Workspace -->
+    <div class="workspace-frame">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btnExpandRail" class="icon-btn hidden" type="button" title="Show sidebar" aria-label="Show sidebar">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="11" rx="2" />
+              <line x1="6" y1="2.5" x2="6" y2="13.5" />
+            </svg>
+          </button>
+          <span id="topbarTitlePill" class="topbar-title-pill">Usage dashboard</span>
+        </div>
+        <div class="topbar-right">
+          <div class="more-menu-anchor">
+            <button id="btnTopMore" class="icon-btn" type="button" title="Theme, layout & thread actions" aria-label="View options and theme" aria-expanded="false">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <circle cx="3.5" cy="8" r="1.15" />
+                <circle cx="8" cy="8" r="1.15" />
+                <circle cx="12.5" cy="8" r="1.15" />
+              </svg>
+            </button>
+            <div id="topMoreMenu" class="popover-menu hidden" role="menu">
+              <button id="btnToggleTheme" class="popover-item" type="button" role="menuitem">Switch to Dark Mode</button>
+              <button id="btnMenuAppearance" class="popover-item" type="button" role="menuitem">Fonts, Colors &amp; Layout</button>
+              <button id="btnMenuSwarm" class="popover-item" type="button" role="menuitem">Projects &amp; Coordinator Map</button>
+              <button id="btnMenuCopyThread" class="popover-item" type="button" role="menuitem">Copy Thread Markdown</button>
+              <button id="btnMenuResetDemo" class="popover-item" type="button" role="menuitem">Reset Pending Diff Hunks</button>
+            </div>
+          </div>
+          <button id="btnToggleDrawer" class="icon-btn" type="button" title="Toggle Review, Files, Preview & Shell Drawer" aria-label="Toggle right workbench drawer">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="11" rx="2" />
+              <line x1="10.2" y1="2.5" x2="10.2" y2="13.5" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace-body">
+        <main id="mainCanvas" class="main-canvas">
+          <div id="toastNotice" class="toast-notice hidden" role="status" aria-live="polite">
+            <span id="toastText"></span>
+            <button id="btnDismissToast" class="toast-close" type="button" aria-label="Dismiss notice">×</button>
+          </div>
+
+          <!-- PAGE 1: Thread View -->
+          <section id="viewThread" class="view-section view-thread">
+            <div id="threadScroll" class="thread-scroll">
+              <div id="threadColumn" class="thread-column"></div>
+            </div>
+
+            <div id="jumpBottomWrap" class="jump-bottom-wrap hidden">
+              <button id="btnJumpBottom" class="jump-bottom-pill" type="button">↓ Jump to latest</button>
+            </div>
+
+            <div class="composer-dock">
+              <div class="composer-inner">
+                <div id="composerPalette" class="composer-palette hidden" role="listbox" aria-label="Autocomplete suggestions"></div>
+                <div id="attachmentsRow" class="attachments-row hidden"></div>
+
+                <div id="composerPill" class="composer-pill">
+                  <button id="btnComposerAdd" class="composer-plus-btn" type="button" title="Attach image or file (or drag & drop anywhere)" aria-label="Attach image or file">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+                      <line x1="8" y1="3" x2="8" y2="13" />
+                      <line x1="3" y1="8" x2="13" y2="8" />
+                    </svg>
+                  </button>
+                  <input id="hiddenFileInput" type="file" accept="image/png,image/jpeg,image/webp,.ts,.tsx,.rs,.js,.html,.css,.md,.json" multiple class="sr-only" />
+                  <textarea
+                    id="composerInput"
+                    class="composer-textarea"
+                    rows="1"
+                    placeholder="Send follow-up"
+                    aria-label="Send follow-up message"
+                  ></textarea>
+
+                  <div class="composer-right-controls">
+                    <div class="model-picker-anchor">
+                      <button id="btnModelPicker" class="model-picker-btn" type="button" aria-expanded="false">
+                        <span id="activeModelLabel">Nemotron 120B</span>
+                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <polyline points="4.5 6.5 8 10 11.5 6.5" />
+                        </svg>
+                      </button>
+                      <div id="modelPickerMenu" class="popover-menu model-popover hidden" role="menu"></div>
+                    </div>
+
+                    <button id="btnComposerSend" class="composer-send-btn" type="button" title="Send message (Enter)" aria-label="Send message">
+                      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <line x1="8" y1="12.5" x2="8" y2="3.5" />
+                        <polyline points="4.5 7 8 3.5 11.5 7" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="composer-meta-row">
+                  <div class="composer-meta-left">
+                    <button id="btnBranchSwitch" class="meta-link-btn" type="button" title="Switch git worktree branch">
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="5" cy="4" r="1.5" />
+                        <circle cx="5" cy="12" r="1.5" />
+                        <circle cx="11" cy="6.5" r="1.5" />
+                        <line x1="5" y1="5.5" x2="5" y2="10.5" />
+                        <path d="M5 9.5c0-2 6-1 6-3" />
+                      </svg>
+                      <span id="branchLabel">usage-dashboard</span>
+                      <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="4.5 6.5 8 10 11.5 6.5" />
+                      </svg>
+                    </button>
+
+                    <button id="btnModeSwitch" class="meta-link-btn" type="button" title="Cycle execution mode (Local / Ask / Plan / Auto)">
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="2.5" y="3.5" width="11" height="7.5" rx="1.2" />
+                        <line x1="1.5" y1="12.5" x2="14.5" y2="12.5" />
+                      </svg>
+                      <span id="modeLabel">Local</span>
+                    </button>
+
+                    <button id="btnEffortSwitch" class="meta-link-btn" type="button" title="Cycle reasoning effort">
+                      <span id="effortLabel">Medium</span>
+                    </button>
+                  </div>
+
+                  <div class="composer-meta-right" title="Context window usage">
+                    <svg class="ctx-ring" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                      <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-opacity="0.2" stroke-width="1.7" />
+                      <circle id="ctxRingArc" cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-dasharray="37.7" stroke-dashoffset="34.3" transform="rotate(-90 8 8)" />
+                    </svg>
+                    <span id="ctxPctLabel" class="tabular-nums">9%</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- PAGE 2: Projects, Coordinators, Worktrees & BM25 Search -->
+          <section id="viewProjects" class="view-section hidden">
+            <div class="page-scroll">
+              <div class="page-container">
+                <div class="page-header">
+                  <div>
+                    <h1 class="page-title">Projects &amp; Agent Coordinators</h1>
+                    <p class="page-subtitle">Orchestrate parallel git worktrees, inspect shared context, and search symbols across your workspace.</p>
+                  </div>
+                  <button id="btnToggleWorktreeForm" class="primary-btn" type="button">Spawn Worktree Agent</button>
+                </div>
+
+                <!-- Inline Worktree Creation Form -->
+                <form id="worktreeCreateForm" class="section-card hidden">
+                  <div class="section-card-head">
+                    <div>
+                      <h2 class="section-card-title">Create Isolated Git Worktree</h2>
+                      <div class="section-card-meta">Runs parallel agent edits without touching your active checkout.</div>
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="field-label">
+                      <span>Branch name</span>
+                      <input id="worktreeBranchInput" class="field-input" type="text" placeholder="wt/feature-auth" />
+                    </label>
+                    <label class="field-label">
+                      <span>Coordinator lane</span>
+                      <select id="worktreeRoleSelect" class="field-input">
+                        <option value="Engineer">Engineer</option>
+                        <option value="Designer">Designer</option>
+                        <option value="PM">PM</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="form-actions" style="margin-top:12px">
+                    <button class="primary-btn" type="submit">Create Worktree</button>
+                    <button id="btnCancelWorktree" class="secondary-btn" type="button">Cancel</button>
+                  </div>
+                </form>
+
+                <!-- Image 2 Coordinator Topology -->
+                <div class="topology-grid" id="swarmTopology">
+                  <div class="topology-row">
+                    <div class="topology-label">Teammates</div>
+                    <div class="topology-cols">
+                      <div class="topo-card topo-person"><span class="mini-av av-eng">EN</span><span>Engineer</span></div>
+                      <div class="topo-card topo-person"><span class="mini-av av-des">DE</span><span>Designer</span></div>
+                      <div class="topo-card topo-person"><span class="mini-av av-pm">PM</span><span>PM</span></div>
+                    </div>
+                  </div>
+                  <div class="topology-connectors">
+                    <div></div>
+                    <div class="topology-cols">
+                      <div class="dotted-v"></div>
+                      <div class="dotted-v"></div>
+                      <div class="dotted-v"></div>
+                    </div>
+                  </div>
+                  <div class="topology-row">
+                    <div class="topology-label">Coordinators</div>
+                    <div class="topology-cols topology-cols-coords">
+                      <div class="topo-card topo-coord">Coordinator</div>
+                      <div class="topo-h-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+                      <div class="topo-card topo-coord">Coordinator</div>
+                      <div class="topo-h-dots has-node" aria-hidden="true"><span class="node-dark"></span><span></span><span></span></div>
+                      <div class="topo-card topo-coord">Coordinator</div>
+                    </div>
+                  </div>
+                  <div class="topology-connectors">
+                    <div></div>
+                    <div class="topology-cols">
+                      <div class="dotted-v"></div>
+                      <div class="dotted-v has-dot-mid"></div>
+                      <div class="dotted-v has-dot-bot"></div>
+                    </div>
+                  </div>
+                  <div class="topology-row">
+                    <div class="topology-label">Agents</div>
+                    <div class="topology-cols" id="topoAgentsCols"></div>
+                  </div>
+                  <div class="topology-connectors">
+                    <div></div>
+                    <div class="topology-cols">
+                      <div class="dotted-v has-dot-bot"></div>
+                      <div class="dotted-v has-dot-mid"></div>
+                      <div class="dotted-v"></div>
+                    </div>
+                  </div>
+                  <div class="topology-row">
+                    <div class="topology-label">Shared context</div>
+                    <div class="shared-context-bar" id="sharedContextBar">
+                      <button class="ctx-pill-card active" data-ctx="Plans" type="button">Plans</button>
+                      <button class="ctx-pill-card" data-ctx="Docs" type="button">Docs</button>
+                      <button class="ctx-pill-card" data-ctx="Designs" type="button">Designs</button>
+                      <button class="ctx-pill-card" data-ctx="Tasks" type="button">Tasks</button>
+                      <button class="ctx-pill-card" data-ctx="Skills" type="button">Skills</button>
+                      <button class="ctx-pill-card" data-ctx="Memories" type="button">Memories</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Shared Context Inspector -->
+                <div id="sharedContextInspector" class="context-inspector-panel"></div>
+
+                <!-- Worktrees & BM25 Symbol Search -->
+                <div class="split-2">
+                  <div class="section-card">
+                    <div class="section-card-head">
+                      <div>
+                        <h2 class="section-card-title">Active Git Worktrees</h2>
+                        <div class="section-card-meta">Isolated branches synchronized with coordinator threads</div>
+                      </div>
+                    </div>
+                    <div id="worktreesList" class="stack-md"></div>
+                  </div>
+
+                  <div class="section-card">
+                    <div class="section-card-head">
+                      <div>
+                        <h2 class="section-card-title">BM25 Symbol &amp; File Search</h2>
+                        <div class="section-card-meta">Instant ranked lookup across repository declarations</div>
+                      </div>
+                    </div>
+                    <input id="bm25SearchInput" class="field-input" style="width:100%;margin-bottom:8px" type="text" placeholder="Search symbol (e.g. exportUsageCsv, UsageDashboard, clickhouse)..." aria-label="Search workspace symbols" />
+                    <div id="bm25Results"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- PAGE 3: Automations, Launch Bot & DAG Workflows -->
+          <section id="viewAutomations" class="view-section hidden">
+            <div class="page-scroll">
+              <div class="page-container">
+                <div class="page-header">
+                  <div>
+                    <h1 class="page-title">Automations &amp; DAG Workflows</h1>
+                    <p class="page-subtitle">Review Launch Bot approvals and run scheduled multi-step agent pipelines with automatic pass/fail routing.</p>
+                  </div>
+                  <div class="form-actions" style="margin-top:0">
+                    <button id="btnToggleNewWorkflow" class="secondary-btn" type="button">New Workflow</button>
+                    <button id="btnRunWorkflowNow" class="primary-btn" type="button">Run Pipeline Now</button>
+                  </div>
+                </div>
+
+                <!-- New Workflow Inline Builder -->
+                <form id="newWorkflowForm" class="section-card hidden">
+                  <div class="section-card-head">
+                    <div>
+                      <h2 class="section-card-title">Create Scheduled DAG Workflow</h2>
+                      <div class="section-card-meta">Runs diagnostics, attempts surgical fix in a worktree, and queues a Launch Bot approval gate.</div>
+                    </div>
+                  </div>
+                  <div class="form-row-3">
+                    <label class="field-label">
+                      <span>Workflow name</span>
+                      <input id="wfNameInput" class="field-input" type="text" placeholder="PR Security & Lint Gate" />
+                    </label>
+                    <label class="field-label">
+                      <span>Schedule / Trigger</span>
+                      <input id="wfScheduleInput" class="field-input" type="text" placeholder="Daily 06:00 UTC" />
+                    </label>
+                    <label class="field-label">
+                      <span>Verification command</span>
+                      <input id="wfCommandInput" class="field-input" type="text" placeholder="cargo test && pnpm lint" />
+                    </label>
+                  </div>
+                  <div id="wfFormError" class="vault-msg err hidden" style="margin-top:10px"></div>
+                  <div class="form-actions" style="margin-top:12px">
+                    <button class="primary-btn" type="submit">Add Workflow</button>
+                    <button id="btnCancelWorkflow" class="secondary-btn" type="button">Cancel</button>
+                  </div>
+                </form>
+
+                <div id="workflowsContainer" class="stack-lg"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- PAGE 4: Customize (Appearance & Layout / Models & Vault / MCP & Skills / Benchmarks) -->
+          <section id="viewCustomize" class="view-section hidden">
+            <div class="page-scroll">
+              <div class="page-container">
+                <div class="page-header">
+                  <div>
+                    <h1 class="page-title">Customize Studio</h1>
+                    <p class="page-subtitle">Configure themes, typography, layout geometry, encrypted API keys, MCP tools, and deterministic benchmarks.</p>
+                  </div>
+                </div>
+
+                <div class="segmented-bar" role="tablist" aria-label="Customize sections">
+                  <button class="segmented-tab active" data-custom-tab="appearance" type="button" role="tab" aria-selected="true">Appearance &amp; Layout</button>
+                  <button class="segmented-tab" data-custom-tab="vault" type="button" role="tab" aria-selected="false">Models &amp; Vault</button>
+                  <button class="segmented-tab" data-custom-tab="mcp" type="button" role="tab" aria-selected="false">MCP &amp; Skills</button>
+                  <button class="segmented-tab" data-custom-tab="benchmarks" type="button" role="tab" aria-selected="false">Benchmarks</button>
+                </div>
+
+                <div id="customizeTabBody" class="stack-lg"></div>
+              </div>
+            </div>
+          </section>
+        </main>
+
+        <!-- Right Split Workbench Drawer -->
+        <aside id="rightDrawer" class="right-drawer hidden" aria-label="Code and Diff Workbench">
+          <div class="drawer-header">
+            <div class="drawer-tabs" role="tablist">
+              <button class="drawer-tab active" data-drawer-tab="diff" type="button" role="tab" aria-selected="true">Review</button>
+              <button class="drawer-tab" data-drawer-tab="files" type="button" role="tab" aria-selected="false">Files</button>
+              <button class="drawer-tab" data-drawer-tab="preview" type="button" role="tab" aria-selected="false">Preview</button>
+              <button class="drawer-tab" data-drawer-tab="shell" type="button" role="tab" aria-selected="false">Shell</button>
+              <button class="drawer-tab" data-drawer-tab="history" type="button" role="tab" aria-selected="false">History</button>
+            </div>
+            <button id="btnCloseDrawer" class="icon-btn" type="button" title="Close workbench" aria-label="Close workbench">×</button>
+          </div>
+          <div id="drawerBody" class="drawer-body"></div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- Drag & Drop Overlay -->
+  <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-overlay-card">
+      <div class="drop-overlay-title">Drop files or screenshots to attach</div>
+      <div class="drop-overlay-sub">Images attach directly for vision prompts · Code files attach as @file context</div>
+    </div>
+  </div>
+
+  <!-- Ctrl+K Search Modal -->
+  <div id="searchModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Quick search">
+    <div class="modal-card">
+      <input id="searchModalInput" class="modal-search-input" type="text" placeholder="Search files, pages, threads, or commands..." aria-label="Search workspace files and threads" />
+      <div id="searchModalResults" class="modal-results"></div>
+      <div class="modal-footer">
+        <span>↑↓ Navigate · Enter Open · Esc Close</span>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
