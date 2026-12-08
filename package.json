@@ -1,0 +1,13 @@
+{
+  "name": "castforge-native-studio",
+  "version": "3.5.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node web-preview/server.mjs",
+    "start": "node web-preview/server.mjs",
+    "build": "node --test web-preview/logic.test.mjs",
+    "test": "node --test web-preview/logic.test.mjs",
+    "lint": "node --check web-preview/server.mjs && node --check web-preview/app.js && node --check web-preview/logic.mjs"
+  }
+}

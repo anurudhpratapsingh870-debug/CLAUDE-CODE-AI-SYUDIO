@@ -321,7 +321,8 @@ pub fn merge_disk_refresh_preserving_dirty(
     Ok(fresh)
 }
 
-/// Persists a single file safely inside the workspace root.
+/// Persists a single file safely inside the workspace root using an atomic sibling temp file + rename
+/// so that interrupted or disk-full writes never corrupt or truncate the existing target file.
 pub fn write_confined_file(
     workspace_root: &Path,
     relative_path: &str,
@@ -334,10 +335,34 @@ pub fn write_confined_file(
         );
     }
     let target = resolve_confined_path(workspace_root, relative_path)?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Invalid target path without parent directory"))?;
+    fs::create_dir_all(parent)?;
+
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "target".to_string());
+    let tmp_path = parent.join(format!(
+        ".{}.castforge-atomic-{}.tmp",
+        file_name,
+        uuid::Uuid::new_v4()
+    ));
+
+    if let Err(write_err) = fs::write(&tmp_path, content) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(write_err.into());
     }
-    fs::write(&target, content)?;
+
+    if fs::rename(&tmp_path, &target).is_err() {
+        let _ = fs::remove_file(&target);
+        if let Err(rename_err) = fs::rename(&tmp_path, &target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(rename_err.into());
+        }
+    }
+
     Ok(target)
 }
 

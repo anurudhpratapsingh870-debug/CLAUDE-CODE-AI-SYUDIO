@@ -17,8 +17,8 @@ use crate::engine::patch_engine::{
     apply_line_range_edit, apply_surgical_edit, read_file_line_slice, SurgicalPatchRequest,
 };
 use crate::engine::reliability_guard::{
-    is_workspace_trusted, scan_untrusted_text, wrap_untrusted_tool_output, ToolLoopGuard,
-    DEFAULT_MISSION_BUDGET_USD, MAX_SUBAGENT_DEPTH,
+    inspect_model_output_health, is_workspace_trusted, scan_untrusted_text,
+    wrap_untrusted_tool_output, ToolLoopGuard, DEFAULT_MISSION_BUDGET_USD, MAX_SUBAGENT_DEPTH,
 };
 use crate::engine::repo_index::{glob_match, LargeRepoIndex};
 use crate::engine::sandbox::{
@@ -1214,6 +1214,20 @@ WORKFLOW:\n\
         }
 
         if !response.text.trim().is_empty() {
+            if let Some(health_warn) = inspect_model_output_health(&response.text) {
+                emit_trace(
+                    trace_tx,
+                    agent_name,
+                    worktree_branch.clone(),
+                    turn,
+                    "output_health",
+                    "error",
+                    health_warn.clone(),
+                    None,
+                    None,
+                );
+                notes.push(health_warn);
+            }
             if let Some(tx) = &control.assistant_text_tx {
                 let _ = tx.send(response.text.trim().to_string());
             }
@@ -1542,6 +1556,22 @@ WORKFLOW:\n\
                 break;
             }
         }
+    }
+
+    // Honest Verification & Anti-False-Completion Gate (Checklist #16):
+    // Never claim a clean completion if compiler diagnostics still report unresolved errors.
+    if diagnostics.error_count > 0 {
+        let honest_banner = format!(
+            "> **Verification Incomplete**: Compiler check (`{}`) reported {} unresolved error(s) after {} self-heal attempt(s). Review diagnostics before accepting changes.\n\n",
+            diagnostics.tool_used, diagnostics.error_count, heal_attempts
+        );
+        if !final_summary.contains("Verification Incomplete") {
+            final_summary = format!("{}{}", honest_banner, final_summary);
+        }
+        notes.push(format!(
+            "Verification gate failed: {} error(s) remain in {}",
+            diagnostics.error_count, diagnostics.tool_used
+        ));
     }
 
     let reasoning_opt = if reasoning_acc.trim().is_empty() {

@@ -36,6 +36,7 @@ use crate::engine::mcp_client::{load_mcp_config, probe_all_mcp_servers, McpServe
 use crate::engine::pty_terminal::{PersistentPtySession, PtyShellKind};
 use crate::engine::reliability_guard::{
     inspect_workspace_trust_risks, is_workspace_trusted, revoke_workspace_trust, trust_workspace,
+    validate_turn_event_owner, MessageQueueGuard, PrelaunchSuiteReport, QueuedMessageStatus,
     WorkspaceTrustReport, DEFAULT_MISSION_BUDGET_USD,
 };
 use crate::engine::repo_index::LargeRepoIndex;
@@ -97,6 +98,7 @@ pub(super) enum DrawerTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CustomizeTab {
+    Appearance,
     AgentsMd,
     Hooks,
     Mcp,
@@ -129,16 +131,46 @@ pub(super) enum BgEvent {
         notice: String,
     },
     VaultStatusesLoaded(Vec<VaultStatus>),
-    MissionTrace(AgentTraceStep),
-    AgentTodosUpdated(Vec<AgentTodoItem>),
-    LiveFileEdited(AutonomousFileEdit),
-    AgentApprovalRequested(PendingAgentApproval),
-    AgentPartialText(String),
-    AgentStreamDelta(StreamDelta),
-    AgentContextTokens(u64),
+    MissionTrace {
+        run_id: u64,
+        workspace_root: PathBuf,
+        step: AgentTraceStep,
+    },
+    AgentTodosUpdated {
+        run_id: u64,
+        workspace_root: PathBuf,
+        todos: Vec<AgentTodoItem>,
+    },
+    LiveFileEdited {
+        run_id: u64,
+        workspace_root: PathBuf,
+        edit: AutonomousFileEdit,
+    },
+    AgentApprovalRequested {
+        run_id: u64,
+        workspace_root: PathBuf,
+        req: PendingAgentApproval,
+    },
+    AgentPartialText {
+        run_id: u64,
+        workspace_root: PathBuf,
+        text: String,
+    },
+    AgentStreamDelta {
+        run_id: u64,
+        workspace_root: PathBuf,
+        delta: StreamDelta,
+    },
+    AgentContextTokens {
+        run_id: u64,
+        workspace_root: PathBuf,
+        tokens: u64,
+    },
     LocalModelsDiscovered(Vec<ModelRoute>),
     CloudModelsDiscovered(Vec<ModelRoute>),
     MissionDone {
+        run_id: u64,
+        workspace_root: PathBuf,
         thread_id: String,
         result: Result<AutonomousMissionOutcome, String>,
     },
@@ -233,6 +265,9 @@ pub struct CastforgeNativeApp {
     pub(super) effort: ReasoningEffort,
     pub(super) enable_web_grounding: bool,
     pub(super) is_running_mission: bool,
+    pub(super) active_mission_run_id: u64,
+    pub(super) message_queue: MessageQueueGuard,
+    pub(super) prelaunch_suite_report: Option<PrelaunchSuiteReport>,
     pub(super) mission_started_at: Option<Instant>,
     pub(super) running_thread_id: Option<String>,
     pub(super) mission_cancel: Option<Arc<AtomicBool>>,
@@ -440,6 +475,9 @@ impl CastforgeNativeApp {
             effort: ReasoningEffort::Medium,
             enable_web_grounding: false,
             is_running_mission: false,
+            active_mission_run_id: 0,
+            message_queue: MessageQueueGuard::new(),
+            prelaunch_suite_report: None,
             mission_started_at: None,
             running_thread_id: None,
             mission_cancel: None,
@@ -970,12 +1008,30 @@ impl CastforgeNativeApp {
         if let Some(flag) = &self.mission_cancel {
             flag.store(true, Ordering::Relaxed);
         }
+        // Advance monotonic turn ID immediately so any late in-flight events from this cancelled run are dropped
+        self.active_mission_run_id = self.active_mission_run_id.wrapping_add(1);
+        self.is_running_mission = false;
+        self.mission_started_at = None;
+        self.mission_cancel = None;
+        self.live_streaming_text.clear();
+        self.live_streaming_reasoning.clear();
+        // Pause all queued follow-ups so a cancelled task NEVER triggers a queued message automatically
+        self.message_queue.pause_all_on_cancel_or_error();
         for mut req in self.pending_agent_approvals.drain(..) {
             if let Some(tx) = req.responder.take() {
                 let _ = tx.send(ApprovalDecision::Deny);
             }
         }
-        self.app_notice = Some(("Stopping active agent run cleanly...".to_string(), false));
+        if let Some(tid) = self.running_thread_id.take() {
+            if let Some(thread) = self.sessions.iter_mut().find(|s| s.id == tid) {
+                thread.status = "idle".to_string();
+            }
+            self.persist_sessions();
+        }
+        self.app_notice = Some((
+            "Stopped active agent run cleanly (queued follow-ups paused).".to_string(),
+            false,
+        ));
     }
 
     pub(super) fn save_prefs(&self) {
@@ -1037,9 +1093,14 @@ impl CastforgeNativeApp {
         let bg_tx = self.bg_tx.clone();
         let (trace_tx, mut trace_rx) = mpsc::unbounded_channel();
         let bg_tx_trace = bg_tx.clone();
+        let wf_root = root.clone();
         self.tokio_handle.spawn(async move {
             while let Some(step) = trace_rx.recv().await {
-                let _ = bg_tx_trace.send(BgEvent::MissionTrace(step));
+                let _ = bg_tx_trace.send(BgEvent::MissionTrace {
+                    run_id: 0,
+                    workspace_root: wf_root.clone(),
+                    step,
+                });
             }
         });
         self.tokio_handle.spawn(async move {
@@ -1107,6 +1168,12 @@ impl CastforgeNativeApp {
     }
 
     pub(super) fn reload_workspace(&mut self, new_root: PathBuf) {
+        if self.is_running_mission {
+            self.cancel_active_mission();
+        } else {
+            self.active_mission_run_id = self.active_mission_run_id.wrapping_add(1);
+            self.message_queue.pause_all_on_cancel_or_error();
+        }
         self.workspace_root = Some(new_root.clone());
         self.workspace_trusted = is_workspace_trusted(&new_root);
         self.workspace_trust_report = inspect_workspace_trust_risks(&new_root);
@@ -1266,7 +1333,31 @@ impl CastforgeNativeApp {
             .to_string();
         let has_attachments = !self.composer_image_attachments.is_empty()
             || !self.composer_file_attachments.is_empty();
-        if (raw.is_empty() && !has_attachments) || self.is_running_mission {
+        if raw.is_empty() && !has_attachments {
+            return;
+        }
+        if self.is_running_mission {
+            if let Some(root) = self.workspace_root.clone() {
+                let tid = self
+                    .running_thread_id
+                    .clone()
+                    .or_else(|| self.active_thread_id())
+                    .unwrap_or_else(|| "default".to_string());
+                let queued_text = if raw.is_empty() {
+                    "Analyze attached files/screenshots".to_string()
+                } else {
+                    raw
+                };
+                self.message_queue.enqueue(&tid, &root, queued_text);
+                self.composer_input.clear();
+                self.set_notice(
+                    format!(
+                        "Queued follow-up ({} waiting) — will run only if current task finishes cleanly.",
+                        self.message_queue.len()
+                    ),
+                    false,
+                );
+            }
             return;
         }
 
@@ -1657,6 +1748,8 @@ impl CastforgeNativeApp {
         self.context_tokens_used = 0;
         self.pending_agent_approvals.clear();
         self.is_running_mission = true;
+        self.active_mission_run_id = self.active_mission_run_id.wrapping_add(1);
+        let run_id = self.active_mission_run_id;
         self.mission_started_at = Some(Instant::now());
         self.running_thread_id = Some(thread_id.clone());
 
@@ -1675,57 +1768,92 @@ impl CastforgeNativeApp {
 
         let (trace_tx, mut trace_rx) = mpsc::unbounded_channel();
         let bg_tx_trace = bg_tx.clone();
+        let root_trace = root.clone();
         self.tokio_handle.spawn(async move {
             while let Some(step) = trace_rx.recv().await {
-                let _ = bg_tx_trace.send(BgEvent::MissionTrace(step));
+                let _ = bg_tx_trace.send(BgEvent::MissionTrace {
+                    run_id,
+                    workspace_root: root_trace.clone(),
+                    step,
+                });
             }
         });
 
         let (approval_tx, mut approval_rx) = mpsc::unbounded_channel();
         let bg_tx_apr = bg_tx.clone();
+        let root_apr = root.clone();
         self.tokio_handle.spawn(async move {
             while let Some(req) = approval_rx.recv().await {
-                let _ = bg_tx_apr.send(BgEvent::AgentApprovalRequested(req));
+                let _ = bg_tx_apr.send(BgEvent::AgentApprovalRequested {
+                    run_id,
+                    workspace_root: root_apr.clone(),
+                    req,
+                });
             }
         });
 
         let (todo_tx, mut todo_rx) = mpsc::unbounded_channel();
         let bg_tx_todo = bg_tx.clone();
+        let root_todo = root.clone();
         self.tokio_handle.spawn(async move {
             while let Some(todos) = todo_rx.recv().await {
-                let _ = bg_tx_todo.send(BgEvent::AgentTodosUpdated(todos));
+                let _ = bg_tx_todo.send(BgEvent::AgentTodosUpdated {
+                    run_id,
+                    workspace_root: root_todo.clone(),
+                    todos,
+                });
             }
         });
 
         let (edit_tx, mut edit_rx) = mpsc::unbounded_channel();
         let bg_tx_edit = bg_tx.clone();
+        let root_edit = root.clone();
         self.tokio_handle.spawn(async move {
             while let Some(edit) = edit_rx.recv().await {
-                let _ = bg_tx_edit.send(BgEvent::LiveFileEdited(edit));
+                let _ = bg_tx_edit.send(BgEvent::LiveFileEdited {
+                    run_id,
+                    workspace_root: root_edit.clone(),
+                    edit,
+                });
             }
         });
 
         let (partial_tx, mut partial_rx) = mpsc::unbounded_channel();
         let bg_tx_partial = bg_tx.clone();
+        let root_partial = root.clone();
         self.tokio_handle.spawn(async move {
-            while let Some(txt) = partial_rx.recv().await {
-                let _ = bg_tx_partial.send(BgEvent::AgentPartialText(txt));
+            while let Some(text) = partial_rx.recv().await {
+                let _ = bg_tx_partial.send(BgEvent::AgentPartialText {
+                    run_id,
+                    workspace_root: root_partial.clone(),
+                    text,
+                });
             }
         });
 
         let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
         let bg_tx_stream = bg_tx.clone();
+        let root_stream = root.clone();
         self.tokio_handle.spawn(async move {
             while let Some(delta) = stream_rx.recv().await {
-                let _ = bg_tx_stream.send(BgEvent::AgentStreamDelta(delta));
+                let _ = bg_tx_stream.send(BgEvent::AgentStreamDelta {
+                    run_id,
+                    workspace_root: root_stream.clone(),
+                    delta,
+                });
             }
         });
 
         let (ctx_tx, mut ctx_rx) = mpsc::unbounded_channel();
         let bg_tx_ctx = bg_tx.clone();
+        let root_ctx = root.clone();
         self.tokio_handle.spawn(async move {
             while let Some(tokens) = ctx_rx.recv().await {
-                let _ = bg_tx_ctx.send(BgEvent::AgentContextTokens(tokens));
+                let _ = bg_tx_ctx.send(BgEvent::AgentContextTokens {
+                    run_id,
+                    workspace_root: root_ctx.clone(),
+                    tokens,
+                });
             }
         });
 
@@ -1760,7 +1888,12 @@ impl CastforgeNativeApp {
             )
             .await
             .map_err(|e| e.to_string());
-            let _ = bg_tx.send(BgEvent::MissionDone { thread_id, result });
+            let _ = bg_tx.send(BgEvent::MissionDone {
+                run_id,
+                workspace_root: root,
+                thread_id,
+                result,
+            });
         });
     }
 
@@ -1952,48 +2085,200 @@ impl CastforgeNativeApp {
                         }
                     }
                 }
-                BgEvent::MissionTrace(step) => {
-                    if step.turn > 0 {
-                        // Separate turn streaming buffer cleanly when tool execution starts
-                        if !self.live_streaming_text.is_empty()
-                            && !self.live_streaming_text.ends_with("\n\n")
-                        {
-                            self.live_streaming_text.push_str("\n\n");
+                BgEvent::MissionTrace {
+                    run_id,
+                    workspace_root,
+                    step,
+                } => {
+                    let valid = self
+                        .workspace_root
+                        .as_ref()
+                        .map(|active_ws| {
+                            (run_id == 0 && active_ws == &workspace_root)
+                                || validate_turn_event_owner(
+                                    self.active_mission_run_id,
+                                    run_id,
+                                    active_ws,
+                                    &workspace_root,
+                                )
+                        })
+                        .unwrap_or(false);
+                    if valid {
+                        if step.turn > 0 {
+                            if !self.live_streaming_text.is_empty()
+                                && !self.live_streaming_text.ends_with("\n\n")
+                            {
+                                self.live_streaming_text.push_str("\n\n");
+                            }
+                        }
+                        self.live_trace.push(step);
+                    }
+                }
+                BgEvent::AgentTodosUpdated {
+                    run_id,
+                    workspace_root,
+                    todos,
+                } => {
+                    if self
+                        .workspace_root
+                        .as_ref()
+                        .map(|ws| {
+                            validate_turn_event_owner(
+                                self.active_mission_run_id,
+                                run_id,
+                                ws,
+                                &workspace_root,
+                            )
+                        })
+                        .unwrap_or(false)
+                    {
+                        self.live_todos = todos;
+                    }
+                }
+                BgEvent::LiveFileEdited {
+                    run_id,
+                    workspace_root,
+                    edit,
+                } => {
+                    if self
+                        .workspace_root
+                        .as_ref()
+                        .map(|ws| {
+                            validate_turn_event_owner(
+                                self.active_mission_run_id,
+                                run_id,
+                                ws,
+                                &workspace_root,
+                            )
+                        })
+                        .unwrap_or(false)
+                    {
+                        apply_edits_preserving_baseline(&mut self.files, std::slice::from_ref(&edit));
+                        if self.active_diff_file_idx.is_none() {
+                            self.active_diff_file_idx =
+                                self.files.iter().position(|f| f.relative_path == edit.path);
                         }
                     }
-                    self.live_trace.push(step);
                 }
-                BgEvent::AgentTodosUpdated(todos) => {
-                    self.live_todos = todos;
-                }
-                BgEvent::LiveFileEdited(edit) => {
-                    apply_edits_preserving_baseline(&mut self.files, std::slice::from_ref(&edit));
-                    if self.active_diff_file_idx.is_none() {
-                        self.active_diff_file_idx =
-                            self.files.iter().position(|f| f.relative_path == edit.path);
+                BgEvent::AgentApprovalRequested {
+                    run_id,
+                    workspace_root,
+                    mut req,
+                } => {
+                    if self
+                        .workspace_root
+                        .as_ref()
+                        .map(|ws| {
+                            validate_turn_event_owner(
+                                self.active_mission_run_id,
+                                run_id,
+                                ws,
+                                &workspace_root,
+                            )
+                        })
+                        .unwrap_or(false)
+                    {
+                        self.pending_agent_approvals.push(req);
+                    } else if let Some(tx) = req.responder.take() {
+                        let _ = tx.send(ApprovalDecision::Deny);
                     }
                 }
-                BgEvent::AgentApprovalRequested(req) => {
-                    self.pending_agent_approvals.push(req);
-                }
-                BgEvent::AgentPartialText(txt) => {
-                    self.live_partial_texts.push(txt);
-                    if self.live_partial_texts.len() > 6 {
-                        self.live_partial_texts.remove(0);
+                BgEvent::AgentPartialText {
+                    run_id,
+                    workspace_root,
+                    text,
+                } => {
+                    if self
+                        .workspace_root
+                        .as_ref()
+                        .map(|ws| {
+                            validate_turn_event_owner(
+                                self.active_mission_run_id,
+                                run_id,
+                                ws,
+                                &workspace_root,
+                            )
+                        })
+                        .unwrap_or(false)
+                    {
+                        self.live_partial_texts.push(text);
+                        if self.live_partial_texts.len() > 6 {
+                            self.live_partial_texts.remove(0);
+                        }
                     }
                 }
-                BgEvent::AgentStreamDelta(delta) => match delta {
-                    StreamDelta::Text(chunk) => {
-                        self.live_streaming_text.push_str(&chunk);
+                BgEvent::AgentStreamDelta {
+                    run_id,
+                    workspace_root,
+                    delta,
+                } => {
+                    if self
+                        .workspace_root
+                        .as_ref()
+                        .map(|ws| {
+                            validate_turn_event_owner(
+                                self.active_mission_run_id,
+                                run_id,
+                                ws,
+                                &workspace_root,
+                            )
+                        })
+                        .unwrap_or(false)
+                    {
+                        match delta {
+                            StreamDelta::Text(chunk) => {
+                                self.live_streaming_text.push_str(&chunk);
+                            }
+                            StreamDelta::Reasoning(chunk) => {
+                                self.live_streaming_reasoning.push_str(&chunk);
+                            }
+                        }
                     }
-                    StreamDelta::Reasoning(chunk) => {
-                        self.live_streaming_reasoning.push_str(&chunk);
-                    }
-                },
-                BgEvent::AgentContextTokens(tokens) => {
-                    self.context_tokens_used = tokens;
                 }
-                BgEvent::MissionDone { thread_id, result } => {
+                BgEvent::AgentContextTokens {
+                    run_id,
+                    workspace_root,
+                    tokens,
+                } => {
+                    if self
+                        .workspace_root
+                        .as_ref()
+                        .map(|ws| {
+                            validate_turn_event_owner(
+                                self.active_mission_run_id,
+                                run_id,
+                                ws,
+                                &workspace_root,
+                            )
+                        })
+                        .unwrap_or(false)
+                    {
+                        self.context_tokens_used = tokens;
+                    }
+                }
+                BgEvent::MissionDone {
+                    run_id,
+                    workspace_root,
+                    thread_id,
+                    result,
+                } => {
+                    let is_current_owner = self
+                        .workspace_root
+                        .as_ref()
+                        .map(|ws| {
+                            validate_turn_event_owner(
+                                self.active_mission_run_id,
+                                run_id,
+                                ws,
+                                &workspace_root,
+                            )
+                        })
+                        .unwrap_or(false);
+                    if !is_current_owner {
+                        // Drop late MissionDone from an older cancelled turn or previous workspace
+                        continue;
+                    }
+
                     self.is_running_mission = false;
                     self.mission_started_at = None;
                     self.running_thread_id = None;
@@ -2092,6 +2377,9 @@ impl CastforgeNativeApp {
                                 }
                             });
 
+                            let verification_clean =
+                                outcome.plan_only || outcome.diagnostics.error_count == 0;
+
                             if let Some(thread) =
                                 self.sessions.iter_mut().find(|s| s.id == thread_id)
                             {
@@ -2111,7 +2399,9 @@ impl CastforgeNativeApp {
                                     is_plan: outcome.plan_only,
                                     reasoning,
                                 });
-                                thread.status = if edited_paths.is_empty() {
+                                thread.status = if !verification_clean {
+                                    "verification_failed".to_string()
+                                } else if edited_paths.is_empty() {
                                     "idle".to_string()
                                 } else {
                                     "review_ready".to_string()
@@ -2120,9 +2410,20 @@ impl CastforgeNativeApp {
                             }
                             self.persist_sessions();
                             self.trigger_repo_index();
+
+                            // Only auto-dispatch the next queued follow-up if the current turn succeeded cleanly
+                            if let Some(next_item) = self.message_queue.pop_next_if_prior_succeeded(
+                                verification_clean,
+                                &thread_id,
+                                &workspace_root,
+                            ) {
+                                self.handle_composer_submit(Some(next_item.prompt));
+                            }
                         }
                         Err(err) => {
                             self.mission_error = Some(err.clone());
+                            // Pause any queued follow-ups on error so they never fire on a failed turn
+                            self.message_queue.pause_all_on_cancel_or_error();
                             if let Some(thread) =
                                 self.sessions.iter_mut().find(|s| s.id == thread_id)
                             {
@@ -3202,7 +3503,6 @@ impl CastforgeNativeApp {
             || !self.composer_file_attachments.is_empty();
 
         if editor_has_focus
-            && !self.is_running_mission
             && (!self.composer_input.trim().is_empty() || has_attachments)
             && ui.input_mut(|i| {
                 (!i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
@@ -3210,6 +3510,64 @@ impl CastforgeNativeApp {
             })
         {
             submit_now = true;
+        }
+
+        // Render Queued Follow-Up Messages Banner (with explicit status & edit/remove/send controls)
+        let mut remove_queued_id: Option<String> = None;
+        let mut edit_queued_id: Option<String> = None;
+        let mut send_queued_id: Option<String> = None;
+        if !self.message_queue.is_empty() {
+            egui::Frame::new()
+                .fill(p.surface_subtle)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for q_item in self.message_queue.items() {
+                        ui.horizontal_wrapped(|ui| {
+                            let badge_col = match q_item.status {
+                                QueuedMessageStatus::WaitingForCurrentTask => p.accent,
+                                QueuedMessageStatus::PausedOnCancelOrError => p.amber_fg,
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("[{}]", q_item.status.badge_label()))
+                                    .small()
+                                    .strong()
+                                    .color(badge_col),
+                            );
+                            let preview: String = q_item.prompt.chars().take(90).collect();
+                            ui.label(
+                                egui::RichText::new(preview)
+                                    .small()
+                                    .color(p.ink),
+                            );
+                            if !self.is_running_mission && ui.small_button("Send Now").clicked() {
+                                send_queued_id = Some(q_item.id.clone());
+                            }
+                            if ui.small_button("Edit").clicked() {
+                                edit_queued_id = Some(q_item.id.clone());
+                            }
+                            if ui.small_button("×").clicked() {
+                                remove_queued_id = Some(q_item.id.clone());
+                            }
+                        });
+                    }
+                });
+            ui.add_space(6.0);
+        }
+        if let Some(qid) = remove_queued_id {
+            self.message_queue.remove_by_id(&qid);
+        }
+        if let Some(qid) = edit_queued_id {
+            if let Some(removed) = self.message_queue.remove_by_id(&qid) {
+                self.composer_input = removed.prompt;
+            }
+        }
+        if let Some(qid) = send_queued_id {
+            if let Some(removed) = self.message_queue.remove_by_id(&qid) {
+                immediate_slash = Some(removed.prompt);
+            }
         }
 
         let composer_stroke = if hovering_drop_files {
@@ -3387,6 +3745,24 @@ impl CastforgeNativeApp {
                                     .min_size(egui::vec2(76.0, 30.0));
                                     if ui.add(stop_btn).clicked() {
                                         cancel_now = true;
+                                    }
+                                    if !self.composer_input.trim().is_empty() {
+                                        let q_btn = egui::Button::new(
+                                            egui::RichText::new("Queue")
+                                                .small()
+                                                .color(p.ink)
+                                                .strong(),
+                                        )
+                                        .fill(p.surface_subtle)
+                                        .corner_radius(egui::CornerRadius::same(15))
+                                        .min_size(egui::vec2(58.0, 30.0));
+                                        if ui
+                                            .add(q_btn)
+                                            .on_hover_text("Queue follow-up for after current turn")
+                                            .clicked()
+                                        {
+                                            submit_now = true;
+                                        }
                                     }
                                 } else {
                                     let can_send = (!self.composer_input.trim().is_empty()

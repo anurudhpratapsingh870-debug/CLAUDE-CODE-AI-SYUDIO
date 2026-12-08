@@ -1,5 +1,6 @@
+use super::icons::{paint_icon, StudioIcon};
 use super::ide_app::{render_centered_column, CastforgeNativeApp, CustomizeTab};
-use super::theme::ThemePalette;
+use super::theme::{apply_workbench_theme, ThemePalette};
 use crate::engine::audit::{audit_log_path, load_recent_audit_events, RiskTier};
 use crate::engine::credentials::{
     clear_secret, inspect_encrypted_vault_summary, inspect_vault_status,
@@ -11,9 +12,10 @@ use crate::engine::hooks_memory::{
 };
 use crate::engine::mcp_client::{load_mcp_config, save_mcp_config, McpServerConfig};
 use crate::engine::reliability_guard::{
-    catalog_domains, compute_cache_hit_rate_pct, inspect_workspace_trust_risks,
-    AGENT_SAFETY_CATALOG,
+    catalog_domains, compute_cache_hit_rate_pct, export_redacted_diagnostic_bundle,
+    inspect_workspace_trust_risks, run_prelaunch_reliability_suite, AGENT_SAFETY_CATALOG,
 };
+use crate::engine::sessions::ThemeMode;
 use eframe::egui;
 use std::collections::HashMap;
 
@@ -35,6 +37,11 @@ impl CastforgeNativeApp {
                         ui.add_space(8.0);
 
                         ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(
+                                &mut self.customize_tab,
+                                CustomizeTab::Appearance,
+                                "Appearance & Layout",
+                            );
                             ui.selectable_value(
                                 &mut self.customize_tab,
                                 CustomizeTab::ModelsVault,
@@ -70,6 +77,7 @@ impl CastforgeNativeApp {
                         ui.add_space(10.0);
 
                         match self.customize_tab {
+                            CustomizeTab::Appearance => self.render_customize_appearance(ui, p),
                             CustomizeTab::AgentsMd => self.render_customize_agents_md(ui, p),
                             CustomizeTab::Hooks => self.render_customize_hooks(ui, p),
                             CustomizeTab::Mcp => self.render_customize_mcp(ui, p),
@@ -77,6 +85,149 @@ impl CastforgeNativeApp {
                             CustomizeTab::SafetyGuard => self.render_customize_safety_guard(ui, p),
                             CustomizeTab::AuditLog => self.render_customize_audit(ui, p),
                         }
+                });
+            });
+    }
+
+    fn render_customize_appearance(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        // 1. Surface Theme Presets (Swiss Light vs Obsidian Dark)
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new("Surface Theme & Color Tokens")
+                        .strong()
+                        .size(15.0)
+                        .color(p.ink),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Shared studio palettes synchronized between Web/Tauri and the Pure-Rust native GPU workbench.",
+                    )
+                    .small()
+                    .color(p.ink_muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(
+                            self.theme_mode == ThemeMode::Light,
+                            "● Swiss Light (#FFFFFF / #F7F7F5)",
+                        )
+                        .clicked()
+                    {
+                        self.theme_mode = ThemeMode::Light;
+                        self.prefs.theme_mode = Some("light".to_string());
+                        self.save_prefs();
+                        apply_workbench_theme(ui.ctx(), self.theme_mode);
+                    }
+                    if ui
+                        .selectable_label(
+                            self.theme_mode == ThemeMode::Dark,
+                            "● Obsidian Dark (#1A1A1D / #141416)",
+                        )
+                        .clicked()
+                    {
+                        self.theme_mode = ThemeMode::Dark;
+                        self.prefs.theme_mode = Some("dark".to_string());
+                        self.save_prefs();
+                        apply_workbench_theme(ui.ctx(), self.theme_mode);
+                    }
+                });
+            });
+
+        ui.add_space(10.0);
+
+        // 2. Flex Layout & Workbench Panel Controls
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new("Responsive Flex Layout & Panels")
+                        .strong()
+                        .size(15.0)
+                        .color(p.ink),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.rail_open, "Show Left Navigation Sidebar");
+                    ui.checkbox(&mut self.drawer_open, "Show Right Code & Diff Workbench Drawer");
+                });
+            });
+
+        ui.add_space(10.0);
+
+        // 3. Live GPU Vector Icon & Typography Specimen
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new("Live GPU Vector Icon & Typography Specimen")
+                        .strong()
+                        .size(15.0)
+                        .color(p.ink),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for (icon, label) in [
+                        (StudioIcon::NewChat, "New Chat"),
+                        (StudioIcon::Automations, "Automations"),
+                        (StudioIcon::Customize, "Customize"),
+                        (StudioIcon::CubePurple, "Billing"),
+                        (StudioIcon::CubeEmerald, "Onboarding"),
+                        (StudioIcon::FileTeal, "dashboard.tsx"),
+                        (StudioIcon::Branch, "usage-dashboard"),
+                        (StudioIcon::Laptop, "Local · Ask"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                            paint_icon(ui.painter(), rect.center(), 15.0, icon, p.ink_muted, p.is_dark);
+                            ui.label(egui::RichText::new(label).small().color(p.ink));
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Edited")
+                            .small()
+                            .color(p.ink_muted),
+                    );
+                    ui.label(
+                        egui::RichText::new("src/usage/dashboard.tsx")
+                            .small()
+                            .monospace()
+                            .color(p.teal_fg),
+                    );
+                    ui.label(
+                        egui::RichText::new("+27")
+                            .small()
+                            .monospace()
+                            .strong()
+                            .color(p.green_fg),
+                    );
+                    ui.label(
+                        egui::RichText::new("-2")
+                            .small()
+                            .monospace()
+                            .strong()
+                            .color(p.red_fg),
+                    );
                 });
             });
     }
@@ -1206,6 +1357,124 @@ impl CastforgeNativeApp {
                     .monospace()
                     .color(p.ink_muted),
                 );
+            });
+
+        ui.add_space(10.0);
+
+        // 2b. 20-Item Pre-Launch Reliability Stress Suite & Redacted Support Diagnostic Export
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Pre-Launch Reliability Verification Suite (20 Checks)")
+                            .strong()
+                            .size(15.0)
+                            .color(p.ink),
+                    );
+                    let probe_root = self
+                        .workspace_root
+                        .clone()
+                        .unwrap_or_else(std::env::temp_dir);
+                    if ui.button("Run 20-Item Reliability Suite").clicked() {
+                        let rep = run_prelaunch_reliability_suite(&probe_root);
+                        self.set_notice(
+                            format!(
+                                "Pre-Launch Reliability Suite: {}/{} checks passed.",
+                                rep.passed, rep.total
+                            ),
+                            rep.failed > 0,
+                        );
+                        self.prelaunch_suite_report = Some(rep);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.workspace_root.is_some(),
+                            egui::Button::new("Export Redacted Support Bundle"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(ws) = &self.workspace_root {
+                            match export_redacted_diagnostic_bundle(ws, &self.session_usage) {
+                                Ok(path) => {
+                                    self.set_notice(
+                                        format!(
+                                            "Exported redacted support bundle to {}",
+                                            path.display()
+                                        ),
+                                        false,
+                                    );
+                                }
+                                Err(err) => {
+                                    self.set_notice(
+                                        format!("Support bundle export failed: {}", err),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                if let Some(report) = &self.prelaunch_suite_report {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Score: {}/{} Passed  ({} Failed)",
+                            report.passed, report.total, report.failed
+                        ))
+                        .small()
+                        .strong()
+                        .color(if report.failed == 0 {
+                            p.green_fg
+                        } else {
+                            p.amber_fg
+                        }),
+                    );
+                    ui.add_space(4.0);
+                    for item in &report.items {
+                        ui.horizontal_wrapped(|ui| {
+                            let (tag, col) = if item.passed {
+                                ("PASS", p.green_fg)
+                            } else {
+                                ("FAIL", p.red_fg)
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("#{:02} [{}]", item.index, tag))
+                                    .small()
+                                    .monospace()
+                                    .strong()
+                                    .color(col),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("[{}]", item.category))
+                                    .small()
+                                    .color(p.accent),
+                            );
+                            ui.label(
+                                egui::RichText::new(&item.title)
+                                    .small()
+                                    .strong()
+                                    .color(p.ink),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("— {}", item.evidence))
+                                    .small()
+                                    .color(p.ink_muted),
+                            );
+                        });
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new(
+                            "Click 'Run 20-Item Reliability Suite' to verify atomic persistence, turn-ID race isolation, queued follow-up cancel safety, sandbox confinement, circuit breakers, and secret redaction live.",
+                        )
+                        .small()
+                        .color(p.ink_muted),
+                    );
+                }
             });
 
         ui.add_space(10.0);
