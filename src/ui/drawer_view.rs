@@ -43,9 +43,9 @@ impl CastforgeNativeApp {
                     |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                         let tabs = [
-                            (DrawerTab::Diff, "Diff"),
+                            (DrawerTab::Diff, "Review"),
                             (DrawerTab::FilesChecks, "Files"),
-                            (DrawerTab::Artifacts, "Artifacts"),
+                            (DrawerTab::Artifacts, "Preview"),
                             (DrawerTab::Terminal, "Shell"),
                             (DrawerTab::Checkpoints, "History"),
                         ];

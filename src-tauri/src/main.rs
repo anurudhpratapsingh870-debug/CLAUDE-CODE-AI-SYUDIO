@@ -155,6 +155,49 @@ fn create_git_worktree(
     create_agent_worktree(&root, &branch, "Coordinator", Vec::new()).map_err(|e| e.to_string())
 }
 
+use castforge_native::engine::audit::TokenUsage;
+use castforge_native::engine::reliability_guard::{
+    export_redacted_diagnostic_bundle, revoke_workspace_trust, run_prelaunch_reliability_suite,
+    trust_workspace, PrelaunchSuiteReport,
+};
+
+#[tauri::command]
+fn run_reliability_suite(state: State<'_, DesktopState>) -> PrelaunchSuiteReport {
+    let root = state
+        .workspace_root
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    run_prelaunch_reliability_suite(&root)
+}
+
+#[tauri::command]
+fn export_diagnostic_bundle(state: State<'_, DesktopState>) -> Result<String, String> {
+    let root = state
+        .workspace_root
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    export_redacted_diagnostic_bundle(&root, &TokenUsage::default())
+        .map(|p| p.display().to_string())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_workspace_trust(state: State<'_, DesktopState>, trusted: bool) -> Result<bool, String> {
+    let root = state
+        .workspace_root
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    if trusted {
+        trust_workspace(&root).map_err(|e| e.to_string())?;
+    } else {
+        revoke_workspace_trust(&root).map_err(|e| e.to_string())?;
+    }
+    Ok(trusted)
+}
+
 fn main() {
     let initial_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     tauri::Builder::default()
@@ -167,7 +210,10 @@ fn main() {
             vault_verify_pin,
             pick_workspace_folder,
             list_git_worktrees,
-            create_git_worktree
+            create_git_worktree,
+            run_reliability_suite,
+            export_diagnostic_bundle,
+            set_workspace_trust
         ])
         .run(tauri::generate_context!())
         .expect("error while running Castforge Studio Tauri desktop app");

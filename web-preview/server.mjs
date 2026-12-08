@@ -60,6 +60,10 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
 
+  if (req.method === 'GET' && urlPath === '/api/desktop-state') {
+    return sendJson(res, 200, { ok: false, native_desktop: false });
+  }
+
   if (req.method === 'GET' && urlPath === '/api/vault-status') {
     return sendJson(res, 200, readVaultSummary());
   }

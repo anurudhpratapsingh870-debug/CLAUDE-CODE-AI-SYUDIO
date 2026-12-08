@@ -261,7 +261,10 @@ impl CastforgeNativeApp {
                     {
                         Ok(path) => {
                             self.agents_doc.exists_on_disk = true;
-                            self.agents_notice = Some(format!("Saved {}", path.display()));
+                            self.agents_notice = Some(format!(
+                                "Saved {}",
+                                crate::ui::webview_host::clean_display_path(&path)
+                            ));
                         }
                         Err(e) => self.agents_notice = Some(e.to_string()),
                     }
@@ -1149,7 +1152,10 @@ impl CastforgeNativeApp {
                     match std::fs::write(&dest, payload) {
                         Ok(_) => {
                             self.app_notice = Some((
-                                format!("Exported audit log to {}", dest.display()),
+                                format!(
+                                    "Exported audit log to {}",
+                                    crate::ui::webview_host::clean_display_path(&dest)
+                                ),
                                 false,
                             ));
                         }
@@ -1265,7 +1271,10 @@ impl CastforgeNativeApp {
                 ui.add_space(4.0);
                 if let Some(root) = self.workspace_root.clone() {
                     ui.label(
-                        egui::RichText::new(format!("Active folder: {}", root.display()))
+                        egui::RichText::new(format!(
+                            "Active folder: {}",
+                            crate::ui::webview_host::clean_display_path(&root)
+                        ))
                             .small()
                             .monospace()
                             .color(p.ink_muted),
@@ -1403,7 +1412,7 @@ impl CastforgeNativeApp {
                                     self.set_notice(
                                         format!(
                                             "Exported redacted support bundle to {}",
-                                            path.display()
+                                            crate::ui::webview_host::clean_display_path(&path)
                                         ),
                                         false,
                                     );

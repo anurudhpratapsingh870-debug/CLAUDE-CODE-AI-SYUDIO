@@ -20,8 +20,12 @@ import {
 } from './logic.mjs';
 import { STUDIO_SVGS, cubeIconSvg, fileIconSvg } from './icons.js';
 import {
+  bridgeAgentChat,
   bridgeCreateWorktree,
+  bridgeDesktopState,
+  bridgeFileSave,
   bridgePickFolder,
+  bridgeShellExec,
   bridgeVaultEncrypt,
   bridgeVaultStatus,
   bridgeVaultVerifyPin,
@@ -225,6 +229,7 @@ const REPO_GROUPS = [
   {
     name: 'web',
     threads: [
+      { id: 'new-chat', title: 'New Chat', status: 'idle', cloud: false },
       { id: 'usage-dashboard', title: 'Usage dashboard', status: 'idle', cloud: false },
       { id: 'invite-email', title: 'Invite by email', status: 'idle', cloud: false },
     ],
@@ -245,6 +250,11 @@ const REPO_GROUPS = [
 ];
 
 const THREAD_SEEDS = {
+  'new-chat': {
+    title: 'New Chat',
+    branch: 'usage-dashboard',
+    messages: [],
+  },
   'usage-dashboard': {
     title: 'Usage dashboard',
     branch: 'usage-dashboard',
@@ -356,30 +366,32 @@ const THREAD_SEEDS = {
 };
 
 function loadSavedAppearance() {
+  const studioDefault = { ...DEFAULT_APPEARANCE, theme: 'paper', accent: 'indigo' };
   try {
     const raw = localStorage.getItem(APPEARANCE_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_APPEARANCE };
+    if (!raw) return studioDefault;
     return normalizeAppearance(JSON.parse(raw));
   } catch {
-    return { ...DEFAULT_APPEARANCE };
+    return studioDefault;
   }
 }
 
 const state = {
   appearance: loadSavedAppearance(),
+  nativeDesktop: false,
   railOpen: true,
   view: 'thread', // thread | projects | automations | customize
   activeProjectId: 'billing',
   activeSharedContext: 'Plans',
   customizeTab: 'appearance', // appearance | vault | mcp | benchmarks
-  activeThreadId: 'usage-dashboard',
+  activeThreadId: 'new-chat',
   navHistory: [],
   navFuture: [],
-  drawerOpen: false,
-  drawerTab: 'diff', // diff | files | preview | shell | history
+  drawerOpen: true,
+  drawerTab: 'files', // diff | files | preview | shell | history
   previewViewport: 'full', // full | tablet | mobile
   activeDiffFile: 'src/usage/query.ts',
-  activeFileView: 'src/usage/query.ts',
+  activeFileView: 'preview/index.html',
   editingFileInDrawer: false,
   fileTreeFilter: '',
   repoFilter: '',
@@ -589,7 +601,13 @@ function renderTopbar() {
   } else if (state.view === 'automations') {
     titleEl.textContent = 'Automations';
   } else {
-    const labels = { appearance: 'Appearance & Layout', vault: 'Models & Vault', mcp: 'MCP & Skills', benchmarks: 'Benchmarks' };
+    const labels = {
+      appearance: 'Appearance & Layout',
+      vault: 'Models & Vault',
+      mcp: 'MCP & Skills',
+      safety: 'Safety & Reliability (100)',
+      benchmarks: 'Benchmarks',
+    };
     titleEl.textContent = `Customize · ${labels[state.customizeTab] || 'Studio'}`;
   }
   const isDark = THEME_PRESETS[state.appearance.theme]?.isDark;
@@ -2224,11 +2242,12 @@ function renderDrawer() {
       editBtn.className = 'code-copy-btn';
       editBtn.type = 'button';
       editBtn.textContent = state.editingFileInDrawer ? 'Save' : 'Edit';
-      editBtn.addEventListener('click', () => {
+      editBtn.addEventListener('click', async () => {
         if (state.editingFileInDrawer) {
           const ta = viewer.querySelector('textarea');
           if (ta) selectedFile.content = ta.value;
           state.editingFileInDrawer = false;
+          await bridgeFileSave(selectedFile.path, selectedFile.content);
           showToast(`Saved ${selectedFile.path}.`);
         } else {
           state.editingFileInDrawer = true;
@@ -2311,7 +2330,7 @@ function renderDrawer() {
         inp.value = state.shellHistory[state.shellHistoryIdx];
       }
     });
-    form.addEventListener('submit', (e) => {
+    form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const cmd = inp.value.trim();
       if (!cmd) return;
@@ -2319,7 +2338,23 @@ function renderDrawer() {
       state.shellHistoryIdx = -1;
       if (cmd === 'clear') {
         state.shellLines = ['Cleared terminal buffer.'];
-      } else if (cmd === 'help') {
+        renderDrawer();
+        return;
+      }
+      if (state.nativeDesktop) {
+        const res = await bridgeShellExec(cmd);
+        if (res && Array.isArray(res.lines)) {
+          state.shellLines.push(...res.lines);
+          renderDrawer();
+          return;
+        }
+        if (res && typeof res.output === 'string') {
+          state.shellLines.push(`$ ${cmd}`, res.output);
+          renderDrawer();
+          return;
+        }
+      }
+      if (cmd === 'help') {
         state.shellLines.push('$ help', 'Available: pnpm test, ls, git status, bench, clear');
       } else if (cmd === 'ls') {
         state.shellLines.push(`$ ${cmd}`, state.files.map((f) => f.path).join('  '));
@@ -2440,7 +2475,30 @@ function submitComposer() {
   scroller.scrollTop = scroller.scrollHeight;
 
   const activeModel = MODELS[state.selectedModelIdx];
-  setTimeout(() => {
+  setTimeout(async () => {
+    if (state.nativeDesktop) {
+      const nativeRes = await bridgeAgentChat({
+        prompt: raw || 'Inspect attached files.',
+        model: activeModel.id,
+        branch: BRANCHES[state.branchIdx],
+        mode: MODES[state.modeIdx],
+        effort: EFFORTS[state.effortIdx],
+      });
+      if (nativeRes && nativeRes.ok) {
+        thread.messages.push({
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          prose: nativeRes.prose,
+          traces: Array.isArray(nativeRes.traces) ? nativeRes.traces : [],
+          editedFiles: [],
+          model: nativeRes.model || activeModel.id,
+          meta: nativeRes.meta || 'Native Rust Engine · Just now',
+        });
+        renderThread();
+        scroller.scrollTop = scroller.scrollHeight;
+        return;
+      }
+    }
     thread.messages.push({
       id: `a-${Date.now()}`,
       role: 'assistant',
@@ -2568,10 +2626,33 @@ function wireEvents() {
   });
   $('btnAddRepo').addEventListener('click', async () => {
     const picked = await bridgePickFolder();
-    if (picked) {
+    if (picked && typeof picked === 'object' && picked.picked) {
+      if (Array.isArray(picked.files) && picked.files.length > 0) {
+        const starter = createInitialFiles();
+        const merged = [...starter];
+        for (const f of picked.files) {
+          if (!merged.some((m) => m.path === f.path)) {
+            merged.push({
+              path: f.path,
+              originalContent: f.originalContent || f.content || '',
+              content: f.content || '',
+              hunks: Array.isArray(f.hunks) ? f.hunks : [],
+            });
+          }
+        }
+        state.files = merged;
+        state.activeFileView = picked.files[0].path;
+      }
+      if (picked.branch && !BRANCHES.includes(picked.branch)) {
+        BRANCHES.unshift(picked.branch);
+        state.branchIdx = 0;
+      }
+      renderAll();
+      showToast(`Opened workspace: ${picked.workspace_name || picked.workspace_root} (${picked.file_count || 0} files)`);
+    } else if (typeof picked === 'string' && picked) {
       showToast(`Loaded workspace: ${picked}`);
     } else {
-      showToast('Native folder picker opens via Tauri Desktop (rfd).');
+      showToast('Native folder picker opens when running the Castforge Desktop binary.');
     }
   });
   $('btnFooterSettings').addEventListener('click', () => openCustomizeTab('appearance'));
@@ -2857,5 +2938,42 @@ function wireEvents() {
   $('btnDismissToast').addEventListener('click', () => $('toastNotice').classList.add('hidden'));
 }
 
+async function syncDesktopEngineState() {
+  const ds = await bridgeDesktopState();
+  if (ds && ds.ok && ds.native_desktop) {
+    state.nativeDesktop = true;
+    state.workspaceTrusted = typeof ds.trusted === 'boolean' ? ds.trusted : true;
+    if (Array.isArray(ds.files) && ds.files.length > 0) {
+      const merged = [...state.files];
+      for (const f of ds.files) {
+        if (!merged.some((m) => m.path === f.path)) {
+          merged.push({
+            path: f.path,
+            originalContent: f.originalContent || f.content || '',
+            content: f.content || '',
+            hunks: Array.isArray(f.hunks) ? f.hunks : [],
+          });
+        }
+      }
+      state.files = merged;
+    }
+    if (Array.isArray(ds.worktrees) && ds.worktrees.length > 0) {
+      state.worktrees = ds.worktrees;
+    }
+    if (Array.isArray(ds.checkpoints) && ds.checkpoints.length > 0) {
+      state.checkpoints = ds.checkpoints;
+    }
+    renderAll();
+    if (!window.__castforgeHeartbeatStarted) {
+      window.__castforgeHeartbeatStarted = true;
+      setInterval(() => {
+        fetch('/api/heartbeat').catch(() => {});
+      }, 3000);
+    }
+  }
+}
+
 wireEvents();
 renderAll();
+syncDesktopEngineState();
+
