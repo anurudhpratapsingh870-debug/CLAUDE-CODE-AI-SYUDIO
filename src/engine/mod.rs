@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod autonomous_agent;
+pub mod benchmarks;
 pub mod checkpoints;
 pub mod credentials;
 pub mod diagnostics;
@@ -15,4 +16,5 @@ pub mod sandbox;
 pub mod search;
 pub mod sessions;
 pub mod web_search;
+pub mod workflows;
 pub mod workspace;

@@ -274,7 +274,8 @@ pub fn execute_workspace_command(
         .env_remove("OPENAI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("DEEPSEEK_API_KEY")
-        .env_remove("QWEN_API_KEY");
+        .env_remove("QWEN_API_KEY")
+        .env_remove("NVIDIA_API_KEY");
     configure_hidden_window(&mut cmd);
 
     match cmd.output() {
@@ -361,7 +362,8 @@ pub fn spawn_streaming_workspace_command(
             .env_remove("OPENAI_API_KEY")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("DEEPSEEK_API_KEY")
-            .env_remove("QWEN_API_KEY");
+            .env_remove("QWEN_API_KEY")
+            .env_remove("NVIDIA_API_KEY");
         configure_async_hidden_window(&mut cmd);
 
         let mut child = match cmd.spawn() {

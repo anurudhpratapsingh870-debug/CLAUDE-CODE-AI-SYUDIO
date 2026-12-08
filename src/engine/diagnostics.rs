@@ -52,13 +52,177 @@ pub fn run_workspace_diagnostics(workspace_root: &Path) -> DiagnosticsReport {
     if workspace_root.join("go.mod").exists() {
         return run_go_vet(workspace_root);
     }
+    if workspace_root.join("pyproject.toml").exists()
+        || workspace_root.join("requirements.txt").exists()
+        || workspace_root.join("pytest.ini").exists()
+        || workspace_root.join("setup.py").exists()
+    {
+        return run_python_check(workspace_root);
+    }
 
     DiagnosticsReport {
         tool_used: "auto-detect".to_string(),
         error_count: 0,
         warning_count: 0,
         diagnostics: Vec::new(),
-        raw_summary: "No Cargo.toml, tsconfig.json, or go.mod detected in workspace root.".to_string(),
+        raw_summary:
+            "No Cargo.toml, tsconfig.json, go.mod, or pyproject.toml/requirements.txt detected in workspace root."
+                .to_string(),
+    }
+}
+
+/// Runs the workspace's unit test suite (`cargo test`, `pytest`, `go test`, or `npm test`) for SWE-bench verification.
+pub fn run_workspace_test_suite(workspace_root: &Path) -> DiagnosticsReport {
+    let (tool_label, program, args): (&str, &str, &[&str]) =
+        if workspace_root.join("Cargo.toml").exists() {
+            ("cargo test", "cargo", &["test", "--color=never"])
+        } else if workspace_root.join("pyproject.toml").exists()
+            || workspace_root.join("pytest.ini").exists()
+            || workspace_root.join("requirements.txt").exists()
+        {
+            ("pytest -q", "pytest", &["-q", "--tb=short"])
+        } else if workspace_root.join("go.mod").exists() {
+            ("go test", "go", &["test", "./..."])
+        } else if workspace_root.join("package.json").exists() {
+            ("npm test", "npm", &["test"])
+        } else {
+            return DiagnosticsReport {
+                tool_used: "test-runner".to_string(),
+                error_count: 0,
+                warning_count: 0,
+                diagnostics: Vec::new(),
+                raw_summary: "No test runner manifest detected in workspace.".to_string(),
+            };
+        };
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(workspace_root)
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("DEEPSEEK_API_KEY")
+        .env_remove("QWEN_API_KEY")
+        .env_remove("NVIDIA_API_KEY");
+    configure_hidden_window(&mut cmd);
+
+    match cmd.output() {
+        Ok(out) => {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let error_count = if out.status.success() { 0 } else { 1 };
+            let diagnostics = if out.status.success() {
+                Vec::new()
+            } else {
+                vec![CompilerDiagnostic {
+                    file: "workspace".to_string(),
+                    line: 1,
+                    column: 1,
+                    severity: DiagnosticSeverity::Error,
+                    code: "TEST_FAIL".to_string(),
+                    message: combined.lines().take(6).collect::<Vec<_>>().join(" | "),
+                    tool: tool_label.to_string(),
+                }]
+            };
+            DiagnosticsReport {
+                tool_used: tool_label.to_string(),
+                error_count,
+                warning_count: 0,
+                diagnostics,
+                raw_summary: if out.status.success() {
+                    format!("{} passed.", tool_label)
+                } else {
+                    format!("{} failed.", tool_label)
+                },
+            }
+        }
+        Err(err) => DiagnosticsReport {
+            tool_used: tool_label.to_string(),
+            error_count: 0,
+            warning_count: 0,
+            diagnostics: Vec::new(),
+            raw_summary: format!("{} unavailable: {}", tool_label, err),
+        },
+    }
+}
+
+fn run_python_check(workspace_root: &Path) -> DiagnosticsReport {
+    let mut ruff_cmd = Command::new("ruff");
+    ruff_cmd
+        .args(["check", "--output-format=concise", "."])
+        .current_dir(workspace_root)
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("NVIDIA_API_KEY");
+    configure_hidden_window(&mut ruff_cmd);
+
+    if let Ok(out) = ruff_cmd.output() {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let diagnostics = parse_python_output(&combined);
+        let error_count = diagnostics.len();
+        return DiagnosticsReport {
+            tool_used: "ruff check".to_string(),
+            error_count,
+            warning_count: 0,
+            diagnostics,
+            raw_summary: if out.status.success() && error_count == 0 {
+                "ruff check passed with 0 errors.".to_string()
+            } else {
+                format!("ruff check reported {} error(s).", error_count)
+            },
+        };
+    }
+
+    let mut py_cmd = Command::new("python3");
+    py_cmd
+        .args(["-m", "compileall", "-q", "."])
+        .current_dir(workspace_root)
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("NVIDIA_API_KEY");
+    configure_hidden_window(&mut py_cmd);
+
+    match py_cmd.output() {
+        Ok(out) => {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let diagnostics = parse_python_output(&combined);
+            let error_count = if out.status.success() {
+                diagnostics.len()
+            } else {
+                diagnostics.len().max(1)
+            };
+            DiagnosticsReport {
+                tool_used: "python3 -m compileall".to_string(),
+                error_count,
+                warning_count: 0,
+                diagnostics,
+                raw_summary: if out.status.success() && error_count == 0 {
+                    "python3 -m compileall passed.".to_string()
+                } else {
+                    format!("python3 syntax check reported {} error(s).", error_count)
+                },
+            }
+        }
+        Err(err) => DiagnosticsReport {
+            tool_used: "python3".to_string(),
+            error_count: 0,
+            warning_count: 0,
+            diagnostics: Vec::new(),
+            raw_summary: format!("Python toolchain unavailable: {}", err),
+        },
     }
 }
 
@@ -70,7 +234,8 @@ fn run_cargo_check(workspace_root: &Path) -> DiagnosticsReport {
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("DEEPSEEK_API_KEY")
-        .env_remove("QWEN_API_KEY");
+        .env_remove("QWEN_API_KEY")
+        .env_remove("NVIDIA_API_KEY");
     configure_hidden_window(&mut cmd);
 
     match cmd.output() {
@@ -135,7 +300,8 @@ fn run_tsc_check(workspace_root: &Path) -> DiagnosticsReport {
         .env_remove("GEMINI_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
-        .env_remove("DEEPSEEK_API_KEY");
+        .env_remove("DEEPSEEK_API_KEY")
+        .env_remove("NVIDIA_API_KEY");
     configure_hidden_window(&mut cmd);
 
     match cmd.output() {
@@ -340,6 +506,49 @@ pub fn parse_go_vet_output(output: &str) -> Vec<CompilerDiagnostic> {
     results
 }
 
+/// Parses Python `ruff check --output-format=concise` lines:
+/// `app/main.py:24:9: F821 Undefined name 'undefined_helper'`
+pub fn parse_python_output(output: &str) -> Vec<CompilerDiagnostic> {
+    let mut results = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("Found ") {
+            continue;
+        }
+        let Some((file, rest)) = split_path_and_coords(line) else {
+            continue;
+        };
+        if !file.ends_with(".py") {
+            continue;
+        }
+        let parts: Vec<&str> = rest.splitn(3, ':').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let Ok(line_num) = parts[0].trim().parse::<usize>() else {
+            continue;
+        };
+        let col_num = parts[1].trim().parse::<usize>().unwrap_or(1);
+        let msg_raw = parts[2].trim();
+        let (code, message) = match msg_raw.split_once(' ') {
+            Some((c, m)) if c.chars().all(|ch| ch.is_ascii_alphanumeric()) => {
+                (c.to_string(), m.trim().to_string())
+            }
+            _ => ("PY".to_string(), msg_raw.to_string()),
+        };
+        results.push(CompilerDiagnostic {
+            file: file.replace('\\', "/"),
+            line: line_num,
+            column: col_num,
+            severity: DiagnosticSeverity::Error,
+            code,
+            message,
+            tool: "ruff".to_string(),
+        });
+    }
+    results
+}
+
 fn split_path_and_coords(line: &str) -> Option<(&str, &str)> {
     // Skip Windows drive letter like `C:`
     let bytes = line.as_bytes();
@@ -388,5 +597,16 @@ mod tests {
         assert_eq!(diags[0].line, 18);
         assert_eq!(diags[0].column, 5);
         assert_eq!(diags[0].code, "TS2322");
+    }
+
+    #[test]
+    fn parses_python_ruff_concise_errors() {
+        let sample = "app/solver.py:42:9: F821 Undefined name 'compute_loss'";
+        let diags = parse_python_output(sample);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].file, "app/solver.py");
+        assert_eq!(diags[0].line, 42);
+        assert_eq!(diags[0].column, 9);
+        assert_eq!(diags[0].code, "F821");
     }
 }

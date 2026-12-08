@@ -2,10 +2,14 @@ use castforge_native::engine::audit::TokenUsage;
 use castforge_native::engine::autonomous_agent::{
     run_autonomous_v3_mission_with_effort, AgentTraceStep,
 };
+use castforge_native::engine::benchmarks::run_investor_benchmark_suite;
 use castforge_native::engine::checkpoints::{
     create_checkpoint, load_checkpoints, restore_checkpoint, CheckpointTrigger,
 };
-use castforge_native::engine::credentials::inspect_vault_status;
+use castforge_native::engine::credentials::{
+    inspect_encrypted_vault_summary, inspect_vault_status, lock_session_memory_secrets,
+    unlock_encrypted_git_vault_with_pin, workspace_needs_pin_unlock,
+};
 use castforge_native::engine::diagnostics::run_workspace_diagnostics;
 use castforge_native::engine::git_worktree::{current_branch, list_worktrees};
 use castforge_native::engine::hooks_memory::{
@@ -16,6 +20,9 @@ use castforge_native::engine::mcp_client::probe_all_mcp_servers;
 use castforge_native::engine::repo_index::LargeRepoIndex;
 use castforge_native::engine::sandbox::{execute_workspace_command, ShellBackend};
 use castforge_native::engine::sessions::{PermissionMode, ReasoningEffort};
+use castforge_native::engine::workflows::{
+    execute_workflow_pipeline, load_workflows, save_workflows,
+};
 use castforge_native::engine::workspace::load_workspace_from_disk;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -79,6 +86,12 @@ async fn main() {
                 false,
             )
             .await;
+        }
+        "bench" | "--bench" => {
+            print_investor_benchmark(&workspace_root);
+        }
+        "workflows" | "workflow" => {
+            handle_cli_workflows(&workspace_root, &args[1..]).await;
         }
         "index" => {
             let index = LargeRepoIndex::build(&workspace_root, None);
@@ -160,6 +173,9 @@ async fn main() {
                 eprintln!("Checkpoint '{}' not found.", target_id);
             }
         }
+        "vault" => {
+            handle_cli_vault(&workspace_root, &args[1..]);
+        }
         "doctor" => {
             run_doctor(&workspace_root).await;
         }
@@ -169,7 +185,74 @@ async fn main() {
     }
 }
 
+fn prompt_pin_unlock_if_needed(workspace_root: &Path, force_prompt: bool) {
+    if !force_prompt && !workspace_needs_pin_unlock(workspace_root) {
+        return;
+    }
+    let Some(sum) = inspect_encrypted_vault_summary(workspace_root) else {
+        if force_prompt {
+            println!("No .castforge-vault.enc.json file found in this workspace.");
+        }
+        return;
+    };
+    println!(
+        "Encrypted repository key vault detected ({}).",
+        sum.provider_labels.join(", ")
+    );
+    print!("Enter 4-digit PIN to unlock keys (or press Enter to skip): ");
+    let _ = io::stdout().flush();
+    let mut pin = String::new();
+    if io::stdin().read_line(&mut pin).unwrap_or(0) == 0 {
+        return;
+    }
+    let pin_trimmed = pin.trim().to_string();
+    if pin_trimmed.is_empty() {
+        return;
+    }
+    let passphrase = if sum.has_passphrase {
+        print!("Enter optional repo passphrase: ");
+        let _ = io::stdout().flush();
+        let mut pp = String::new();
+        let _ = io::stdin().read_line(&mut pp);
+        pp.trim().to_string()
+    } else {
+        String::new()
+    };
+    match unlock_encrypted_git_vault_with_pin(workspace_root, &pin_trimmed, &passphrase) {
+        Ok(list) => println!("Unlocked {} provider key(s) into local OS vault.", list.len()),
+        Err(e) => eprintln!("Unlock failed: {}", e),
+    }
+}
+
+fn handle_cli_vault(workspace_root: &Path, sub_args: &[String]) {
+    match sub_args.first().map(|s| s.as_str()) {
+        Some("unlock") => prompt_pin_unlock_if_needed(workspace_root, true),
+        Some("lock") => {
+            lock_session_memory_secrets();
+            println!("Cleared in-memory unlocked session secrets.");
+        }
+        _ => {
+            println!("Vault Status:");
+            for v in inspect_vault_status() {
+                println!(
+                    "  {:<24} : {}",
+                    v.label,
+                    if v.configured { "Configured" } else { "Not set" }
+                );
+            }
+            if let Some(sum) = inspect_encrypted_vault_summary(workspace_root) {
+                println!(
+                    "Git Sync Vault (.castforge-vault.enc.json): [{}] (updated {})",
+                    sum.provider_labels.join(", "),
+                    sum.updated_at
+                );
+            }
+        }
+    }
+}
+
 async fn run_interactive_repl(workspace_root: PathBuf) {
+    prompt_pin_unlock_if_needed(&workspace_root, false);
     let routes = default_model_routes();
     let mut route_idx = 0usize;
     let mut permission_mode = PermissionMode::Ask;
@@ -181,7 +264,7 @@ async fn run_interactive_repl(workspace_root: PathBuf) {
     let agents_doc = load_agents_md(&workspace_root);
 
     println!("==================================================================");
-    println!(" Castforge v3 — 100% Pure Rust Autonomous Agent CLI");
+    println!(" Castforge v3.5 — 100% Pure Rust Autonomous Agent CLI");
     println!(" Workspace : {} ({})", workspace_root.display(), branch);
     println!(
         " Repo Index: {} files in {}ms (BM25 + Merkle {:016x})",
@@ -204,7 +287,7 @@ async fn run_interactive_repl(workspace_root: PathBuf) {
             "not initialized — run /memory init"
         }
     );
-    println!(" Tip       : Type /help for Claude Code slash commands or @file.rs");
+    println!(" Tip       : Type /help, /bench, /workflows, or @file.rs");
     println!("==================================================================");
 
     let stdin = io::stdin();
@@ -231,6 +314,24 @@ async fn run_interactive_repl(workspace_root: PathBuf) {
         }
         if input == "/help" {
             print_repl_slash_help();
+            continue;
+        }
+        if input == "/bench" {
+            print_investor_benchmark(&workspace_root);
+            continue;
+        }
+        if input == "/unlock" {
+            prompt_pin_unlock_if_needed(&workspace_root, true);
+            continue;
+        }
+        if input == "/workflows" || input.starts_with("/workflows ") {
+            let sub: Vec<String> = input
+                .strip_prefix("/workflows")
+                .unwrap_or("")
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect();
+            handle_cli_workflows(&workspace_root, &sub).await;
             continue;
         }
         if input == "/clear" {
@@ -546,6 +647,99 @@ async fn execute_cli_mission(
     }
 }
 
+fn print_investor_benchmark(workspace_root: &Path) {
+    let scorecard = run_investor_benchmark_suite(workspace_root);
+    println!("=========================================================================");
+    println!(
+        " Castforge v3.5 Investor Evaluation Scorecard ({})",
+        scorecard.timestamp
+    );
+    println!(
+        " Overall Score: {:.1}% ({}/{} deterministic checks in {} ms)",
+        scorecard.overall_score_pct,
+        scorecard.total_passed,
+        scorecard.total_checks,
+        scorecard.total_duration_ms
+    );
+    println!("=========================================================================");
+    for dim in &scorecard.dimensions {
+        println!(
+            "  [{:5.1}% | {}/{}] {} ({} µs)",
+            dim.score_pct, dim.passed_checks, dim.total_checks, dim.category, dim.latency_us
+        );
+        println!("             -> {}", dim.verdict_summary);
+    }
+}
+
+async fn handle_cli_workflows(workspace_root: &Path, sub_args: &[String]) {
+    let mut workflows = load_workflows(workspace_root);
+    if sub_args.first().map(|s| s.as_str()) == Some("run") {
+        let Some(target_id) = sub_args.get(1) else {
+            eprintln!("Usage: castforge workflows run <workflow-id>");
+            return;
+        };
+        let Some(pos) = workflows.iter().position(|w| w.id == *target_id) else {
+            eprintln!("Workflow '{}' not found.", target_id);
+            return;
+        };
+        let wf = workflows[pos].clone();
+        println!("Executing Make/Integromat DAG workflow '{}'...", wf.name);
+        let index = LargeRepoIndex::build(workspace_root, None);
+        let routes = default_model_routes();
+        let (tx, mut rx) = mpsc::unbounded_channel::<AgentTraceStep>();
+        let printer = tokio::spawn(async move {
+            while let Some(step) = rx.recv().await {
+                println!(
+                    "  [{}] {} {} -> {}",
+                    step.timestamp, step.agent_name, step.tool, step.summary
+                );
+            }
+        });
+        let outcome =
+            execute_workflow_pipeline(workspace_root, &index, &routes[0], &wf, "CLI_MANUAL", tx)
+                .await;
+        let _ = printer.await;
+        workflows[pos].last_run_at = Some(outcome.finished_at.clone());
+        workflows[pos].last_status = outcome.overall_status.clone();
+        workflows[pos].last_run_trace = outcome.node_traces.clone();
+        let _ = save_workflows(workspace_root, &workflows);
+        println!("Workflow Result: {}", outcome.overall_status);
+        for nt in &outcome.node_traces {
+            println!(
+                "  - [{}] {} ({} ms, exit {}) -> {}",
+                nt.status.to_uppercase(),
+                nt.node_title,
+                nt.duration_ms,
+                nt.exit_code,
+                nt.output.lines().next().unwrap_or("")
+            );
+        }
+        return;
+    }
+
+    println!("Make/Integromat Multi-Node DAG Workflows (.castforge/workflows.json):");
+    for wf in &workflows {
+        println!(
+            "  [{}] {} ({}) | Trigger: {} | {} nodes | Status: {}",
+            if wf.enabled { "ON " } else { "OFF" },
+            wf.id,
+            wf.name,
+            wf.trigger.label(),
+            wf.nodes.len(),
+            wf.last_status
+        );
+        for (idx, n) in wf.nodes.iter().enumerate() {
+            println!(
+                "      {} -> [{}] {}",
+                idx + 1,
+                n.kind.badge(),
+                n.title
+            );
+        }
+    }
+    println!("Run a pipeline with: `castforge workflows run <id>` or `/workflows run <id>`");
+}
+
 async fn print_mcp_status(workspace_root: &Path) {
     let statuses = probe_all_mcp_servers(workspace_root).await;
     if statuses.is_empty() {
@@ -611,7 +805,7 @@ fn print_git_diff(workspace_root: &Path) {
 }
 
 async fn run_doctor(workspace_root: &Path) {
-    println!("Castforge v3 Native Health Check (Doctor)");
+    println!("Castforge v3.5 Native Health Check (Doctor)");
     println!("  Workspace  : {}", workspace_root.display());
     println!("  Git Branch : {}", current_branch(workspace_root));
 
@@ -650,8 +844,11 @@ async fn run_doctor(workspace_root: &Path) {
 }
 
 fn print_repl_slash_help() {
-    println!("Castforge v3 Claude Code Slash Commands:");
+    println!("Castforge v3.5 Claude Code Slash Commands:");
     println!("  /help                    Show this command reference");
+    println!("  /unlock                  Unlock .castforge-vault.enc.json using 4-digit PIN");
+    println!("  /bench                   Run deterministic 4-dimension Investor Benchmark Suite");
+    println!("  /workflows [run <id>]    List or execute Make/Integromat multi-node DAG pipelines");
     println!("  /model [index|name]      List or switch active LLM provider route");
     println!("  /mode [plan|ask|auto]    Switch permission mode (Plan / Ask / Auto worktree)");
     println!("  /effort [low|med|high]   Switch reasoning effort & turn budget");
@@ -675,16 +872,19 @@ fn print_repl_slash_help() {
 }
 
 fn print_help() {
-    println!("Castforge v3 Native CLI (100% Pure Rust Claude Code & Codex Upgrade)");
+    println!("Castforge v3.5 Native CLI (100% Pure Rust Claude Code, Codex & Make/Integromat Upgrade)");
     println!("  castforge                       Launch interactive REPL with slash commands");
     println!("  castforge run \"<task>\"          Run deep surgical self-healing agent");
     println!("  castforge swarm \"<task>\"        Run parallel multi-worktree agent swarm");
     println!("  castforge plan \"<task>\"         Generate non-overlapping worktree DAG plan");
+    println!("  castforge vault [unlock|lock]   Inspect or unlock Git-synced PIN key vault");
+    println!("  castforge bench                 Run deterministic Investor Benchmark Scorecard");
+    println!("  castforge workflows [run <id>]  List or run Make/Integromat DAG pipelines");
     println!("  castforge index [query]         Build 50k-file BM25 index & rank files");
     println!("  castforge mcp                   Probe configured stdio MCP servers & list tools");
     println!("  castforge hooks                 List deterministic PreToolUse/PostToolUse/Stop hooks");
     println!("  castforge memory [init]         Show or create workspace AGENTS.md contract");
-    println!("  castforge check                 Run real cargo check / tsc / go vet diagnostics");
+    println!("  castforge check                 Run real cargo check / tsc / go vet / ruff diagnostics");
     println!("  castforge diff                  Show workspace git diff summary");
     println!("  castforge checkpoints           List saved workspace checkpoints");
     println!("  castforge restore <id>          One-click full workspace rollback");

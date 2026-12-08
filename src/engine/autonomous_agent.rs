@@ -17,12 +17,14 @@ use crate::engine::patch_engine::{
 use crate::engine::repo_index::LargeRepoIndex;
 use crate::engine::sandbox::{execute_workspace_command, ShellBackend};
 use crate::engine::sessions::{expand_at_file_mentions, ReasoningEffort};
-use crate::engine::web_search::search_live_web;
-use crate::engine::workspace::{write_confined_file, WorkspaceFile};
+use crate::engine::web_search::{search_live_web, validate_public_url};
+use crate::engine::workspace::{resolve_confined_path, write_confined_file, WorkspaceFile};
 use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -96,7 +98,7 @@ fn emit_trace(
     });
 }
 
-/// Builds the full Claude Code + Codex + MCP native tool schema list exposed to Gemini / Claude / GPT / DeepSeek / Ollama.
+/// Builds the full 16-tool Claude Code + Codex + MCP native tool schema list exposed to Gemini / Claude / GPT / DeepSeek / Ollama.
 pub fn build_native_tool_specs(mcp_tools: &[McpToolInfo]) -> Vec<ToolSpec> {
     let mut specs = vec![
         ToolSpec {
@@ -120,6 +122,28 @@ pub fn build_native_tool_specs(mcp_tools: &[McpToolInfo]) -> Vec<ToolSpec> {
                     "pattern": { "type": "string" }
                 },
                 "required": ["pattern"]
+            }),
+        },
+        ToolSpec {
+            name: "glob_files".to_string(),
+            description: "Match indexed workspace file paths by glob or substring pattern (e.g., '*.rs', 'src/engine/*').".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Glob or path substring pattern" }
+                },
+                "required": ["pattern"]
+            }),
+        },
+        ToolSpec {
+            name: "list_dir".to_string(),
+            description: "List files and subdirectories inside a confined workspace directory.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative directory path (use '.' for root)" }
+                },
+                "required": ["path"]
             }),
         },
         ToolSpec {
@@ -182,14 +206,26 @@ pub fn build_native_tool_specs(mcp_tools: &[McpToolInfo]) -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "delete_file".to_string(),
+            description: "Delete an obsolete file safely inside the workspace root.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolSpec {
             name: "run_diagnostics".to_string(),
-            description: "Run real local compiler checks (cargo check / tsc --noEmit / go vet)."
+            description: "Run real local compiler checks (cargo check / tsc --noEmit / go vet / ruff check)."
                 .to_string(),
             parameters: serde_json::json!({ "type": "object", "properties": {} }),
         },
         ToolSpec {
             name: "run_command".to_string(),
-            description: "Run a policy-checked engineering command (e.g., cargo test, npm test, git diff)."
+            description: "Run a policy-checked engineering command (e.g., cargo test, pytest, npm test, git diff)."
                 .to_string(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -197,6 +233,73 @@ pub fn build_native_tool_specs(mcp_tools: &[McpToolInfo]) -> Vec<ToolSpec> {
                     "command": { "type": "string" }
                 },
                 "required": ["command"]
+            }),
+        },
+        ToolSpec {
+            name: "git_ops".to_string(),
+            description: "Execute structured read-only Git operations (status, diff, log, blame, branches).".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "description": "One of: status, diff, log, blame, branches" },
+                    "target": { "type": "string", "description": "Optional file path or ref for diff/blame" }
+                },
+                "required": ["op"]
+            }),
+        },
+        ToolSpec {
+            name: "web_search".to_string(),
+            description: "Mid-loop technical web search across crates.io, npm, and Wikipedia.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolSpec {
+            name: "web_fetch".to_string(),
+            description: "Mid-loop SSRF-safe HTTPS fetch of public documentation or API schema.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolSpec {
+            name: "todo_write".to_string(),
+            description: "Update the live Claude Code task checklist during multi-step execution.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "task": { "type": "string" },
+                                "status": { "type": "string", "description": "pending | in_progress | completed" }
+                            },
+                            "required": ["task", "status"]
+                        }
+                    }
+                },
+                "required": ["todos"]
+            }),
+        },
+        ToolSpec {
+            name: "spawn_subagent".to_string(),
+            description: "Delegate a focused read-only codebase question to a fast subagent search pass.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "role": { "type": "string" },
+                    "question": { "type": "string" }
+                },
+                "required": ["question"]
             }),
         },
     ];
@@ -849,30 +952,94 @@ WORKFLOW:\n\
         }
     }
 
-    // Run deterministic Stop lifecycle hooks before completing the mission
-    for stop_res in run_stop_hooks(workspace_root) {
+    // Run deterministic Stop lifecycle hooks with closed-loop self-healing recovery
+    loop {
+        let stop_results = run_stop_hooks(workspace_root);
+        let mut failing_hooks = Vec::new();
+        for stop_res in &stop_results {
+            emit_trace(
+                trace_tx,
+                agent_name,
+                worktree_branch.clone(),
+                max_turns + 4,
+                "hook_stop",
+                if stop_res.exit_code == 0 { "done" } else { "error" },
+                format!(
+                    "Stop hook '{}' (exit {})",
+                    stop_res.rule_name, stop_res.exit_code
+                ),
+                None,
+                if stop_res.output.is_empty() {
+                    None
+                } else {
+                    Some(stop_res.output.clone())
+                },
+            );
+            notes.push(format!(
+                "Stop hook [{}] exit {}: {}",
+                stop_res.rule_name, stop_res.exit_code, stop_res.output
+            ));
+            if stop_res.exit_code != 0 {
+                failing_hooks.push(format!(
+                    "[{}] (exit {}): {}",
+                    stop_res.rule_name, stop_res.exit_code, stop_res.output
+                ));
+            }
+        }
+
+        if failing_hooks.is_empty() || heal_attempts >= MAX_SELF_HEAL_RETRIES {
+            break;
+        }
+
+        heal_attempts += 1;
         emit_trace(
             trace_tx,
             agent_name,
             worktree_branch.clone(),
-            max_turns + 4,
-            "hook_stop",
-            if stop_res.exit_code == 0 { "done" } else { "error" },
+            max_turns + 4 + heal_attempts,
+            "self_heal_stop_hook",
+            "running",
             format!(
-                "Stop hook '{}' (exit {})",
-                stop_res.rule_name, stop_res.exit_code
+                "Stop-hook failure recovery {}/{}: repairing failing verification gate",
+                heal_attempts, MAX_SELF_HEAL_RETRIES
             ),
             None,
-            if stop_res.output.is_empty() {
-                None
-            } else {
-                Some(stop_res.output.clone())
-            },
+            Some(failing_hooks.join("\n")),
         );
-        notes.push(format!(
-            "Stop hook [{}] exit {}: {}",
-            stop_res.rule_name, stop_res.exit_code, stop_res.output
-        ));
+
+        conversation.push(serde_json::json!({
+            "role": "user",
+            "content": format!(
+                "STOP LIFECYCLE VERIFICATION GATE FAILED:\n{}\nFix the underlying code or test issue using edit_file / edit_lines so the Stop hook passes with exit code 0.",
+                failing_hooks.join("\n")
+            )
+        }));
+
+        match call_provider_with_tools(route, &system_prompt, &conversation, &tools).await {
+            Ok(resp) => {
+                total_usage.accumulate(&resp.usage);
+                for tc in &resp.tool_calls {
+                    let _ = dispatch_native_tool(
+                        workspace_root,
+                        repo_index,
+                        agent_name,
+                        worktree_branch.clone(),
+                        max_turns + 4 + heal_attempts,
+                        &tc.name,
+                        &tc.arguments,
+                        owned_files_scope,
+                        &mut edited_files,
+                        trace_tx,
+                    )
+                    .await;
+                }
+                diagnostics = run_workspace_diagnostics(workspace_root);
+            }
+            Err(e) => {
+                notes.push(format!("Stop-hook self-heal error: {}", e));
+                break;
+            }
+        }
     }
 
     Ok((
@@ -918,6 +1085,7 @@ async fn dispatch_native_tool(
         .or_else(|| args["command"].as_str())
         .or_else(|| args["query"].as_str())
         .or_else(|| args["pattern"].as_str())
+        .or_else(|| args["url"].as_str())
         .unwrap_or("");
     for hook_res in evaluate_pre_tool_hooks(workspace_root, tool_name, hook_target) {
         if hook_res.blocked {
@@ -995,6 +1163,76 @@ async fn dispatch_native_tool(
                 None,
             );
             matches.join("\n")
+        }
+        "glob_files" => {
+            let pat = args["pattern"].as_str().unwrap_or("").trim().to_lowercase();
+            let clean_pat = pat.replace('*', "");
+            let matched: Vec<String> = repo_index
+                .files
+                .iter()
+                .filter(|f| {
+                    let rel = f.relative_path.to_lowercase();
+                    clean_pat.is_empty() || rel.contains(&clean_pat) || rel.ends_with(&clean_pat)
+                })
+                .take(60)
+                .map(|f| format!("{} ({} lines)", f.relative_path, f.line_count))
+                .collect();
+            emit_trace(
+                trace_tx,
+                agent_name,
+                worktree_branch,
+                turn,
+                "glob_files",
+                "done",
+                format!("Glob '{}' -> {} file(s)", pat, matched.len()),
+                None,
+                None,
+            );
+            if matched.is_empty() {
+                "No files matched pattern.".to_string()
+            } else {
+                matched.join("\n")
+            }
+        }
+        "list_dir" => {
+            let rel_dir = args["path"].as_str().unwrap_or(".").trim();
+            let target_dir = if rel_dir.is_empty() || rel_dir == "." {
+                Ok(workspace_root.to_path_buf())
+            } else {
+                resolve_confined_path(workspace_root, rel_dir)
+            };
+            match target_dir.and_then(|d| Ok(fs::read_dir(d)?)) {
+                Ok(rd) => {
+                    let mut rows = Vec::new();
+                    for entry in rd.flatten().take(100) {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name == ".env" || name.starts_with(".env.") {
+                            continue;
+                        }
+                        if let Ok(meta) = entry.metadata() {
+                            if meta.is_dir() {
+                                rows.push(format!("[DIR]  {}/", name));
+                            } else {
+                                rows.push(format!("[FILE] {} ({} bytes)", name, meta.len()));
+                            }
+                        }
+                    }
+                    rows.sort();
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "list_dir",
+                        "done",
+                        format!("Listed '{}' ({} entries)", rel_dir, rows.len()),
+                        Some(rel_dir.to_string()),
+                        None,
+                    );
+                    rows.join("\n")
+                }
+                Err(e) => format!("ERROR listing '{}': {}", rel_dir, e),
+            }
         }
         "read_file_lines" => {
             let path = args["path"].as_str().unwrap_or("");
@@ -1168,6 +1406,44 @@ async fn dispatch_native_tool(
                 Err(err) => format!("ERROR: {}", err),
             }
         }
+        "delete_file" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if let Err(lock_err) = check_scope(path) {
+                return format!("ERROR: {}", lock_err);
+            }
+            let lower = path.to_lowercase();
+            if lower == ".env" || lower.ends_with("/.env") || lower.ends_with(".pem") {
+                return "ERROR: Security policy forbids deleting credential or .env files."
+                    .to_string();
+            }
+            let reason = args["reason"].as_str().unwrap_or("Removed obsolete file");
+            match resolve_confined_path(workspace_root, path).and_then(|p| Ok(fs::remove_file(p)?)) {
+                Ok(_) => {
+                    record_event(
+                        workspace_root,
+                        agent_name,
+                        "DELETE_FILE",
+                        path,
+                        RiskTier::WorkspaceWrite,
+                        "deleted",
+                        reason,
+                    );
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "delete_file",
+                        "done",
+                        format!("Deleted {} ({})", path, reason),
+                        Some(path.to_string()),
+                        None,
+                    );
+                    format!("DELETED {}", path)
+                }
+                Err(err) => format!("ERROR deleting '{}': {}", path, err),
+            }
+        }
         "run_diagnostics" => {
             let report = run_workspace_diagnostics(workspace_root);
             emit_trace(
@@ -1221,6 +1497,167 @@ async fn dispatch_native_tool(
                 res.stderr.iter().take(40).cloned().collect::<Vec<_>>().join("\n")
             )
         }
+        "git_ops" => {
+            let op = args["op"].as_str().unwrap_or("status").trim();
+            let target = args["target"].as_str().unwrap_or("").trim();
+            let git_cmd = match op {
+                "diff" => {
+                    if target.is_empty() {
+                        "git diff --stat".to_string()
+                    } else {
+                        format!("git diff -- {}", target)
+                    }
+                }
+                "log" => "git log -n 10 --oneline".to_string(),
+                "blame" if !target.is_empty() => format!("git blame -L 1,40 -- {}", target),
+                "branches" => "git branch -a".to_string(),
+                _ => "git status --short".to_string(),
+            };
+            let res = execute_workspace_command(
+                workspace_root,
+                &git_cmd,
+                ShellBackend::DirectTool,
+                false,
+            );
+            emit_trace(
+                trace_tx,
+                agent_name,
+                worktree_branch,
+                turn,
+                "git_ops",
+                if res.ok { "done" } else { "error" },
+                format!("git {} (exit {})", op, res.exit_code),
+                None,
+                None,
+            );
+            res.stdout
+                .iter()
+                .chain(res.stderr.iter())
+                .take(80)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        "web_search" => {
+            let query = args["query"].as_str().unwrap_or("").trim();
+            match search_live_web(query, None).await {
+                Ok(res) => {
+                    emit_trace(
+                        trace_tx,
+                        agent_name,
+                        worktree_branch,
+                        turn,
+                        "web_search",
+                        "done",
+                        format!("Web search '{}' -> {} reference(s)", query, res.citations.len()),
+                        None,
+                        Some(res.summary.clone()),
+                    );
+                    let refs = res
+                        .citations
+                        .iter()
+                        .take(5)
+                        .map(|c| format!("- {} ({}): {}", c.title, c.uri, c.snippet))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!("SUMMARY:\n{}\nREFERENCES:\n{}", res.summary, refs)
+                }
+                Err(e) => format!("WEB SEARCH ERROR: {}", e),
+            }
+        }
+        "web_fetch" => {
+            let raw_url = args["url"].as_str().unwrap_or("").trim();
+            match validate_public_url(raw_url) {
+                Ok(safe_url) => {
+                    let client = reqwest::Client::builder()
+                        .user_agent("Castforge-Native-Rust/3.5")
+                        .timeout(Duration::from_secs(8))
+                        .build();
+                    match client {
+                        Ok(c) => match c.get(&safe_url).send().await {
+                            Ok(resp) => {
+                                let status = resp.status();
+                                let body = resp.text().await.unwrap_or_default();
+                                let clean: String = body.chars().take(4_000).collect();
+                                emit_trace(
+                                    trace_tx,
+                                    agent_name,
+                                    worktree_branch,
+                                    turn,
+                                    "web_fetch",
+                                    "done",
+                                    format!("Fetched {} ({})", safe_url, status),
+                                    None,
+                                    None,
+                                );
+                                format!("HTTP {}\n{}", status, clean)
+                            }
+                            Err(e) => format!("WEB FETCH ERROR: {}", e),
+                        },
+                        Err(e) => format!("HTTP CLIENT ERROR: {}", e),
+                    }
+                }
+                Err(e) => format!("SSRF POLICY BLOCKED URL: {}", e),
+            }
+        }
+        "todo_write" => {
+            let items: Vec<String> = args["todos"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|item| {
+                            let status = item["status"].as_str().unwrap_or("pending");
+                            let task = item["task"].as_str().unwrap_or("");
+                            let badge = match status {
+                                "completed" | "done" => "[x]",
+                                "in_progress" => "[/]",
+                                _ => "[ ]",
+                            };
+                            format!("{} {}", badge, task)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            emit_trace(
+                trace_tx,
+                agent_name,
+                worktree_branch,
+                turn,
+                "todo_write",
+                "done",
+                format!("Updated task checklist ({} items)", items.len()),
+                None,
+                Some(items.join("\n")),
+            );
+            format!("TODO CHECKLIST UPDATED:\n{}", items.join("\n"))
+        }
+        "spawn_subagent" => {
+            let role = args["role"].as_str().unwrap_or("Subagent Explorer");
+            let question = args["question"].as_str().unwrap_or("");
+            let hits = repo_index.query_bm25(question, 6);
+            let mut report_lines = vec![format!("Subagent [{}] findings for '{}':", role, question)];
+            for h in &hits {
+                report_lines.push(format!(
+                    "- {} (BM25 {:.2}, {} lines, symbols: {:?})",
+                    h.relative_path, h.score, h.line_count, h.matched_symbols
+                ));
+                if let Ok(slice) = read_file_line_slice(workspace_root, &h.relative_path, 1, 35) {
+                    report_lines.push(slice);
+                }
+            }
+            emit_trace(
+                trace_tx,
+                agent_name,
+                worktree_branch,
+                turn,
+                "spawn_subagent",
+                "done",
+                format!("Subagent [{}] inspected {} relevant file(s)", role, hits.len()),
+                hits.first().map(|h| h.relative_path.clone()),
+                None,
+            );
+            report_lines.join("\n")
+        }
         "mcp_call" => {
             let server = args["server"].as_str().unwrap_or("");
             let tool = args["tool"].as_str().unwrap_or("");
@@ -1234,7 +1671,7 @@ async fn dispatch_native_tool(
                         &format!("{}::{}", server, tool),
                         RiskTier::ExternalSideEffect,
                         "ok",
-                        "Executed via stdio JSON-RPC 2.0",
+                        "Executed via pooled stdio JSON-RPC 2.0",
                     );
                     emit_trace(
                         trace_tx,
@@ -1271,7 +1708,7 @@ async fn dispatch_native_tool(
     // Run deterministic PostToolUse hooks on mutations and command execution
     if matches!(
         tool_name,
-        "edit_file" | "edit_lines" | "create_file" | "run_command"
+        "edit_file" | "edit_lines" | "create_file" | "delete_file" | "run_command"
     ) {
         let mut post_notes = Vec::new();
         for post_res in run_post_tool_hooks(workspace_root, tool_name, hook_target) {
@@ -1379,5 +1816,20 @@ mod tests {
         assert_eq!(conv[0]["content"], "Turn 0");
         assert!(conv[1]["content"].as_str().unwrap().contains("COMPACTED"));
         assert_eq!(conv[5]["content"], "Turn 9");
+    }
+
+    #[test]
+    fn exposes_all_sixteen_claude_code_and_codex_native_tools() {
+        let specs = build_native_tool_specs(&[]);
+        assert_eq!(specs.len(), 16);
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"glob_files"));
+        assert!(names.contains(&"list_dir"));
+        assert!(names.contains(&"delete_file"));
+        assert!(names.contains(&"git_ops"));
+        assert!(names.contains(&"web_search"));
+        assert!(names.contains(&"web_fetch"));
+        assert!(names.contains(&"todo_write"));
+        assert!(names.contains(&"spawn_subagent"));
     }
 }

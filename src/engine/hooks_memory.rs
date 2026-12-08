@@ -241,7 +241,8 @@ fn execute_hook_shell_command(
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("DEEPSEEK_API_KEY")
-        .env_remove("QWEN_API_KEY");
+        .env_remove("QWEN_API_KEY")
+        .env_remove("NVIDIA_API_KEY");
 
     #[cfg(target_os = "windows")]
     {

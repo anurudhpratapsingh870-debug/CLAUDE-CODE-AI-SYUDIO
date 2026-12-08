@@ -86,7 +86,9 @@ pub fn clone_public_repo(repo_url: &str, destination_parent: &Path) -> Result<Pa
     .env_remove("GEMINI_API_KEY")
     .env_remove("ANTHROPIC_API_KEY")
     .env_remove("OPENAI_API_KEY")
-    .env_remove("DEEPSEEK_API_KEY");
+    .env_remove("DEEPSEEK_API_KEY")
+    .env_remove("QWEN_API_KEY")
+    .env_remove("NVIDIA_API_KEY");
     configure_hidden_window(&mut cmd);
 
     let output = cmd.output()?;

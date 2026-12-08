@@ -112,6 +112,30 @@ pub fn default_model_routes() -> Vec<ModelRoute> {
             supports_prompt_cache: false,
         },
         ModelRoute {
+            id: "nvidia-llama-3.3-70b".to_string(),
+            display_name: "NVIDIA NIM (Llama 3.3 70B Instruct)".to_string(),
+            provider: ProviderId::Nvidia,
+            model_slug: "meta/llama-3.3-70b-instruct".to_string(),
+            role_specialty: "NVIDIA NIM Fast Tool-Calling Agent".to_string(),
+            supports_prompt_cache: false,
+        },
+        ModelRoute {
+            id: "nvidia-qwen-coder-32b".to_string(),
+            display_name: "NVIDIA NIM (Qwen 2.5 Coder 32B)".to_string(),
+            provider: ProviderId::Nvidia,
+            model_slug: "qwen/qwen2.5-coder-32b-instruct".to_string(),
+            role_specialty: "NVIDIA NIM Coding & Patch Synthesis".to_string(),
+            supports_prompt_cache: false,
+        },
+        ModelRoute {
+            id: "nvidia-nemotron-70b".to_string(),
+            display_name: "NVIDIA NIM (Llama 3.1 Nemotron 70B)".to_string(),
+            provider: ProviderId::Nvidia,
+            model_slug: "nvidia/llama-3.1-nemotron-70b-instruct".to_string(),
+            role_specialty: "NVIDIA Nemotron Deep Reasoning".to_string(),
+            supports_prompt_cache: false,
+        },
+        ModelRoute {
             id: "ollama-qwen-coder".to_string(),
             display_name: "Local Ollama (Qwen2.5-Coder)".to_string(),
             provider: ProviderId::OllamaUrl,
@@ -156,7 +180,7 @@ pub async fn call_provider_with_tools(
         ProviderId::Anthropic => {
             call_anthropic_native_tools(&route.model_slug, system_instruction, conversation, tools).await
         }
-        ProviderId::OpenAi | ProviderId::DeepSeek | ProviderId::Qwen => {
+        ProviderId::OpenAi | ProviderId::DeepSeek | ProviderId::Qwen | ProviderId::Nvidia => {
             call_openai_native_tools(
                 route.provider,
                 &route.model_slug,
@@ -186,7 +210,7 @@ pub async fn call_provider_json(
         ProviderId::Anthropic => {
             call_anthropic_json(&route.model_slug, system_instruction, user_prompt).await?
         }
-        ProviderId::OpenAi | ProviderId::DeepSeek | ProviderId::Qwen => {
+        ProviderId::OpenAi | ProviderId::DeepSeek | ProviderId::Qwen | ProviderId::Nvidia => {
             call_openai_json(route.provider, &route.model_slug, system_instruction, user_prompt)
                 .await?
         }
@@ -428,6 +452,7 @@ async fn call_openai_native_tools(
         ProviderId::OpenAi => "https://api.openai.com/v1/chat/completions",
         ProviderId::DeepSeek => "https://api.deepseek.com/chat/completions",
         ProviderId::Qwen => "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ProviderId::Nvidia => "https://integrate.api.nvidia.com/v1/chat/completions",
         _ => "https://api.openai.com/v1/chat/completions",
     };
 
@@ -655,20 +680,23 @@ async fn call_openai_json(
         ProviderId::OpenAi => "https://api.openai.com/v1/chat/completions",
         ProviderId::DeepSeek => "https://api.deepseek.com/chat/completions",
         ProviderId::Qwen => "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ProviderId::Nvidia => "https://integrate.api.nvidia.com/v1/chat/completions",
         _ => "https://api.openai.com/v1/chat/completions",
     };
     let client = reqwest::Client::builder()
         .user_agent("Castforge-Native-Rust/3.0")
         .timeout(Duration::from_secs(75))
         .build()?;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
-        "response_format": { "type": "json_object" },
         "messages": [
             { "role": "system", "content": format!("{} Return strict JSON only.", system) },
             { "role": "user", "content": prompt }
         ]
     });
+    if matches!(provider, ProviderId::OpenAi | ProviderId::DeepSeek) {
+        body["response_format"] = serde_json::json!({ "type": "json_object" });
+    }
     let resp = client
         .post(endpoint)
         .bearer_auth(api_key)

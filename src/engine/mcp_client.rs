@@ -78,7 +78,8 @@ impl McpStdioClient {
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("OPENAI_API_KEY")
             .env_remove("DEEPSEEK_API_KEY")
-            .env_remove("QWEN_API_KEY");
+            .env_remove("QWEN_API_KEY")
+            .env_remove("NVIDIA_API_KEY");
 
         for (k, v) in &cfg.env {
             cmd.env(k, v);
@@ -280,7 +281,28 @@ pub fn save_mcp_config(workspace_root: &Path, cfg: &McpConfigFile) -> Result<()>
     Ok(())
 }
 
-/// Discovers tools across all enabled MCP servers configured in the workspace.
+static MCP_POOL: std::sync::OnceLock<tokio::sync::Mutex<HashMap<String, McpStdioClient>>> =
+    std::sync::OnceLock::new();
+
+fn mcp_pool() -> &'static tokio::sync::Mutex<HashMap<String, McpStdioClient>> {
+    MCP_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+fn pool_key(workspace_root: &Path, server_name: &str) -> String {
+    format!("{}::{}", workspace_root.display(), server_name)
+}
+
+/// Shuts down all warm MCP stdio connections held in the global pool.
+pub async fn shutdown_all_pooled_mcp_clients() {
+    let mut guard = mcp_pool().lock().await;
+    let drained: Vec<(String, McpStdioClient)> = guard.drain().collect();
+    drop(guard);
+    for (_, client) in drained {
+        client.shutdown().await;
+    }
+}
+
+/// Discovers tools across all enabled MCP servers configured in the workspace and warms the connection pool.
 pub async fn probe_all_mcp_servers(workspace_root: &Path) -> Vec<McpServerStatus> {
     let cfg = load_mcp_config(workspace_root);
     let mut statuses = Vec::new();
@@ -295,25 +317,49 @@ pub async fn probe_all_mcp_servers(workspace_root: &Path) -> Vec<McpServerStatus
             });
             continue;
         }
+        let key = pool_key(workspace_root, &name);
+        let mut pool_guard = mcp_pool().lock().await;
+        if let Some(existing) = pool_guard.get_mut(&key) {
+            if let Ok(tools) = existing.list_tools().await {
+                statuses.push(McpServerStatus {
+                    name,
+                    command: server.command,
+                    connected: true,
+                    tools,
+                    last_error: None,
+                });
+                continue;
+            }
+            if let Some(stale) = pool_guard.remove(&key) {
+                stale.shutdown().await;
+            }
+        }
+        drop(pool_guard);
+
         match McpStdioClient::connect(&name, &server, workspace_root).await {
             Ok(mut client) => {
                 let res = client.list_tools().await;
-                client.shutdown().await;
                 match res {
-                    Ok(tools) => statuses.push(McpServerStatus {
-                        name,
-                        command: server.command,
-                        connected: true,
-                        tools,
-                        last_error: None,
-                    }),
-                    Err(e) => statuses.push(McpServerStatus {
-                        name,
-                        command: server.command,
-                        connected: false,
-                        tools: Vec::new(),
-                        last_error: Some(e.to_string()),
-                    }),
+                    Ok(tools) => {
+                        mcp_pool().lock().await.insert(key, client);
+                        statuses.push(McpServerStatus {
+                            name,
+                            command: server.command,
+                            connected: true,
+                            tools,
+                            last_error: None,
+                        });
+                    }
+                    Err(e) => {
+                        client.shutdown().await;
+                        statuses.push(McpServerStatus {
+                            name,
+                            command: server.command,
+                            connected: false,
+                            tools: Vec::new(),
+                            last_error: Some(e.to_string()),
+                        });
+                    }
                 }
             }
             Err(e) => statuses.push(McpServerStatus {
@@ -329,7 +375,8 @@ pub async fn probe_all_mcp_servers(workspace_root: &Path) -> Vec<McpServerStatus
     statuses
 }
 
-/// Executes a single MCP tool call on a named configured server (`server_name`, `tool_name`).
+/// Executes a single MCP tool call on a named configured server (`server_name`, `tool_name`),
+/// reusing a persistent stdio connection from `MCP_POOL` and automatically reconnecting on pipe break.
 pub async fn invoke_workspace_mcp_tool(
     workspace_root: &Path,
     server_name: &str,
@@ -340,10 +387,32 @@ pub async fn invoke_workspace_mcp_tool(
     let Some(server) = cfg.mcp_servers.get(server_name) else {
         bail!("MCP server '{}' is not configured in .castforge/mcp.json.", server_name);
     };
-    let mut client = McpStdioClient::connect(server_name, server, workspace_root).await?;
-    let out = client.call_tool(tool_name, arguments).await;
-    client.shutdown().await;
-    out
+    let key = pool_key(workspace_root, server_name);
+
+    {
+        let mut pool_guard = mcp_pool().lock().await;
+        if let Some(client) = pool_guard.get_mut(&key) {
+            if let Ok(out) = client.call_tool(tool_name, arguments.clone()).await {
+                return Ok(out);
+            }
+            if let Some(stale) = pool_guard.remove(&key) {
+                stale.shutdown().await;
+            }
+        }
+    }
+
+    let mut fresh_client = McpStdioClient::connect(server_name, server, workspace_root).await?;
+    let out = fresh_client.call_tool(tool_name, arguments).await;
+    match out {
+        Ok(res) => {
+            mcp_pool().lock().await.insert(key, fresh_client);
+            Ok(res)
+        }
+        Err(e) => {
+            fresh_client.shutdown().await;
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]

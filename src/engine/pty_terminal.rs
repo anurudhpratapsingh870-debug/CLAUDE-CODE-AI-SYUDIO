@@ -58,6 +58,7 @@ impl PersistentPtySession {
         cmd.env_remove("OPENAI_API_KEY");
         cmd.env_remove("DEEPSEEK_API_KEY");
         cmd.env_remove("QWEN_API_KEY");
+        cmd.env_remove("NVIDIA_API_KEY");
         cmd.env("TERM", "xterm-256color");
 
         let child = pair

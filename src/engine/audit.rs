@@ -61,6 +61,8 @@ pub fn estimate_cost_usd(
         (3.00, 0.30, 15.00)
     } else if lower.contains("deepseek") {
         (0.55, 0.14, 2.19)
+    } else if lower.contains("nemotron") || lower.contains("nvidia") {
+        (0.40, 0.10, 1.20)
     } else {
         (2.00, 0.50, 8.00)
     };
