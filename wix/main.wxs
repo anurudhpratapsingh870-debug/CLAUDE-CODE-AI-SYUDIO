@@ -12,7 +12,7 @@
     <Package
       Id='*'
       Keywords='Installer'
-      Description='Castforge v3 — 100% Pure Rust Autonomous Coding Agent (Desktop + CLI)'
+      Description='Castforge — Autonomous Coding &amp; DAG Automation Platform (Desktop + CLI)'
       Manufacturer='Castforge Engineering'
       InstallerVersion='450'
       Languages='1033'
@@ -23,6 +23,12 @@
     <MajorUpgrade
       Schedule='afterInstallInitialize'
       DowngradeErrorMessage='A newer version of Castforge Native is already installed.'/>
+
+    <Property Id='ALLUSERS' Secure='yes' Value='2'/>
+    <Property Id='MSIINSTALLPERUSER' Secure='yes' Value='1'/>
+
+    <Icon Id='CastforgeAppIcon' SourceFile='wix\castforge.ico'/>
+    <Property Id='ARPPRODUCTICON' Value='CastforgeAppIcon'/>
 
     <Media Id='1' Cabinet='castforge.cab' EmbedCab='yes'/>
 
@@ -40,6 +46,14 @@
               Name='castforge.exe'
               DiskId='1'
               Source='target\x86_64-pc-windows-msvc\release\castforge.exe'/>
+            <Environment
+              Id='CastforgeUserPath'
+              Name='PATH'
+              Value='[APPLICATIONFOLDER]'
+              Permanent='no'
+              Part='last'
+              Action='set'
+              System='no'/>
             <RemoveFolder
               Id='RemoveApplicationFolder'
               Directory='APPLICATIONFOLDER'
@@ -54,10 +68,55 @@
           </Component>
         </Directory>
       </Directory>
+
+      <Directory Id='ProgramMenuFolder'>
+        <Directory Id='ApplicationProgramsFolder' Name='Castforge'>
+          <Component Id='StartMenuShortcut' Guid='F7A92E14-4C6B-4D19-8B20-A41C73E85122'>
+            <Shortcut
+              Id='CastforgeStartMenuShortcut'
+              Name='Castforge'
+              Description='Castforge Autonomous Coding &amp; Automation Agent'
+              Target='[APPLICATIONFOLDER]castforge-native.exe'
+              WorkingDirectory='PersonalFolder'
+              Icon='CastforgeAppIcon'/>
+            <RemoveFolder Id='CleanUpStartMenuFolder' Directory='ApplicationProgramsFolder' On='uninstall'/>
+            <RegistryValue
+              Root='HKCU'
+              Key='Software\Castforge\Native'
+              Name='start_shortcut'
+              Type='integer'
+              Value='1'
+              KeyPath='yes'/>
+          </Component>
+        </Directory>
+      </Directory>
+
+      <Directory Id='DesktopFolder'>
+        <Component Id='DesktopShortcut' Guid='C3B19D40-8E22-4B7A-9F51-6D0E32A84199'>
+          <Shortcut
+            Id='CastforgeDesktopShortcut'
+            Name='Castforge'
+            Description='Castforge Autonomous Coding &amp; Automation Agent'
+            Target='[APPLICATIONFOLDER]castforge-native.exe'
+            WorkingDirectory='PersonalFolder'
+            Icon='CastforgeAppIcon'/>
+          <RegistryValue
+            Root='HKCU'
+            Key='Software\Castforge\Native'
+            Name='desktop_shortcut'
+            Type='integer'
+            Value='1'
+            KeyPath='yes'/>
+        </Component>
+      </Directory>
+
+      <Directory Id='PersonalFolder'/>
     </Directory>
 
     <Feature Id='Binaries' Title='Castforge Native (Desktop + CLI)' Level='1' Absent='disallow'>
       <ComponentRef Id='MainExecutable'/>
+      <ComponentRef Id='StartMenuShortcut'/>
+      <ComponentRef Id='DesktopShortcut'/>
     </Feature>
   </Product>
 </Wix>

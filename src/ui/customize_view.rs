@@ -1,0 +1,745 @@
+use super::ide_app::{CastforgeNativeApp, CustomizeTab};
+use super::theme::ThemePalette;
+use crate::engine::audit::{load_recent_audit_events, RiskTier};
+use crate::engine::credentials::{
+    clear_secret, inspect_encrypted_vault_summary, inspect_vault_status,
+    lock_session_memory_secrets, save_secrets_to_encrypted_git_vault, store_secret,
+    workspace_needs_pin_unlock, ProviderId,
+};
+use crate::engine::hooks_memory::{
+    load_agents_md, save_agents_md, save_hooks_config, HookAction, HookEvent, LifecycleHookRule,
+};
+use crate::engine::mcp_client::{load_mcp_config, save_mcp_config, McpServerConfig};
+use eframe::egui;
+use std::collections::HashMap;
+
+impl CastforgeNativeApp {
+    pub(super) fn render_customize_view(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        egui::ScrollArea::vertical()
+            .id_salt("cf_customize_outer_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let col_w = (avail_w - 32.0).clamp(280.0, 920.0);
+                let side_pad = ((avail_w - col_w) * 0.5).max(16.0);
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(side_pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+
+                        ui.label(
+                            egui::RichText::new("Settings, Keys & Platform Controls")
+                                .size(22.0)
+                                .strong()
+                                .color(p.ink),
+                        );
+                        ui.add_space(8.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(
+                                &mut self.customize_tab,
+                                CustomizeTab::ModelsVault,
+                                "Models, NVIDIA NIM & 4-Digit PIN Vault",
+                            );
+                            ui.selectable_value(
+                                &mut self.customize_tab,
+                                CustomizeTab::Mcp,
+                                "MCP Connectors",
+                            );
+                            ui.selectable_value(
+                                &mut self.customize_tab,
+                                CustomizeTab::Hooks,
+                                "Lifecycle Hooks",
+                            );
+                            ui.selectable_value(
+                                &mut self.customize_tab,
+                                CustomizeTab::AgentsMd,
+                                "AGENTS.md",
+                            );
+                            ui.selectable_value(
+                                &mut self.customize_tab,
+                                CustomizeTab::AuditLog,
+                                "Security Audit",
+                            );
+                        });
+                        ui.separator();
+                        ui.add_space(10.0);
+
+                        match self.customize_tab {
+                            CustomizeTab::AgentsMd => self.render_customize_agents_md(ui, p),
+                            CustomizeTab::Hooks => self.render_customize_hooks(ui, p),
+                            CustomizeTab::Mcp => self.render_customize_mcp(ui, p),
+                            CustomizeTab::ModelsVault => self.render_customize_vault(ui, p),
+                            CustomizeTab::AuditLog => self.render_customize_audit(ui, p),
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_customize_agents_md(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        let Some(root) = self.workspace_root.clone() else {
+            ui.label(
+                egui::RichText::new("Open a workspace folder to edit its AGENTS.md contract.")
+                    .color(p.ink_muted),
+            );
+            return;
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} ({})",
+                    self.agents_doc.filename,
+                    if self.agents_doc.exists_on_disk {
+                        "live on disk — injected into every agent prompt"
+                    } else {
+                        "starter template — click Save to create file"
+                    }
+                ))
+                .small()
+                .color(p.ink_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Save to Disk").clicked() {
+                    match save_agents_md(&root, &self.agents_doc.filename, &self.agents_doc.content)
+                    {
+                        Ok(path) => {
+                            self.agents_doc.exists_on_disk = true;
+                            self.agents_notice = Some(format!("Saved {}", path.display()));
+                        }
+                        Err(e) => self.agents_notice = Some(e.to_string()),
+                    }
+                }
+                if ui.button("Reload").clicked() {
+                    self.agents_doc = load_agents_md(&root);
+                    self.agents_notice = Some("Reloaded from workspace root.".to_string());
+                }
+            });
+        });
+        if let Some(n) = &self.agents_notice {
+            ui.label(egui::RichText::new(n).small().color(p.green_fg));
+        }
+        ui.add_space(8.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut self.agents_doc.content)
+                .code_editor()
+                .desired_rows(20)
+                .desired_width(f32::INFINITY),
+        );
+    }
+
+    fn render_customize_hooks(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        let mut changed = false;
+        let mut delete_idx: Option<usize> = None;
+
+        ui.label(
+            egui::RichText::new(
+                "Deterministic PreToolUse, PostToolUse, and Stop hooks enforced in Rust (.castforge/hooks.json).",
+            )
+            .small()
+            .color(p.ink_muted),
+        );
+        if let Some(n) = &self.hooks_notice {
+            ui.label(egui::RichText::new(n).small().color(p.green_fg));
+        }
+        ui.add_space(8.0);
+
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Add Lifecycle Hook").strong().color(p.ink));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_hook_name)
+                            .desired_width(160.0)
+                            .hint_text("Hook name"),
+                    );
+                    egui::ComboBox::from_id_salt("cf_new_hook_event")
+                        .width(115.0)
+                        .selected_text(self.new_hook_event.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.new_hook_event,
+                                HookEvent::PreToolUse,
+                                "PreToolUse",
+                            );
+                            ui.selectable_value(
+                                &mut self.new_hook_event,
+                                HookEvent::PostToolUse,
+                                "PostToolUse",
+                            );
+                            ui.selectable_value(&mut self.new_hook_event, HookEvent::Stop, "Stop");
+                        });
+                    egui::ComboBox::from_id_salt("cf_new_hook_action")
+                        .width(140.0)
+                        .selected_text(self.new_hook_action.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.new_hook_action,
+                                HookAction::RunCommand,
+                                "Run Shell Command",
+                            );
+                            ui.selectable_value(
+                                &mut self.new_hook_action,
+                                HookAction::BlockPattern,
+                                "Block Pattern",
+                            );
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_hook_matcher)
+                            .desired_width(150.0)
+                            .hint_text("Matcher (* or edit_file)"),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let cmd_w = (ui.available_width() - 120.0).clamp(160.0, 460.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_hook_cmd)
+                            .desired_width(cmd_w)
+                            .hint_text("Command or pipe-separated forbidden patterns"),
+                    );
+                    if ui
+                        .add_enabled(self.workspace_root.is_some(), egui::Button::new("+ Add Hook"))
+                        .clicked()
+                        && !self.new_hook_name.trim().is_empty()
+                        && !self.new_hook_cmd.trim().is_empty()
+                    {
+                        self.hooks.push(LifecycleHookRule {
+                            id: format!(
+                                "hook-{}",
+                                &uuid::Uuid::new_v4().simple().to_string()[..8]
+                            ),
+                            name: self.new_hook_name.trim().to_string(),
+                            event: self.new_hook_event,
+                            matcher: self.new_hook_matcher.trim().to_string(),
+                            action: self.new_hook_action,
+                            command_or_pattern: self.new_hook_cmd.trim().to_string(),
+                            enabled: true,
+                        });
+                        self.new_hook_name.clear();
+                        changed = true;
+                    }
+                });
+            });
+
+        ui.add_space(10.0);
+        for (idx, rule) in self.hooks.iter_mut().enumerate() {
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.checkbox(&mut rule.enabled, "").changed() {
+                            changed = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(rule.event.label())
+                                .small()
+                                .strong()
+                                .color(p.accent),
+                        );
+                        ui.label(egui::RichText::new(&rule.name).strong().color(p.ink));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Remove").clicked() {
+                                delete_idx = Some(idx);
+                            }
+                        });
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "matcher: {}  |  {}: {}",
+                            rule.matcher,
+                            rule.action.label(),
+                            rule.command_or_pattern
+                        ))
+                        .small()
+                        .monospace()
+                        .color(p.ink_muted),
+                    );
+                });
+            ui.add_space(6.0);
+        }
+
+        if let Some(i) = delete_idx {
+            self.hooks.remove(i);
+            changed = true;
+        }
+        if changed {
+            if let Some(root) = &self.workspace_root {
+                match save_hooks_config(root, &self.hooks) {
+                    Ok(_) => self.hooks_notice = Some("Saved .castforge/hooks.json".to_string()),
+                    Err(e) => self.hooks_notice = Some(e.to_string()),
+                }
+            }
+        }
+    }
+
+    fn render_customize_mcp(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Native Stdio JSON-RPC 2.0 MCP Connectors (.castforge/mcp.json)")
+                    .small()
+                    .color(p.ink_muted),
+            );
+            if ui
+                .add_enabled(
+                    self.workspace_root.is_some() && !self.is_probing_mcp,
+                    egui::Button::new("Probe Servers"),
+                )
+                .clicked()
+            {
+                self.trigger_mcp_probe();
+            }
+        });
+        ui.add_space(8.0);
+
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_mcp_name)
+                            .desired_width(110.0)
+                            .hint_text("name"),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_mcp_cmd)
+                            .desired_width(100.0)
+                            .hint_text("npx / uvx"),
+                    );
+                    let args_w = (ui.available_width() - 120.0).clamp(160.0, 320.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_mcp_args)
+                            .desired_width(args_w)
+                            .hint_text("-y @modelcontextprotocol/server-github"),
+                    );
+                    if ui
+                        .add_enabled(self.workspace_root.is_some(), egui::Button::new("+ Add MCP"))
+                        .clicked()
+                        && !self.new_mcp_name.trim().is_empty()
+                    {
+                        if let Some(root) = self.workspace_root.clone() {
+                            let mut cfg = load_mcp_config(&root);
+                            cfg.mcp_servers.insert(
+                                self.new_mcp_name.trim().to_string(),
+                                McpServerConfig {
+                                    command: self.new_mcp_cmd.trim().to_string(),
+                                    args: self
+                                        .new_mcp_args
+                                        .split_whitespace()
+                                        .map(|s| s.to_string())
+                                        .collect(),
+                                    env: HashMap::new(),
+                                    enabled: true,
+                                },
+                            );
+                            let _ = save_mcp_config(&root, &cfg);
+                            self.trigger_mcp_probe();
+                        }
+                    }
+                });
+            });
+
+        ui.add_space(10.0);
+        if self.mcp_statuses.is_empty() {
+            ui.label(
+                egui::RichText::new("No MCP servers configured yet.")
+                    .small()
+                    .color(p.ink_muted),
+            );
+        } else {
+            for s in &self.mcp_statuses {
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(&s.name).strong().color(p.ink));
+                            ui.label(
+                                egui::RichText::new(if s.connected {
+                                    format!("Connected · {} tools", s.tools.len())
+                                } else {
+                                    s.last_error
+                                        .clone()
+                                        .unwrap_or_else(|| "Offline".to_string())
+                                })
+                                .small()
+                                .color(if s.connected { p.green_fg } else { p.red_fg }),
+                            );
+                        });
+                        for t in &s.tools {
+                            ui.label(
+                                egui::RichText::new(format!("  • {} — {}", t.name, t.description))
+                                    .small()
+                                    .color(p.ink_muted),
+                            );
+                        }
+                    });
+                ui.add_space(6.0);
+            }
+        }
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.mcp_test_server)
+                    .desired_width(115.0)
+                    .hint_text("server"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.mcp_test_tool)
+                    .desired_width(135.0)
+                    .hint_text("tool name"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.mcp_test_args_json)
+                    .desired_width(180.0)
+                    .hint_text("{}"),
+            );
+            if ui
+                .add_enabled(
+                    self.workspace_root.is_some(),
+                    egui::Button::new("Invoke MCP Tool"),
+                )
+                .clicked()
+            {
+                if let Some(root) = self.workspace_root.clone() {
+                    let srv = self.mcp_test_server.trim().to_string();
+                    let tool = self.mcp_test_tool.trim().to_string();
+                    let args_val = serde_json::from_str(&self.mcp_test_args_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    let tx = self.bg_tx.clone();
+                    self.tokio_handle.spawn(async move {
+                        let res = crate::engine::mcp_client::invoke_workspace_mcp_tool(
+                            &root, &srv, &tool, args_val,
+                        )
+                        .await
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(super::ide_app::BgEvent::McpToolOutput(res));
+                    });
+                }
+            }
+        });
+        if let Some(out) = &self.mcp_test_output {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(out).small().monospace().color(p.ink));
+        }
+    }
+
+    fn render_customize_vault(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        if let Some(n) = &self.vault_notice {
+            ui.label(egui::RichText::new(n).small().color(p.green_fg));
+            ui.add_space(4.0);
+        }
+
+        let vault_summary = self
+            .workspace_root
+            .as_ref()
+            .and_then(|r| inspect_encrypted_vault_summary(r));
+        let needs_unlock = self
+            .workspace_root
+            .as_ref()
+            .map(|r| workspace_needs_pin_unlock(r))
+            .unwrap_or(false);
+
+        // GitHub-Safe 4-Digit PIN Encrypted Sync Vault
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0_f32, p.accent))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "GitHub Encrypted Key Sync (.castforge-vault.enc.json · 4-Digit PIN)",
+                        )
+                        .strong()
+                        .color(p.ink),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if vault_summary.is_some() {
+                            if ui.button("Prompt 4-Digit PIN").clicked() {
+                                if !needs_unlock {
+                                    lock_session_memory_secrets();
+                                    self.vault_statuses = inspect_vault_status();
+                                }
+                                self.pin_unlock_input.clear();
+                                self.pin_unlock_passphrase.clear();
+                                self.pin_unlock_error = None;
+                                self.pin_unlock_modal_open = true;
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Encrypts your NVIDIA NIM and provider API keys with PBKDF2-HMAC-SHA256 (600,000 rounds) + AES-256-GCM so .castforge-vault.enc.json can be pushed to GitHub safely. When you git pull on any PC, Castforge asks for your 4-digit PIN.",
+                    )
+                    .small()
+                    .color(p.ink_muted),
+                );
+                ui.add_space(6.0);
+
+                if let Some(ref sum) = vault_summary {
+                    let status_txt = if needs_unlock {
+                        format!(
+                            "LOCKED on this machine · Keys: [{}] · Updated {}",
+                            sum.provider_labels.join(", "),
+                            sum.updated_at
+                        )
+                    } else {
+                        format!(
+                            "SYNCED & UNLOCKED · Keys: [{}] · Updated {}",
+                            sum.provider_labels.join(", "),
+                            sum.updated_at
+                        )
+                    };
+                    ui.label(
+                        egui::RichText::new(status_txt)
+                            .small()
+                            .strong()
+                            .color(if needs_unlock { p.amber_fg } else { p.green_fg }),
+                    );
+                    ui.add_space(6.0);
+                } else if self.workspace_root.is_none() {
+                    ui.label(
+                        egui::RichText::new(
+                            "Note: Keys saved below are stored in your Windows Credential Vault right now. Open a Git repository folder to export .castforge-vault.enc.json for GitHub sync.",
+                        )
+                        .small()
+                        .color(p.amber_fg),
+                    );
+                    ui.add_space(6.0);
+                }
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("4-Digit PIN:").small().color(p.ink));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vault_pin_input)
+                            .password(true)
+                            .desired_width(84.0)
+                            .hint_text("e.g. 4829"),
+                    );
+                    self.vault_pin_input.retain(|c| c.is_ascii_digit());
+                    if self.vault_pin_input.len() > 4 {
+                        self.vault_pin_input.truncate(4);
+                    }
+
+                    ui.label(
+                        egui::RichText::new("Optional Passphrase:")
+                            .small()
+                            .color(p.ink_muted),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vault_passphrase_input)
+                            .password(true)
+                            .desired_width(170.0)
+                            .hint_text("If repo is public"),
+                    );
+
+                    if ui
+                        .add_enabled(
+                            self.workspace_root.is_some(),
+                            egui::Button::new("Encrypt & Save for GitHub Push"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(root) = &self.workspace_root {
+                            let mut pending = Vec::new();
+                            for (prov, val) in &self.vault_inputs {
+                                if !val.trim().is_empty() {
+                                    pending.push((*prov, val.clone()));
+                                }
+                            }
+                            match save_secrets_to_encrypted_git_vault(
+                                root,
+                                &self.vault_pin_input,
+                                &self.vault_passphrase_input,
+                                &pending,
+                            ) {
+                                Ok(count) => {
+                                    for val in self.vault_inputs.values_mut() {
+                                        val.clear();
+                                    }
+                                    self.vault_statuses = inspect_vault_status();
+                                    self.vault_notice = Some(format!(
+                                        "Encrypted {} provider key(s) into .castforge-vault.enc.json.",
+                                        count
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.vault_notice = Some(format!("Vault sync error: {}", e));
+                                }
+                            }
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.vault_sync_to_git,
+                    "Also update .castforge-vault.enc.json when storing a key below (with 4-digit PIN entered)",
+                );
+            });
+
+        ui.add_space(12.0);
+        let statuses = self.vault_statuses.clone();
+        for status in statuses {
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(&status.label).strong().color(p.ink));
+                        ui.label(
+                            egui::RichText::new(if status.configured {
+                                "Configured"
+                            } else {
+                                "Not configured"
+                            })
+                            .small()
+                            .strong()
+                            .color(if status.configured {
+                                p.green_fg
+                            } else {
+                                p.ink_muted
+                            }),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("· {}", status.storage_backend))
+                                .small()
+                                .color(p.ink_muted),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let entry = self.vault_inputs.entry(status.provider).or_default();
+                        let is_secret = status.provider != ProviderId::OllamaUrl;
+                        let hint = match status.provider {
+                            ProviderId::Nvidia => "Enter NVIDIA NIM API key (nvapi-...)...",
+                            ProviderId::OllamaUrl => "http://127.0.0.1:11434",
+                            _ => "Enter API key (stored in OS Credential Vault)...",
+                        };
+                        let key_w = (ui.available_width() - 160.0).clamp(180.0, 380.0);
+                        ui.add(
+                            egui::TextEdit::singleline(entry)
+                                .password(is_secret)
+                                .desired_width(key_w)
+                                .hint_text(hint),
+                        );
+                        if ui.button("Store").clicked() {
+                            let val = entry.clone();
+                            match store_secret(status.provider, &val) {
+                                Ok(_) => {
+                                    entry.clear();
+                                    let mut sync_msg =
+                                        format!("Encrypted {} in OS Vault.", status.label);
+                                    if let Some(root) = &self.workspace_root {
+                                        if self.vault_sync_to_git
+                                            && self.vault_pin_input.len() == 4
+                                        {
+                                            match save_secrets_to_encrypted_git_vault(
+                                                root,
+                                                &self.vault_pin_input,
+                                                &self.vault_passphrase_input,
+                                                &[],
+                                            ) {
+                                                Ok(n) => {
+                                                    sync_msg = format!(
+                                                        "Stored {} locally & encrypted {} key(s) into .castforge-vault.enc.json.",
+                                                        status.label, n
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    sync_msg = format!(
+                                                        "Stored {} locally (Git sync skipped: {}).",
+                                                        status.label, e
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    self.vault_statuses = inspect_vault_status();
+                                    self.vault_notice = Some(sync_msg);
+                                }
+                                Err(e) => self.vault_notice = Some(e.to_string()),
+                            }
+                        }
+                        if status.configured && ui.button("Clear").clicked() {
+                            let _ = clear_secret(status.provider);
+                            self.vault_statuses = inspect_vault_status();
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+        }
+    }
+
+    fn render_customize_audit(&mut self, ui: &mut egui::Ui, p: ThemePalette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Chronological Security Audit Trail (.castforge/audit.jsonl)")
+                    .small()
+                    .color(p.ink_muted),
+            );
+            if ui
+                .add_enabled(self.workspace_root.is_some(), egui::Button::new("Refresh"))
+                .clicked()
+            {
+                if let Some(root) = &self.workspace_root {
+                    self.audit_events = load_recent_audit_events(root, 80);
+                }
+            }
+        });
+        ui.add_space(6.0);
+        if self.audit_events.is_empty() {
+            ui.label(
+                egui::RichText::new("No security events logged yet.")
+                    .small()
+                    .color(p.ink_muted),
+            );
+        } else {
+            for ev in &self.audit_events {
+                let color = match ev.risk {
+                    RiskTier::Blocked => p.red_fg,
+                    RiskTier::ExternalSideEffect => p.amber_fg,
+                    RiskTier::WorkspaceWrite => p.accent,
+                    RiskTier::ReadOnly => p.green_fg,
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "[{}] {} · {} ({}) -> {} — {}",
+                        ev.timestamp, ev.actor, ev.action, ev.status, ev.target, ev.detail
+                    ))
+                    .small()
+                    .monospace()
+                    .color(color),
+                );
+            }
+        }
+    }
+}

@@ -1,1 +1,6 @@
 pub mod ide_app;
+pub mod theme;
+
+mod customize_view;
+mod drawer_view;
+mod workflows_view;

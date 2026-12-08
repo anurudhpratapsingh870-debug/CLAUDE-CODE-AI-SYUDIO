@@ -72,42 +72,56 @@ impl WindowsTrayHandle {
     }
 }
 
-/// Applies native Windows 11 DWM Mica translucency (falling back to Acrylic on Windows 10).
-pub fn apply_windows_mica(cc: &eframe::CreationContext<'_>) -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        if window_vibrancy::apply_mica(cc, Some(true)).is_ok() {
-            return "Windows 11 Mica (DWM)";
+/// Reports the active GPU presentation backend without altering DWM client margins.
+pub fn detect_renderer_label(cc: &eframe::CreationContext<'_>) -> &'static str {
+    if cc.wgpu_render_state.is_some() {
+        if cfg!(target_os = "windows") {
+            "Windows Native (WGPU / DX12)"
+        } else {
+            "Native (WGPU)"
         }
-        if window_vibrancy::apply_acrylic(cc, Some((11, 14, 20, 230))).is_ok() {
-            return "Windows 10 Acrylic";
-        }
-        "Windows Standard Surface"
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = cc;
-        "Obsidian Surface"
+    } else if cfg!(target_os = "windows") {
+        "Windows Native (OpenGL)"
+    } else {
+        "Native (OpenGL)"
     }
 }
 
-/// Generates a clean 16x16 cobalt-obsidian RGBA icon in memory so zero external .ico asset is required.
+/// Generates a 32x32 RGBA window/taskbar icon for Castforge Native.
+pub fn build_castforge_window_icon() -> eframe::egui::IconData {
+    let size = 32usize;
+    let rgba = generate_castforge_icon_rgba(size);
+    eframe::egui::IconData {
+        rgba,
+        width: size as u32,
+        height: size as u32,
+    }
+}
+
+/// Generates a clean 16x16 RGBA icon in memory for the Windows system tray.
 fn build_castforge_rgba_icon() -> Icon {
     let size = 16usize;
+    let rgba = generate_castforge_icon_rgba(size);
+    Icon::from_rgba(rgba, size as u32, size as u32).expect("valid 16x16 RGBA tray icon")
+}
+
+fn generate_castforge_icon_rgba(size: usize) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(size * size * 4);
     for y in 0..size {
         for x in 0..size {
             let border = x == 0 || y == 0 || x == size - 1 || y == size - 1;
-            let inner_mark = (x >= 4 && x <= 11 && (y == 4 || y == 11))
-                || (x == 4 && y >= 4 && y <= 11);
+            let nx = (x as f32) / (size as f32);
+            let ny = (y as f32) / (size as f32);
+            let inner_mark = (nx >= 0.25 && nx <= 0.72 && (ny >= 0.24 && ny <= 0.36 || ny >= 0.64 && ny <= 0.76))
+                || (nx >= 0.25 && nx <= 0.37 && ny >= 0.24 && ny <= 0.76);
             if border {
-                rgba.extend_from_slice(&[59, 130, 246, 255]); // #3B82F6 border
+                rgba.extend_from_slice(&[217, 119, 87, 255]); // Warm copper accent border
             } else if inner_mark {
-                rgba.extend_from_slice(&[147, 197, 253, 255]); // #93C5FD glyph
+                rgba.extend_from_slice(&[244, 244, 240, 255]); // Crisp off-white 'C' glyph
             } else {
-                rgba.extend_from_slice(&[11, 14, 20, 255]); // #0B0E14 obsidian
+                rgba.extend_from_slice(&[24, 24, 27, 255]); // Charcoal obsidian base
             }
         }
     }
-    Icon::from_rgba(rgba, size as u32, size as u32).expect("valid 16x16 RGBA tray icon")
+    rgba
 }

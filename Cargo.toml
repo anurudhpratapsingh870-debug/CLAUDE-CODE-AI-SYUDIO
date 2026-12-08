@@ -15,7 +15,7 @@ name = "castforge"
 path = "src/bin/castforge_cli.rs"
 
 [dependencies]
-eframe = { version = "0.31", default-features = true }
+eframe = { version = "0.31", features = ["wgpu", "default_fonts", "persistence"] }
 egui = "0.31"
 tokio = { version = "1.44", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -28,8 +28,6 @@ rfd = "0.15"
 walkdir = "2.5"
 keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync-secret-service"] }
 tray-icon = "0.20"
-window-vibrancy = "0.6"
-raw-window-handle = "0.6"
 url = "2.5"
 uuid = { version = "1.15", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }

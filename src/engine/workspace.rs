@@ -246,6 +246,131 @@ pub fn compute_simple_diff(original: &str, modified: &str) -> Vec<DiffRow> {
     rows
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppPreferences {
+    pub last_workspace: Option<PathBuf>,
+    pub recent_workspaces: Vec<PathBuf>,
+    pub theme_mode: Option<String>,
+    pub selected_route_id: Option<String>,
+}
+
+/// Returns the per-user configuration directory (`%APPDATA%\Castforge` on Windows, `~/.config/castforge` on Unix).
+pub fn user_config_dir() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("Castforge");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("castforge");
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        return PathBuf::from(home).join(".config").join("castforge");
+    }
+    std::env::temp_dir().join("castforge-config")
+}
+
+pub fn app_preferences_path() -> PathBuf {
+    user_config_dir().join("workbench_state.json")
+}
+
+pub fn load_app_preferences() -> AppPreferences {
+    let Ok(raw) = fs::read_to_string(app_preferences_path()) else {
+        return AppPreferences::default();
+    };
+    serde_json::from_str::<AppPreferences>(&raw).unwrap_or_default()
+}
+
+pub fn save_app_preferences(prefs: &AppPreferences) -> Result<()> {
+    let path = app_preferences_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(prefs)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json)?;
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&path);
+        fs::rename(&tmp, &path)?;
+    }
+    Ok(())
+}
+
+pub fn push_recent_workspace(prefs: &mut AppPreferences, workspace: &Path) {
+    let canonical = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    prefs.last_workspace = Some(canonical.clone());
+    prefs.recent_workspaces.retain(|p| p != &canonical);
+    prefs.recent_workspaces.insert(0, canonical);
+    prefs.recent_workspaces.truncate(8);
+}
+
+/// Returns a sensible default parent folder when cloning repos on Windows/Unix (`Documents\Projects` or `HOME`).
+pub fn default_projects_parent_dir() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let docs = PathBuf::from(&profile).join("Documents");
+        if docs.is_dir() {
+            return docs.join("CastforgeProjects");
+        }
+        return PathBuf::from(profile).join("CastforgeProjects");
+    }
+    std::env::temp_dir().join("CastforgeProjects")
+}
+
+/// Returns true if `path` points to an OS system folder, install directory, or filesystem root
+/// where launching an IDE workspace index/ConPTY would fail or corrupt permissions.
+pub fn is_system_or_install_dir(path: &Path) -> bool {
+    let norm = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase();
+    if norm.is_empty() || norm == "\\" || (norm.len() == 2 && norm.ends_with(':')) {
+        return true;
+    }
+    let blocked_prefixes = [
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "\\usr\\bin",
+        "\\bin",
+        "\\sbin",
+    ];
+    if blocked_prefixes
+        .iter()
+        .any(|prefix| norm == *prefix || norm.starts_with(&format!("{}\\", prefix)))
+    {
+        return true;
+    }
+    norm.ends_with("\\appdata\\local\\castforgenative")
+        || norm.contains("\\appdata\\local\\castforgenative\\")
+}
+
+/// Picks a safe initial workspace directory when launched via CLI, Explorer, Start Menu shortcut, or MSI.
+pub fn resolve_startup_workspace(
+    cli_arg: Option<&Path>,
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+    saved_last: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(arg) = cli_arg {
+        if arg.is_dir() && !is_system_or_install_dir(arg) {
+            return Some(fs::canonicalize(arg).unwrap_or_else(|_| arg.to_path_buf()));
+        }
+    }
+    if let Some(dir) = cwd {
+        if dir.is_dir() && !is_system_or_install_dir(dir) {
+            let same_as_exe = exe_dir.map(|e| e == dir).unwrap_or(false);
+            if !same_as_exe {
+                return Some(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+            }
+        }
+    }
+    if let Some(last) = saved_last {
+        if last.is_dir() && !is_system_or_install_dir(last) {
+            return Some(fs::canonicalize(last).unwrap_or_else(|_| last.to_path_buf()));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +391,35 @@ mod tests {
         assert!(write_confined_file(&dir, ".env", "API_KEY=123").is_err());
         assert!(write_confined_file(&dir, "src/lib.rs", "pub fn ok() -> bool { true }").is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_windows_system_and_install_dirs_on_startup() {
+        assert!(is_system_or_install_dir(Path::new(r"C:\Windows\System32")));
+        assert!(is_system_or_install_dir(Path::new(r"C:\Program Files\CastforgeNative")));
+        assert!(is_system_or_install_dir(Path::new(
+            r"C:\Users\Anurudh\AppData\Local\CastforgeNative"
+        )));
+        assert!(!is_system_or_install_dir(Path::new(
+            r"C:\Users\Anurudh\Documents\my-repo"
+        )));
+
+        let temp_proj = std::env::temp_dir().join(format!("cf-startup-{}", uuid::Uuid::new_v4()));
+        let exe_dir = std::env::temp_dir().join(format!("cf-exedir-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_proj).unwrap();
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        // When launched from the exe install folder with no saved workspace, return None (welcome picker)
+        assert_eq!(
+            resolve_startup_workspace(None, Some(&exe_dir), Some(&exe_dir), None),
+            None
+        );
+        // When launched from exe folder WITH a saved last project, restore that project
+        let resolved =
+            resolve_startup_workspace(None, Some(&exe_dir), Some(&exe_dir), Some(&temp_proj));
+        assert!(resolved.is_some());
+
+        let _ = fs::remove_dir_all(&temp_proj);
+        let _ = fs::remove_dir_all(&exe_dir);
     }
 }
