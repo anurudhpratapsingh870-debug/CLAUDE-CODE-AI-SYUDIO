@@ -558,7 +558,7 @@ impl CastforgeNativeApp {
         self.workflows[workflow_idx].last_status = "running".to_string();
         let wf = self.workflows[workflow_idx].clone();
         let index = self.repo_index.clone();
-        let route = self.routes[self.selected_route_idx].clone();
+        let route = self.effective_active_route();
         let bg_tx = self.bg_tx.clone();
         let (trace_tx, mut trace_rx) = mpsc::unbounded_channel();
         let bg_tx_trace = bg_tx.clone();
