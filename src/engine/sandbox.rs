@@ -366,7 +366,25 @@ async fn kill_process_tree(pid: Option<u32>) {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = pid;
+            let pid_str = pid.to_string();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                AsyncCommand::new("pkill")
+                    .args(["-TERM", "-P", &pid_str])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                AsyncCommand::new("kill")
+                    .args(["-KILL", &pid_str])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
         }
     }
 }

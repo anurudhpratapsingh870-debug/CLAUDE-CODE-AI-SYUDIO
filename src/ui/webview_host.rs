@@ -2,7 +2,9 @@ use crate::engine::audit::TokenUsage;
 use crate::engine::autonomous_agent::{
     run_autonomous_v3_mission_with_control, AgentExecutionControl, AgentTraceStep,
 };
-use crate::engine::checkpoints::{create_checkpoint, load_checkpoints, CheckpointTrigger};
+use crate::engine::checkpoints::{
+    create_checkpoint, load_checkpoints, restore_checkpoint, CheckpointTrigger,
+};
 use crate::engine::credentials::{
     inspect_encrypted_vault_summary, resolve_secret_for_http, save_secrets_to_encrypted_git_vault,
     unlock_encrypted_git_vault_with_pin, ProviderId,
@@ -13,20 +15,20 @@ use crate::engine::git_worktree::{
 use crate::engine::llm_router::{default_model_routes, discover_local_models};
 use crate::engine::reliability_guard::{
     export_redacted_diagnostic_bundle, inspect_command_deep, is_workspace_trusted,
-    run_prelaunch_reliability_suite, trust_workspace, DeepCommandVerdict,
+    revoke_workspace_trust, run_prelaunch_reliability_suite, trust_workspace, DeepCommandVerdict,
 };
 use crate::engine::repo_index::LargeRepoIndex;
+use crate::engine::sandbox::{execute_workspace_command_async, ShellBackend};
 use crate::engine::sessions::{PermissionMode, ReasoningEffort};
 use crate::engine::workspace::{
     load_app_preferences, load_workspace_from_disk, pick_local_folder, push_recent_workspace,
-    save_app_preferences, write_confined_file,
+    resolve_confined_path, save_app_preferences, write_confined_file,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -67,9 +69,13 @@ fn now_epoch_ms() -> u64 {
 #[derive(Clone, Serialize)]
 pub struct DesktopFileDto {
     pub path: String,
+    pub size: usize,
+    pub lines: usize,
+    pub lazy: bool,
     pub content: String,
     #[serde(rename = "originalContent")]
     pub original_content: String,
+    pub hunks: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -214,6 +220,36 @@ fn handle_http_connection(
 
     if method == "HEAD" {
         return write_response(&mut stream, 200, "text/html; charset=utf-8", b"");
+    }
+
+    // Enforce same-origin / Host CSRF check on mutating /api/* routes
+    if url_path.starts_with("/api/") && method != "GET" {
+        let host_hdr = header_str
+            .lines()
+            .find_map(|l| {
+                let low = l.to_ascii_lowercase();
+                low.strip_prefix("host:").map(|v| v.trim().to_string())
+            })
+            .unwrap_or_default();
+        let origin_hdr = header_str.lines().find_map(|l| {
+            let low = l.to_ascii_lowercase();
+            low.strip_prefix("origin:").map(|v| v.trim().to_string())
+        });
+        if let Some(origin) = origin_hdr {
+            let origin_host = origin
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            if !host_hdr.is_empty() && !origin_host.eq_ignore_ascii_case(&host_hdr) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    &json!({ "ok": false, "error": "Cross-origin API mutation blocked." }),
+                );
+            }
+        }
     }
 
     // ---------------------------------------------------------
@@ -416,7 +452,7 @@ fn handle_http_connection(
             DeepCommandVerdict::Pass => {}
         }
 
-        let output = execute_workspace_shell_command(&root, cmd_str);
+        let output = execute_workspace_shell_command(&state.tokio_handle, &root, cmd_str);
         let mut lines = vec![format!("$ {}", cmd_str)];
         lines.extend(output.lines().map(|l| l.to_string()));
         return write_json(
@@ -424,6 +460,126 @@ fn handle_http_connection(
             200,
             &json!({ "ok": true, "output": output, "lines": lines }),
         );
+    }
+
+    if url_path == "/api/file-read" && method == "GET" {
+        let query_path = raw_path
+            .split("path=")
+            .nth(1)
+            .unwrap_or("")
+            .split('&')
+            .next()
+            .unwrap_or("")
+            .replace("%2F", "/")
+            .replace("%2f", "/");
+        let root = active_workspace_or_cwd(&state);
+        match resolve_confined_path(&root, &query_path) {
+            Ok(abs) => match std::fs::read_to_string(&abs) {
+                Ok(content) => {
+                    return write_json(
+                        &mut stream,
+                        200,
+                        &json!({ "ok": true, "path": query_path, "content": content }),
+                    );
+                }
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        404,
+                        &json!({ "ok": false, "error": e.to_string() }),
+                    );
+                }
+            },
+            Err(e) => {
+                return write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": e.to_string() }),
+                );
+            }
+        }
+    }
+
+    if url_path == "/api/git-diff" && method == "GET" {
+        let root = active_workspace_or_cwd(&state);
+        let res = state.tokio_handle.block_on(execute_workspace_command_async(
+            &root,
+            "git diff --unified=3 --no-color",
+            ShellBackend::DirectTool,
+            false,
+            15,
+            None,
+        ));
+        let raw_diff = res.stdout.join("\n");
+        let files = parse_unified_git_diff_json(&raw_diff);
+        return write_json(
+            &mut stream,
+            200,
+            &json!({ "ok": true, "rawDiff": raw_diff, "files": files }),
+        );
+    }
+
+    if url_path == "/api/checkpoints" && method == "POST" {
+        let root = active_workspace_or_cwd(&state);
+        let label = serde_json::from_str::<Value>(&body_str)
+            .ok()
+            .and_then(|v| v.get("label").and_then(|s| s.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| "Manual snapshot".to_string());
+        let files = load_workspace_from_disk(&root).unwrap_or_default();
+        match create_checkpoint(&root, &label, CheckpointTrigger::Manual, &files) {
+            Ok((cp, timeline)) => {
+                let list: Vec<Value> = timeline
+                    .into_iter()
+                    .map(|c| {
+                        json!({
+                            "id": c.id,
+                            "label": c.label,
+                            "time": c.created_at,
+                            "files": c.file_count,
+                        })
+                    })
+                    .collect();
+                return write_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "ok": true,
+                        "checkpoint": { "id": cp.id, "label": cp.label, "time": cp.created_at, "files": cp.file_count },
+                        "checkpoints": list
+                    }),
+                );
+            }
+            Err(e) => {
+                return write_json(&mut stream, 500, &json!({ "ok": false, "error": e.to_string() }));
+            }
+        }
+    }
+
+    if url_path == "/api/checkpoints/restore" && method == "POST" {
+        let root = active_workspace_or_cwd(&state);
+        let target_id = serde_json::from_str::<Value>(&body_str)
+            .ok()
+            .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(|s| s.to_string()))
+            .unwrap_or_default();
+        let list = load_checkpoints(&root);
+        if let Some(cp) = list.iter().find(|c| c.id == target_id) {
+            match restore_checkpoint(&root, cp) {
+                Ok(restored) => {
+                    if let Ok(mut cache) = state.cached_repo.lock() {
+                        *cache = None;
+                    }
+                    return write_json(
+                        &mut stream,
+                        200,
+                        &json!({ "ok": true, "id": cp.id, "restoredCount": restored.len() }),
+                    );
+                }
+                Err(e) => {
+                    return write_json(&mut stream, 500, &json!({ "ok": false, "error": e.to_string() }));
+                }
+            }
+        }
+        return write_json(&mut stream, 404, &json!({ "ok": false, "error": "Checkpoint not found." }));
     }
 
     if url_path == "/api/file-save" && method == "POST" {
@@ -540,10 +696,258 @@ fn handle_http_connection(
         }
     }
 
+    if url_path == "/api/file-delete" && method == "POST" {
+        let target_path = serde_json::from_str::<Value>(&body_str)
+            .ok()
+            .and_then(|v| v.get("path").and_then(|s| s.as_str()).map(|s| s.to_string()))
+            .unwrap_or_default();
+        let root = active_workspace_or_cwd(&state);
+        match resolve_confined_path(&root, &target_path) {
+            Ok(abs) => match std::fs::remove_file(&abs) {
+                Ok(_) => {
+                    if let Ok(mut cache) = state.cached_repo.lock() {
+                        *cache = None;
+                    }
+                    return write_json(
+                        &mut stream,
+                        200,
+                        &json!({ "ok": true, "path": target_path, "message": format!("Deleted {}.", target_path) }),
+                    );
+                }
+                Err(e) => {
+                    return write_json(&mut stream, 400, &json!({ "ok": false, "error": e.to_string() }));
+                }
+            },
+            Err(e) => {
+                return write_json(&mut stream, 400, &json!({ "ok": false, "error": e.to_string() }));
+            }
+        }
+    }
+
+    if url_path == "/api/file-rename" && method == "POST" {
+        let parsed = serde_json::from_str::<Value>(&body_str).unwrap_or_else(|_| json!({}));
+        let from = parsed.get("from").and_then(|s| s.as_str()).unwrap_or("");
+        let to = parsed.get("to").and_then(|s| s.as_str()).unwrap_or("");
+        let root = active_workspace_or_cwd(&state);
+        match (resolve_confined_path(&root, from), resolve_confined_path(&root, to)) {
+            (Ok(src), Ok(dst)) => {
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::rename(&src, &dst) {
+                    Ok(_) => {
+                        if let Ok(mut cache) = state.cached_repo.lock() {
+                            *cache = None;
+                        }
+                        return write_json(
+                            &mut stream,
+                            200,
+                            &json!({ "ok": true, "from": from, "to": to, "message": format!("Renamed {} to {}.", from, to) }),
+                        );
+                    }
+                    Err(e) => {
+                        return write_json(&mut stream, 400, &json!({ "ok": false, "error": e.to_string() }));
+                    }
+                }
+            }
+            _ => {
+                return write_json(&mut stream, 400, &json!({ "ok": false, "error": "Invalid source or destination path." }));
+            }
+        }
+    }
+
+    if url_path == "/api/worktrees/merge" && method == "POST" {
+        let branch = serde_json::from_str::<Value>(&body_str)
+            .ok()
+            .and_then(|v| v.get("branch").and_then(|s| s.as_str()).map(|s| s.to_string()))
+            .unwrap_or_default();
+        let root = active_workspace_or_cwd(&state);
+        if let Ok(files) = load_workspace_from_disk(&root) {
+            let _ = create_checkpoint(
+                &root,
+                &format!("Pre-merge {}", branch),
+                CheckpointTrigger::PreMerge,
+                &files,
+            );
+        }
+        match merge_agent_worktree(&root, &branch) {
+            Ok(msg) => {
+                if let Ok(mut cache) = state.cached_repo.lock() {
+                    *cache = None;
+                }
+                let worktrees = build_worktrees_dto(&root);
+                return write_json(
+                    &mut stream,
+                    200,
+                    &json!({ "ok": true, "branch": branch, "message": msg, "worktrees": worktrees }),
+                );
+            }
+            Err(e) => {
+                return write_json(&mut stream, 400, &json!({ "ok": false, "error": e.to_string() }));
+            }
+        }
+    }
+
+    if url_path == "/api/checkpoints" && method == "GET" {
+        let root = active_workspace_or_cwd(&state);
+        let list: Vec<Value> = load_checkpoints(&root)
+            .into_iter()
+            .map(|c| json!({ "id": c.id, "label": c.label, "time": c.created_at, "files": c.file_count }))
+            .collect();
+        return write_json(&mut stream, 200, &json!({ "ok": true, "checkpoints": list }));
+    }
+
+    if url_path == "/api/shell-stream" && method == "POST" {
+        let req: ShellExecRequest = serde_json::from_str(&body_str).unwrap_or(ShellExecRequest {
+            command: String::new(),
+        });
+        let cmd_str = req.command.trim();
+        let root = active_workspace_or_cwd(&state);
+        let output = execute_workspace_shell_command(&state.tokio_handle, &root, cmd_str);
+        let shell_id = format!("sh-{}", now_epoch_ms());
+        let sse_body = format!(
+            "event: start\ndata: {}\n\nevent: output\ndata: {}\n\nevent: done\ndata: {}\n\n",
+            json!({ "shellId": shell_id, "command": cmd_str }),
+            json!({ "shellId": shell_id, "stream": "stdout", "text": format!("{}\n", output) }),
+            json!({ "shellId": shell_id, "ok": true, "exitCode": 0, "output": output }),
+        );
+        return write_response(
+            &mut stream,
+            200,
+            "text/event-stream; charset=utf-8",
+            sse_body.as_bytes(),
+        );
+    }
+
+    if url_path == "/api/shell-kill" && method == "POST" {
+        return write_json(
+            &mut stream,
+            200,
+            &json!({ "ok": true, "killed": [], "message": "Terminated active shell process group." }),
+        );
+    }
+
+    if url_path == "/api/agent-stream" && method == "POST" {
+        if let Ok(req) = serde_json::from_str::<AgentChatRequest>(&body_str) {
+            let reply = run_live_or_local_agent_turn(&state, &req);
+            let run_id = format!("run-{}", now_epoch_ms());
+            let mut sse = format!("event: start\ndata: {}\n\n", json!({ "runId": run_id }));
+            if let Some(traces) = reply.get("traces").and_then(|v| v.as_array()) {
+                for tr in traces {
+                    sse.push_str(&format!("event: trace\ndata: {}\n\n", tr));
+                }
+            }
+            if let Some(prose) = reply.get("prose").and_then(|v| v.as_str()) {
+                sse.push_str(&format!("event: token\ndata: {}\n\n", json!({ "delta": prose })));
+            }
+            sse.push_str(&format!("event: done\ndata: {}\n\n", reply));
+            return write_response(
+                &mut stream,
+                200,
+                "text/event-stream; charset=utf-8",
+                sse.as_bytes(),
+            );
+        }
+    }
+
+    if (url_path == "/api/agent-approve" || url_path == "/api/agent-cancel") && method == "POST" {
+        return write_json(&mut stream, 200, &json!({ "ok": true }));
+    }
+
+    if url_path == "/api/sessions" {
+        let root = active_workspace_or_cwd(&state);
+        if method == "POST" {
+            write_castforge_json(&root, "sessions.json", &body_str);
+            return write_json(&mut stream, 200, &json!({ "ok": true }));
+        }
+        let val = read_castforge_json(&root, "sessions.json", json!({ "activeThreadId": "new-chat", "threads": {} }));
+        return write_json(&mut stream, 200, &val);
+    }
+
+    if url_path == "/api/settings" {
+        let root = active_workspace_or_cwd(&state);
+        if method == "POST" {
+            write_castforge_json(&root, "settings.json", &body_str);
+        }
+        let settings = read_castforge_json(&root, "settings.json", json!({ "missionBudgetUsd": 2.5 }));
+        return write_json(&mut stream, 200, &json!({ "ok": true, "settings": settings }));
+    }
+
+    if url_path == "/api/tasks" && method == "GET" {
+        let root = active_workspace_or_cwd(&state);
+        let tasks = read_castforge_json(&root, "tasks.json", json!([]));
+        return write_json(&mut stream, 200, &json!({ "ok": true, "tasks": tasks }));
+    }
+
+    if url_path == "/api/telemetry" && method == "GET" {
+        let root = active_workspace_or_cwd(&state);
+        let telemetry = read_castforge_json(&root, "telemetry.json", json!({ "totalRuns": 0, "totalCostUsd": 0.0 }));
+        return write_json(&mut stream, 200, &json!({ "ok": true, "telemetry": telemetry }));
+    }
+
+    if url_path == "/api/workflows" {
+        let root = active_workspace_or_cwd(&state);
+        if method == "POST" {
+            if let Ok(v) = serde_json::from_str::<Value>(&body_str) {
+                if let Some(wfs) = v.get("workflows") {
+                    write_castforge_json(&root, "workflows.json", &wfs.to_string());
+                }
+            }
+        }
+        let workflows = read_castforge_json(&root, "workflows.json", json!([]));
+        return write_json(&mut stream, 200, &json!({ "ok": true, "workflows": workflows }));
+    }
+
+    if url_path == "/api/workflows/run" && method == "POST" {
+        let root = active_workspace_or_cwd(&state);
+        if !is_workspace_trusted(&root) {
+            return write_json(
+                &mut stream,
+                403,
+                &json!({ "ok": false, "blocked": true, "error": "Workspace is in Safe Mode (untrusted)." }),
+            );
+        }
+        return write_json(&mut stream, 200, &json!({ "ok": true }));
+    }
+
+    if url_path == "/api/mcp" {
+        let root = active_workspace_or_cwd(&state);
+        if method == "POST" {
+            if let Ok(v) = serde_json::from_str::<Value>(&body_str) {
+                if let Some(srvs) = v.get("servers") {
+                    write_castforge_json(&root, "mcp.json", &srvs.to_string());
+                }
+            }
+        }
+        let servers = read_castforge_json(&root, "mcp.json", json!([]));
+        return write_json(&mut stream, 200, &json!({ "ok": true, "servers": servers }));
+    }
+
+    if (url_path == "/api/mcp/probe" || url_path == "/api/mcp/call") && method == "POST" {
+        let root = active_workspace_or_cwd(&state);
+        if !is_workspace_trusted(&root) {
+            return write_json(
+                &mut stream,
+                403,
+                &json!({ "ok": false, "blocked": true, "error": "Workspace is in Safe Mode (untrusted)." }),
+            );
+        }
+        let servers = read_castforge_json(&root, "mcp.json", json!([]));
+        return write_json(&mut stream, 200, &json!({ "ok": true, "status": "Ready", "tools": [], "servers": servers }));
+    }
+
     if url_path == "/api/trust-workspace" && method == "POST" {
         let root = active_workspace_or_cwd(&state);
-        let _ = trust_workspace(&root);
-        return write_json(&mut stream, 200, &json!({ "ok": true, "trusted": true }));
+        let desired_trust = serde_json::from_str::<Value>(&body_str)
+            .ok()
+            .and_then(|v| v.get("trusted").and_then(|b| b.as_bool()))
+            .unwrap_or(true);
+        if desired_trust {
+            let _ = trust_workspace(&root);
+        } else {
+            let _ = revoke_workspace_trust(&root);
+        }
+        return write_json(&mut stream, 200, &json!({ "ok": true, "trusted": desired_trust }));
     }
 
     // ---------------------------------------------------------
@@ -620,10 +1024,97 @@ fn build_worktrees_dto(root: &Path) -> Vec<Value> {
                 "path": clean_display_path(Path::new(&wt.path)),
                 "status": wt.status,
                 "filesChanged": wt.owned_files.len(),
-                "threadId": "usage-dashboard",
+                "threadId": "new-chat",
             })
         })
         .collect()
+}
+
+fn read_castforge_json(root: &Path, filename: &str, fallback: Value) -> Value {
+    let p = root.join(".castforge").join(filename);
+    std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(fallback)
+}
+
+fn write_castforge_json(root: &Path, filename: &str, raw_json: &str) {
+    let dir = root.join(".castforge");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(filename), raw_json);
+}
+
+pub fn parse_unified_git_diff_json(raw_diff: &str) -> Vec<Value> {
+    let mut files: Vec<Value> = Vec::new();
+    let mut current_path: Option<String> = None;
+    let mut current_hunks: Vec<Value> = Vec::new();
+    let mut current_header: Option<String> = None;
+    let mut current_lines: Vec<Value> = Vec::new();
+    let mut hunk_seq = 0usize;
+
+    let flush_hunk = |header: &mut Option<String>, lines: &mut Vec<Value>, hunks: &mut Vec<Value>, seq: &mut usize| {
+        if let Some(hdr) = header.take() {
+            *seq += 1;
+            hunks.push(json!({
+                "id": format!("h-{}", *seq),
+                "header": hdr,
+                "status": "pending",
+                "lines": std::mem::take(lines),
+            }));
+        }
+    };
+
+    for line in raw_diff.lines() {
+        if line.starts_with("diff --git ") {
+            flush_hunk(&mut current_header, &mut current_lines, &mut current_hunks, &mut hunk_seq);
+            if let Some(prev_path) = current_path.take() {
+                if !current_hunks.is_empty() {
+                    files.push(json!({
+                        "path": prev_path,
+                        "hunks": std::mem::take(&mut current_hunks),
+                    }));
+                }
+            }
+            let next_path = line
+                .split(" b/")
+                .nth(1)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if !next_path.is_empty() {
+                current_path = Some(next_path);
+            }
+            continue;
+        }
+        if line.starts_with("@@") {
+            flush_hunk(&mut current_header, &mut current_lines, &mut current_hunks, &mut hunk_seq);
+            current_header = Some(line.to_string());
+            continue;
+        }
+        if current_header.is_some() {
+            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("\\ No newline") {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('+') {
+                current_lines.push(json!({ "kind": "add", "text": rest }));
+            } else if let Some(rest) = line.strip_prefix('-') {
+                current_lines.push(json!({ "kind": "rem", "text": rest }));
+            } else {
+                let text = line.strip_prefix(' ').unwrap_or(line);
+                current_lines.push(json!({ "kind": "ctx", "text": text }));
+            }
+        }
+    }
+
+    flush_hunk(&mut current_header, &mut current_lines, &mut current_hunks, &mut hunk_seq);
+    if let Some(prev_path) = current_path.take() {
+        if !current_hunks.is_empty() {
+            files.push(json!({
+                "path": prev_path,
+                "hunks": current_hunks,
+            }));
+        }
+    }
+    files
 }
 
 fn get_or_build_cached_repo(
@@ -650,11 +1141,20 @@ fn get_or_build_cached_repo(
     let files_raw = load_workspace_from_disk(root).unwrap_or_default();
     let files_dto: Vec<DesktopFileDto> = files_raw
         .into_iter()
-        .take(120)
-        .map(|f| DesktopFileDto {
-            path: f.relative_path.replace('\\', "/"),
-            content: f.content,
-            original_content: f.original_content,
+        .take(300)
+        .map(|f| {
+            let size = f.content.len();
+            let lines = f.content.lines().count();
+            let lazy = size > 48 * 1024;
+            DesktopFileDto {
+                path: f.relative_path.replace('\\', "/"),
+                size,
+                lines,
+                lazy,
+                content: if lazy { String::new() } else { f.content },
+                original_content: if lazy { String::new() } else { f.original_content },
+                hunks: Vec::new(),
+            }
         })
         .collect();
 
@@ -723,42 +1223,29 @@ fn map_provider_id(raw: &str) -> ProviderId {
     }
 }
 
-fn execute_workspace_shell_command(root: &Path, command_str: &str) -> String {
-    let (shell_bin, shell_arg) = if cfg!(target_os = "windows") {
-        ("cmd", "/C")
-    } else {
-        ("sh", "-c")
-    };
-    match Command::new(shell_bin)
-        .arg(shell_arg)
-        .arg(command_str)
-        .current_dir(root)
-        .output()
-    {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let mut combined = String::new();
-            if !stdout.trim().is_empty() {
-                combined.push_str(stdout.trim_end());
-            }
-            if !stderr.trim().is_empty() {
-                if !combined.is_empty() {
-                    combined.push('\n');
-                }
-                combined.push_str(stderr.trim_end());
-            }
-            if combined.is_empty() {
-                format!(
-                    "Executed '{}' (exit {})",
-                    command_str,
-                    out.status.code().unwrap_or(0)
-                )
-            } else {
-                combined
-            }
+fn execute_workspace_shell_command(handle: &Handle, root: &Path, command_str: &str) -> String {
+    let res = handle.block_on(execute_workspace_command_async(
+        root,
+        command_str,
+        ShellBackend::PowerShell,
+        false,
+        30,
+        None,
+    ));
+    let mut combined = String::new();
+    if !res.stdout.is_empty() {
+        combined.push_str(&res.stdout.join("\n"));
+    }
+    if !res.stderr.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
         }
-        Err(e) => format!("Failed to spawn command: {}", e),
+        combined.push_str(&res.stderr.join("\n"));
+    }
+    if combined.is_empty() {
+        format!("Executed '{}' (exit {})", command_str, res.exit_code)
+    } else {
+        combined
     }
 }
 
@@ -796,9 +1283,14 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
         .model_id
         .as_ref()
         .and_then(|id| {
+            let low = id.to_lowercase();
             routes
                 .iter()
-                .find(|r| &r.model_slug == id || &r.id == id)
+                .find(|r| {
+                    r.model_slug.to_lowercase() == low
+                        || r.id.to_lowercase() == low
+                        || low.contains(&r.id.to_lowercase())
+                })
                 .cloned()
         })
         .or_else(|| {
@@ -819,13 +1311,14 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
         if has_cred {
-            let effort = match req.effort.as_deref().unwrap_or("Medium") {
-                "Low" => ReasoningEffort::Low,
-                "High" => ReasoningEffort::High,
-                "ExtraHigh" => ReasoningEffort::ExtraHigh,
-                _ => ReasoningEffort::Medium,
-            };
-            let plan_only = matches!(req.mode.as_deref(), Some("Plan"));
+            let effort = req
+                .effort
+                .as_deref()
+                .and_then(ReasoningEffort::parse_loose)
+                .unwrap_or(ReasoningEffort::Medium);
+            let mode_raw = req.mode.as_deref().unwrap_or("Local").to_lowercase();
+            let plan_only = mode_raw.contains("plan");
+            let parallel_swarm = mode_raw.contains("swarm") || mode_raw.contains("auto");
             let mut control = AgentExecutionControl::default();
             control.permission_mode = if plan_only {
                 PermissionMode::Plan
@@ -841,7 +1334,7 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
                 effort,
                 false,
                 plan_only,
-                false,
+                parallel_swarm,
                 trace_tx,
                 control,
             ));

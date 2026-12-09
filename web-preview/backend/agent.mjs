@@ -1,0 +1,1475 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import {
+  scanWorkspaceFiles,
+  readWorkspaceFile,
+  writeWorkspaceFileAtomic,
+  deleteWorkspaceFile,
+  renameWorkspaceFile,
+  getWorkspaceGitDiffHunks,
+  createCheckpointSnapshot,
+  getCurrentBranch,
+  loadSettings,
+  upsertTask,
+  recordUsageTelemetry,
+} from './workspace.mjs';
+import { executeSandboxedCommand, redactSecrets } from './security.mjs';
+import { discoverEnabledMcpAgentTools, callMcpServerTool } from './mcp.mjs';
+import { searchSymbolsBM25 } from '../logic.mjs';
+
+export const MODEL_CATALOG = [
+  {
+    id: 'gemini-2.5-flash',
+    aliases: ['google/gemini-2.5-flash', 'gemini-3.1-flash-lite'],
+    label: 'Gemini 2.5 Flash',
+    provider: 'Google AI',
+    providerKey: 'gemini_api_key',
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+    protocol: 'gemini',
+    ctx: '1M',
+    maxContextTokens: 1000000,
+    supportsTools: true,
+    supportsVision: true,
+    costPer1kInput: 0.00015,
+    costPer1kOutput: 0.0006,
+  },
+  {
+    id: 'gemini-2.5-pro',
+    aliases: ['google/gemini-2.5-pro', 'gemini-4-hydrogen'],
+    label: 'Gemini 2.5 Pro',
+    provider: 'Google AI',
+    providerKey: 'gemini_api_key',
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent',
+    protocol: 'gemini',
+    ctx: '1M',
+    maxContextTokens: 1000000,
+    supportsTools: true,
+    supportsVision: true,
+    costPer1kInput: 0.00125,
+    costPer1kOutput: 0.01,
+  },
+  {
+    id: 'claude-sonnet-4-20250514',
+    aliases: ['claude-sonnet-4', 'anthropic/claude-sonnet-4-5'],
+    label: 'Claude Sonnet 4',
+    provider: 'Anthropic',
+    providerKey: 'anthropic_api_key',
+    endpoint: 'https://api.anthropic.com/v1/messages',
+    protocol: 'anthropic',
+    ctx: '200k',
+    maxContextTokens: 200000,
+    supportsTools: true,
+    supportsVision: true,
+    costPer1kInput: 0.003,
+    costPer1kOutput: 0.015,
+  },
+  {
+    id: 'gpt-4.1',
+    aliases: ['openai/gpt-5-codex', 'openai/gpt-4.1'],
+    label: 'GPT-4.1',
+    provider: 'OpenAI',
+    providerKey: 'openai_api_key',
+    endpoint: 'https://api.openai.com/v1/chat/completions',
+    protocol: 'openai',
+    ctx: '256k',
+    maxContextTokens: 256000,
+    supportsTools: true,
+    supportsVision: true,
+    costPer1kInput: 0.002,
+    costPer1kOutput: 0.008,
+  },
+  {
+    id: 'meta/llama-3.3-70b-instruct',
+    aliases: ['nvidia/llama-3.3-nemotron-super-49b-v1.5', 'nvidia-nemotron-super-49b', 'nvidia/nemotron-3.5-super-vl-120b-a12b'],
+    label: 'Llama 3.3 70B (NIM)',
+    provider: 'NVIDIA NIM',
+    providerKey: 'nvidia_api_key',
+    endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
+    protocol: 'openai',
+    ctx: '128k',
+    maxContextTokens: 128000,
+    supportsTools: true,
+    supportsVision: false,
+    costPer1kInput: 0.0005,
+    costPer1kOutput: 0.001,
+  },
+  {
+    id: 'deepseek-reasoner',
+    aliases: ['deepseek/deepseek-reasoner'],
+    label: 'DeepSeek Reasoner',
+    provider: 'DeepSeek',
+    providerKey: 'deepseek_api_key',
+    endpoint: 'https://api.deepseek.com/v1/chat/completions',
+    protocol: 'openai',
+    ctx: '128k',
+    maxContextTokens: 128000,
+    supportsTools: true,
+    supportsVision: false,
+    costPer1kInput: 0.00055,
+    costPer1kOutput: 0.00219,
+  },
+  {
+    id: 'qwen2.5-coder:14b',
+    aliases: ['ollama-qwen-coder', 'ollama/qwen2.5-coder:32b'],
+    label: 'Qwen 2.5 Coder (Local)',
+    provider: 'Local Ollama',
+    providerKey: 'ollama_url',
+    endpoint: 'http://127.0.0.1:11434/v1/chat/completions',
+    protocol: 'ollama',
+    ctx: '64k',
+    maxContextTokens: 64000,
+    supportsTools: true,
+    supportsVision: false,
+    costPer1kInput: 0,
+    costPer1kOutput: 0,
+  },
+];
+
+export function safeParseToolArgs(raw) {
+  if (raw && typeof raw === 'object') return { ok: true, args: raw };
+  const text = String(raw ?? '').trim();
+  if (!text) return { ok: true, args: {} };
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { ok: true, args: parsed };
+    }
+    return { ok: false, error: 'Tool arguments must be a JSON object.' };
+  } catch (err) {
+    return { ok: false, error: `Malformed JSON tool arguments: ${err.message}` };
+  }
+}
+
+export function compactMessageHistory(messages, maxChars = 48000) {
+  const totalChars = (list) => list.reduce((acc, m) => acc + JSON.stringify(m).length, 0);
+  if (totalChars(messages) <= maxChars) return { messages, compacted: false };
+
+  // Preserve system + initial user prompt + most recent 4 messages; compact middle tool observations safely
+  const out = messages.map((m, idx) => {
+    if (idx < 2 || idx >= messages.length - 4) return m;
+    if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > 600) {
+      return { ...m, content: `${m.content.slice(0, 500)}\n...[compacted observation]` };
+    }
+    if (Array.isArray(m.content)) {
+      return {
+        ...m,
+        content: m.content.map((b) =>
+          b.type === 'tool_result' && typeof b.content === 'string' && b.content.length > 600
+            ? { ...b, content: `${b.content.slice(0, 500)}\n...[compacted observation]` }
+            : b
+        ),
+      };
+    }
+    return m;
+  });
+  return { messages: out, compacted: true };
+}
+
+export function resolveModelSpec(requestedId, vaultManager) {
+  const norm = String(requestedId || '').trim().toLowerCase();
+  const matched = MODEL_CATALOG.find(
+    (m) => m.id.toLowerCase() === norm || m.aliases.some((a) => a.toLowerCase() === norm)
+  );
+  if (matched) {
+    const secret = vaultManager.resolveProviderSecret(matched.providerKey);
+    if (secret || matched.protocol === 'ollama') {
+      return { spec: matched, secret, downgraded: false };
+    }
+  }
+  for (const m of MODEL_CATALOG) {
+    if (m.protocol === 'ollama') continue;
+    const secret = vaultManager.resolveProviderSecret(m.providerKey);
+    if (secret) {
+      return {
+        spec: m,
+        secret,
+        downgraded: Boolean(matched && matched.id !== m.id),
+        requestedLabel: matched?.label || requestedId || '',
+      };
+    }
+  }
+  return { spec: matched || MODEL_CATALOG[0], secret: null, downgraded: false };
+}
+
+export function normalizeEffort(raw) {
+  const s = String(raw || 'Medium').trim().toLowerCase().replace(/\s+/g, '');
+  if (s === 'low') return { label: 'Low', maxTurns: 3 };
+  if (s === 'high') return { label: 'High', maxTurns: 8 };
+  if (s === 'extrahigh' || s === 'extra-high') return { label: 'Extra High', maxTurns: 12 };
+  return { label: 'Medium', maxTurns: 5 };
+}
+
+export function normalizeMode(raw) {
+  const s = String(raw || 'Local').trim().toLowerCase();
+  if (s.includes('plan')) return 'Plan';
+  if (s.includes('ask')) return 'Ask edits';
+  if (s.includes('swarm') || s.includes('auto')) return 'Auto Swarm';
+  return 'Local';
+}
+
+const BASE_TOOL_DEFINITIONS = [
+  {
+    name: 'list_files',
+    description: 'List workspace files matching an optional substring filter.',
+    parameters: {
+      type: 'object',
+      properties: { filter: { type: 'string' } },
+    },
+  },
+  {
+    name: 'read_file',
+    description: 'Read a file inside the workspace (optionally specify start_line and end_line).',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        start_line: { type: 'integer' },
+        end_line: { type: 'integer' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'search_code',
+    description: 'Search files and symbols in the workspace using BM25 + text match.',
+    parameters: {
+      type: 'object',
+      properties: { query: { type: 'string' } },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'edit_file',
+    description: 'Perform a surgical find-and-replace edit in a workspace file with conflict detection.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        old_text: { type: 'string' },
+        new_text: { type: 'string' },
+      },
+      required: ['path', 'old_text', 'new_text'],
+    },
+  },
+  {
+    name: 'write_file',
+    description: 'Create or overwrite a workspace file atomically.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        content: { type: 'string' },
+      },
+      required: ['path', 'content'],
+    },
+  },
+  {
+    name: 'delete_file',
+    description: 'Delete a workspace file safely (creates automatic disk checkpoint first).',
+    parameters: {
+      type: 'object',
+      properties: { path: { type: 'string' } },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'rename_file',
+    description: 'Rename or move a file inside the confined workspace.',
+    parameters: {
+      type: 'object',
+      properties: {
+        from: { type: 'string' },
+        to: { type: 'string' },
+      },
+      required: ['from', 'to'],
+    },
+  },
+  {
+    name: 'run_command',
+    description: 'Run a shell command inside the confined workspace with policy enforcement.',
+    parameters: {
+      type: 'object',
+      properties: { command: { type: 'string' } },
+      required: ['command'],
+    },
+  },
+  {
+    name: 'git_diff',
+    description: 'Inspect current uncommitted git diff hunks.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    name: 'spawn_subagent',
+    description: 'Delegate a scoped sub-task to a bounded child agent (max depth 1) with explicit file ownership.',
+    parameters: {
+      type: 'object',
+      properties: {
+        role: { type: 'string' },
+        task: { type: 'string' },
+        owned_files: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['task'],
+    },
+  },
+];
+
+function toolDefinitionsForDepth(depth = 0, mcpTools = []) {
+  const base = depth >= 1
+    ? BASE_TOOL_DEFINITIONS.filter((t) => t.name !== 'spawn_subagent')
+    : BASE_TOOL_DEFINITIONS;
+  const dynamic = (mcpTools || []).map((mt) => ({
+    name: mt.name,
+    description: mt.description,
+    parameters: mt.parameters,
+  }));
+  return [...base, ...dynamic];
+}
+
+export function applySurgicalEdit(existingContent, oldTextRaw, newTextRaw) {
+  const usesCrLf = existingContent.includes('\r\n');
+  const normExisting = existingContent.replace(/\r\n/g, '\n');
+  const normOld = String(oldTextRaw ?? '').replace(/\r\n/g, '\n');
+  const normNew = String(newTextRaw ?? '').replace(/\r\n/g, '\n');
+
+  if (!normOld) {
+    return { ok: false, error: 'old_text cannot be empty.' };
+  }
+
+  // 1. Exact LF-normalized match
+  if (normExisting.includes(normOld)) {
+    const replaced = normExisting.replace(normOld, normNew);
+    return {
+      ok: true,
+      matchKind: 'exact',
+      content: usesCrLf ? replaced.replace(/\n/g, '\r\n') : replaced,
+    };
+  }
+
+  // 2. Indentation-tolerant line-sequence fallback
+  const existingLines = normExisting.split('\n');
+  const oldLines = normOld.split('\n');
+  const trimmedOld = oldLines.map((l) => l.trim());
+  const nonEmptyOld = trimmedOld.filter(Boolean);
+
+  if (nonEmptyOld.length > 0 && oldLines.length <= existingLines.length) {
+    for (let i = 0; i <= existingLines.length - oldLines.length; i++) {
+      let match = true;
+      for (let j = 0; j < oldLines.length; j++) {
+        if (existingLines[i + j].trim() !== trimmedOld[j]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) {
+        const before = existingLines.slice(0, i);
+        const after = existingLines.slice(i + oldLines.length);
+        const joined = [...before, ...normNew.split('\n'), ...after].join('\n');
+        return {
+          ok: true,
+          matchKind: 'fuzzy_indent',
+          matchedStartLine: i + 1,
+          content: usesCrLf ? joined.replace(/\n/g, '\r\n') : joined,
+        };
+      }
+    }
+  }
+
+  // 3. Build diagnostic context around the closest partial anchor line
+  const firstAnchor = nonEmptyOld[0] || '';
+  let hint = '';
+  if (firstAnchor) {
+    const anchorIdx = existingLines.findIndex((l) => l.includes(firstAnchor) || l.trim() === firstAnchor);
+    if (anchorIdx !== -1) {
+      const start = Math.max(0, anchorIdx - 2);
+      const end = Math.min(existingLines.length, anchorIdx + oldLines.length + 3);
+      const snippet = existingLines
+        .slice(start, end)
+        .map((line, idx) => `${start + idx + 1}: ${line}`)
+        .join('\n');
+      hint = ` Closest match around line ${anchorIdx + 1}:\n${snippet}`;
+    }
+  }
+  return {
+    ok: false,
+    error: `old_text not found in target file.${hint}`,
+  };
+}
+
+export function validateFileSyntax(workspaceRoot, relPath, content) {
+  const lower = String(relPath || '').toLowerCase();
+  if (lower.endsWith('.json')) {
+    try {
+      JSON.parse(content);
+      return { syntaxValid: true };
+    } catch (err) {
+      return { syntaxValid: false, syntaxError: `Invalid JSON in ${relPath}: ${err.message}` };
+    }
+  }
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
+    const ext = lower.endsWith('.cjs') ? '.cjs' : '.mjs';
+    const targetPath = path.join(
+      os.tmpdir(),
+      `castforge-syntax-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}${ext}`
+    );
+    const sourceText =
+      typeof content === 'string'
+        ? content
+        : fs.existsSync(path.resolve(workspaceRoot, relPath))
+          ? fs.readFileSync(path.resolve(workspaceRoot, relPath), 'utf8')
+          : '';
+    try {
+      fs.writeFileSync(targetPath, sourceText, 'utf8');
+      execFileSync(process.execPath, ['--check', targetPath], {
+        cwd: workspaceRoot,
+        encoding: 'utf8',
+        timeout: 4000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { syntaxValid: true };
+    } catch (err) {
+      const stderr = String(err.stderr || err.message || '').trim();
+      return {
+        syntaxValid: false,
+        syntaxError: stderr.split('\n').slice(0, 5).join('\n'),
+      };
+    } finally {
+      try { fs.rmSync(targetPath, { force: true }); } catch { /* ignore */ }
+    }
+  }
+  return { syntaxValid: true };
+}
+
+async function probeOllamaReachable(baseUrl, signal) {
+  const url = `${String(baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '')}/api/tags`;
+  const ac = new AbortController();
+  const onParentAbort = () => ac.abort();
+  if (signal) signal.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => ac.abort(), 1200);
+  try {
+    const resp = await fetch(url, { signal: ac.signal });
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onParentAbort);
+  }
+}
+
+export function createAgentRuntime(workspaceRoot, vaultManager) {
+  const activeRuns = new Map();
+  let monotonicSeq = 0;
+
+  function cancelRun(runId) {
+    const run = activeRuns.get(runId);
+    if (!run) return { ok: false, error: 'Run not found or already completed.' };
+    run.cancelled = true;
+    try { run.abortController.abort(); } catch { /* ignore */ }
+    for (const childRunId of run.childRunIds || []) {
+      cancelRun(childRunId);
+    }
+    for (const pending of run.pendingApprovals.values()) {
+      pending.resolve('deny');
+    }
+    run.pendingApprovals.clear();
+    upsertTask(workspaceRoot, { id: runId, status: 'CANCELLED', endedAt: new Date().toISOString() });
+    return { ok: true, runId };
+  }
+
+  function resolveApproval(runId, approvalId, decision) {
+    const run = activeRuns.get(runId);
+    if (!run) return { ok: false, error: 'Active run not found.' };
+    const pending = run.pendingApprovals.get(approvalId);
+    if (!pending) return { ok: false, error: 'Pending approval not found.' };
+    run.pendingApprovals.delete(approvalId);
+    pending.resolve(decision);
+    return { ok: true, runId, approvalId, decision };
+  }
+
+  async function requestApproval(run, emit, { tool, target, detail, allowKey }) {
+    if (run.mode !== 'Ask edits') return true;
+    if (run.sessionAllowlist.has(allowKey)) return true;
+
+    const approvalId = `apr-${crypto.randomBytes(4).toString('hex')}`;
+    upsertTask(workspaceRoot, { id: run.id, status: 'WAITING_APPROVAL' });
+    emit('approval', {
+      runId: run.id,
+      approvalId,
+      tool,
+      target,
+      detail,
+    });
+
+    const decision = await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        run.pendingApprovals.delete(approvalId);
+        resolve('deny');
+      }, 120000);
+      run.pendingApprovals.set(approvalId, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+      });
+    });
+
+    if (!run.cancelled) upsertTask(workspaceRoot, { id: run.id, status: 'RUNNING' });
+    if (decision === 'allow_always') {
+      run.sessionAllowlist.add(allowKey);
+      return true;
+    }
+    return decision === 'allow_once';
+  }
+
+  function checkOwnership(run, relPath) {
+    if (!run.ownedFiles || run.ownedFiles.length === 0) return true;
+    const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    return run.ownedFiles.includes(norm);
+  }
+
+  async function executeTool(run, emit, name, args = {}) {
+    if (run.cancelled) throw new Error('Run cancelled by operator.');
+    run.toolCallCount += 1;
+
+    const mutatingTools = new Set(['edit_file', 'write_file', 'delete_file', 'rename_file', 'run_command']);
+    if (run.mode === 'Plan' && mutatingTools.has(name)) {
+      return { ok: false, error: `Blocked in Plan mode (read-only): ${name}` };
+    }
+
+    const recordErrorForBreaker = (errText) => {
+      const sig = `${name}:${String(errText || '').slice(0, 120)}`;
+      if (sig === run.lastToolErrorSig) {
+        run.identicalToolErrors += 1;
+      } else {
+        run.lastToolErrorSig = sig;
+        run.identicalToolErrors = 1;
+      }
+      if (run.identicalToolErrors >= 3) {
+        run.circuitTripped = `Halted by 3-strike identical tool-error circuit breaker (${name}).`;
+      }
+    };
+
+    const recordDenial = () => {
+      run.consecutiveDenials += 1;
+      if (run.consecutiveDenials >= 3) {
+        run.circuitTripped = 'Halted after 3 consecutive operator/policy permission denials.';
+      }
+    };
+
+    try {
+      if (name === 'list_files') {
+        const scan = scanWorkspaceFiles(workspaceRoot, { maxFiles: 250, inlineContentLimitBytes: 0 });
+        const filter = String(args.filter || '').trim().toLowerCase();
+        const matched = scan.files
+          .map((f) => f.path)
+          .filter((p) => !filter || p.toLowerCase().includes(filter))
+          .slice(0, 80);
+        run.identicalToolErrors = 0;
+        emit('trace', { verb: 'Listed', arg: filter || `${matched.length} files`, detail: `Found ${matched.length} workspace files.` });
+        return { ok: true, files: matched };
+      }
+
+      if (name === 'read_file') {
+        const file = readWorkspaceFile(workspaceRoot, args.path);
+        run.fileHashes.set(file.path, file.sha256);
+        const normContent = file.content.replace(/\r\n/g, '\n');
+        const lines = normContent.split('\n');
+        const s = Math.max(1, Number(args.start_line || 1));
+        const e = Math.min(lines.length, Number(args.end_line || Math.min(lines.length, s + 249)));
+        const rawSlice = lines.slice(s - 1, e).join('\n');
+        const numberedLines = lines
+          .slice(s - 1, e)
+          .map((line, idx) => `${s + idx}: ${line}`)
+          .join('\n');
+        const hasMore = e < lines.length;
+        run.identicalToolErrors = 0;
+        emit('trace', { verb: 'Read', arg: file.path, detail: `Lines ${s}-${e} of ${lines.length}${hasMore ? ' (more lines available)' : ''}` });
+        return {
+          ok: true,
+          path: file.path,
+          startLine: s,
+          endLine: e,
+          totalLines: lines.length,
+          hasMore,
+          nextStartLine: hasMore ? e + 1 : null,
+          sha256: file.sha256,
+          content: rawSlice,
+          numberedContent: numberedLines,
+        };
+      }
+
+      if (name === 'search_code') {
+        const scan = scanWorkspaceFiles(workspaceRoot, { maxFiles: 250, maxFileBytes: 256 * 1024 });
+        const hits = searchSymbolsBM25(scan.files, String(args.query || '')).slice(0, 8);
+        run.identicalToolErrors = 0;
+        emit('trace', { verb: 'Searched', arg: String(args.query || ''), detail: `${hits.length} ranked matches via BM25` });
+        return {
+          ok: true,
+          hits: hits.map((h) => ({ path: h.path, score: h.score, symbols: h.symbols || [] })),
+        };
+      }
+
+      if (name === 'git_diff') {
+        const diff = getWorkspaceGitDiffHunks(workspaceRoot);
+        run.identicalToolErrors = 0;
+        emit('trace', { verb: 'Diffed', arg: `${diff.files.length} changed file(s)`, detail: 'Inspected working tree git diff.' });
+        return {
+          ok: true,
+          changedFiles: diff.files.map((f) => ({ path: f.path, added: f.added, removed: f.removed })),
+          rawDiff: diff.rawDiff.slice(0, 8000),
+        };
+      }
+
+      if (name === 'edit_file') {
+        if (!checkOwnership(run, args.path)) {
+          recordDenial();
+          return { ok: false, error: `File ownership scope violation: ${args.path} is outside owned_files.` };
+        }
+        const approved = await requestApproval(run, emit, {
+          tool: 'edit_file',
+          target: args.path,
+          detail: `Replace text snippet in ${args.path}`,
+          allowKey: `edit:${args.path}`,
+        });
+        if (!approved) {
+          recordDenial();
+          emit('trace', { verb: 'Denied', arg: args.path, detail: 'Operator denied edit_file request.' });
+          return { ok: false, error: 'Denied by operator.' };
+        }
+        run.consecutiveDenials = 0;
+        if (!run.checkpointCreated) {
+          createCheckpointSnapshot(workspaceRoot, `Pre-edit: ${run.prompt.slice(0, 32)}`);
+          run.checkpointCreated = true;
+        }
+        const existing = readWorkspaceFile(workspaceRoot, args.path);
+        const expectedSha = run.fileHashes.get(existing.path) || null;
+        if (expectedSha && expectedSha !== existing.sha256) {
+          recordErrorForBreaker('conflict');
+          return { ok: false, error: `Conflict: ${existing.path} changed on disk since last read. Re-read before editing.` };
+        }
+        const editRes = applySurgicalEdit(existing.content, args.old_text, args.new_text);
+        if (!editRes.ok) {
+          recordErrorForBreaker('old_text_missing');
+          return { ok: false, error: `${editRes.error} (in ${args.path})` };
+        }
+        const saved = writeWorkspaceFileAtomic(workspaceRoot, args.path, editRes.content, { expectedSha256: existing.sha256 });
+        run.fileHashes.set(saved.path, saved.sha256);
+        if (!run.editedFiles.includes(existing.path)) run.editedFiles.push(existing.path);
+        run.identicalToolErrors = 0;
+        const syntax = validateFileSyntax(workspaceRoot, saved.path, editRes.content);
+        emit('trace', {
+          verb: 'Edited',
+          arg: existing.path,
+          detail: `Applied surgical patch (${editRes.matchKind})${syntax.syntaxValid ? '' : ' · Syntax warning detected'}.`,
+        });
+        return {
+          ok: true,
+          path: existing.path,
+          sha256: saved.sha256,
+          matchKind: editRes.matchKind,
+          ...syntax,
+        };
+      }
+
+      if (name === 'write_file') {
+        if (!checkOwnership(run, args.path)) {
+          recordDenial();
+          return { ok: false, error: `File ownership scope violation: ${args.path} is outside owned_files.` };
+        }
+        const approved = await requestApproval(run, emit, {
+          tool: 'write_file',
+          target: args.path,
+          detail: `Write ${String(args.content || '').length} chars to ${args.path}`,
+          allowKey: `write:${args.path}`,
+        });
+        if (!approved) {
+          recordDenial();
+          emit('trace', { verb: 'Denied', arg: args.path, detail: 'Operator denied write_file request.' });
+          return { ok: false, error: 'Denied by operator.' };
+        }
+        run.consecutiveDenials = 0;
+        if (!run.checkpointCreated) {
+          createCheckpointSnapshot(workspaceRoot, `Pre-write: ${run.prompt.slice(0, 32)}`);
+          run.checkpointCreated = true;
+        }
+        const expectedSha = run.fileHashes.get(String(args.path || '').replace(/\\/g, '/')) || null;
+        const contentStr = String(args.content || '');
+        const saved = writeWorkspaceFileAtomic(workspaceRoot, args.path, contentStr, { expectedSha256: expectedSha });
+        run.fileHashes.set(saved.path, saved.sha256);
+        if (!run.editedFiles.includes(saved.path)) run.editedFiles.push(saved.path);
+        run.identicalToolErrors = 0;
+        const syntax = validateFileSyntax(workspaceRoot, saved.path, contentStr);
+        emit('trace', {
+          verb: 'Wrote',
+          arg: saved.path,
+          detail: `Wrote ${saved.bytes} bytes atomically${syntax.syntaxValid ? '' : ' · Syntax warning detected'}.`,
+        });
+        return { ok: true, path: saved.path, sha256: saved.sha256, ...syntax };
+      }
+
+      if (name === 'delete_file') {
+        if (!checkOwnership(run, args.path)) {
+          recordDenial();
+          return { ok: false, error: `File ownership scope violation: ${args.path} is outside owned_files.` };
+        }
+        const approved = await requestApproval(run, emit, {
+          tool: 'delete_file',
+          target: args.path,
+          detail: `Delete ${args.path} (checkpoint saved first)`,
+          allowKey: `delete:${args.path}`,
+        });
+        if (!approved) {
+          recordDenial();
+          return { ok: false, error: 'Denied by operator.' };
+        }
+        const del = deleteWorkspaceFile(workspaceRoot, args.path);
+        run.fileHashes.delete(del.path);
+        if (!run.editedFiles.includes(del.path)) run.editedFiles.push(del.path);
+        run.identicalToolErrors = 0;
+        emit('trace', { verb: 'Deleted', arg: del.path, detail: `Saved checkpoint ${del.checkpointId} before delete.` });
+        return { ok: true, ...del };
+      }
+
+      if (name === 'rename_file') {
+        const approved = await requestApproval(run, emit, {
+          tool: 'rename_file',
+          target: `${args.from} -> ${args.to}`,
+          detail: `Rename ${args.from} to ${args.to}`,
+          allowKey: `rename:${args.from}`,
+        });
+        if (!approved) {
+          recordDenial();
+          return { ok: false, error: 'Denied by operator.' };
+        }
+        const res = renameWorkspaceFile(workspaceRoot, args.from, args.to);
+        if (!run.editedFiles.includes(res.to)) run.editedFiles.push(res.to);
+        run.identicalToolErrors = 0;
+        emit('trace', { verb: 'Renamed', arg: `${res.from} → ${res.to}`, detail: 'Renamed inside confined workspace.' });
+        return { ok: true, ...res };
+      }
+
+      if (name === 'run_command') {
+        const cmd = String(args.command || '').trim();
+        const approved = await requestApproval(run, emit, {
+          tool: 'run_command',
+          target: cmd,
+          detail: `Execute sandboxed command in workspace`,
+          allowKey: `cmd:${cmd.split(/\s+/)[0]}`,
+        });
+        if (!approved) {
+          recordDenial();
+          emit('trace', { verb: 'Denied', arg: cmd, detail: 'Operator denied shell command.' });
+          return { ok: false, error: 'Denied by operator.' };
+        }
+        run.consecutiveDenials = 0;
+        const res = await executeSandboxedCommand(workspaceRoot, cmd, {
+          timeoutMs: 25000,
+          signal: run.abortController.signal,
+        });
+        run.lastCommandOk = res.ok;
+        if (!res.ok) recordErrorForBreaker(res.output.slice(0, 80));
+        else run.identicalToolErrors = 0;
+        emit('trace', {
+          verb: res.blocked ? 'Blocked' : 'Ran',
+          arg: cmd,
+          detail: res.output.split('\n')[0]?.slice(0, 140) || `exit ${res.exitCode}`,
+        });
+        return { ok: res.ok, exitCode: res.exitCode, output: res.output.slice(0, 6000) };
+      }
+
+      if (name === 'spawn_subagent') {
+        if (run.depth >= 1) {
+          return { ok: false, error: 'Subagent recursion depth cap reached (MAX_SUBAGENT_DEPTH = 1).' };
+        }
+        const role = String(args.role || 'Specialist').trim();
+        const subTask = String(args.task || '').trim();
+        const ownedFiles = Array.isArray(args.owned_files) ? args.owned_files.map(String) : [];
+        emit('trace', {
+          verb: 'Delegated',
+          arg: `${role} (${ownedFiles.length ? ownedFiles.join(', ') : 'read-only/scoped'})`,
+          detail: subTask.slice(0, 140),
+        });
+        const subResult = await runAgentMission(
+          {
+            prompt: `[Subagent Role: ${role}] ${subTask}`,
+            mode: run.mode,
+            effort: 'Low',
+            model: run.modelSpec.id,
+            depth: run.depth + 1,
+            parentRunId: run.id,
+            ownedFiles,
+          },
+          (ev, data) => {
+            if (ev === 'start' && data.runId) run.childRunIds.push(data.runId);
+            if (ev === 'trace') emit('trace', { verb: `Sub:${data.verb}`, arg: data.arg, detail: data.detail });
+          }
+        );
+        for (const f of subResult.editedFiles || []) {
+          if (!run.editedFiles.includes(f)) run.editedFiles.push(f);
+        }
+        return {
+          ok: Boolean(subResult.ok) && !subResult.cancelled,
+          subRunId: subResult.runId,
+          summary: String(subResult.prose || '').slice(0, 1500),
+          editedFiles: subResult.editedFiles || [],
+        };
+      }
+
+      if (name.startsWith('mcp__') && run.mcpToolsMap?.has(name)) {
+        const mcpEntry = run.mcpToolsMap.get(name);
+        const approved = await requestApproval(run, emit, {
+          tool: name,
+          target: `${mcpEntry.server.name}:${mcpEntry.rawToolName}`,
+          detail: `Invoke MCP tool ${mcpEntry.rawToolName} on ${mcpEntry.server.name}`,
+          allowKey: `mcp:${name}`,
+        });
+        if (!approved) {
+          recordDenial();
+          emit('trace', { verb: 'Denied', arg: name, detail: 'Operator denied MCP tool call.' });
+          return { ok: false, error: 'Denied by operator.' };
+        }
+        run.consecutiveDenials = 0;
+        const mcpRes = await callMcpServerTool(workspaceRoot, mcpEntry.server, mcpEntry.rawToolName, args, {
+          timeoutMs: 15000,
+        });
+        if (!mcpRes.ok) recordErrorForBreaker(mcpRes.error);
+        else run.identicalToolErrors = 0;
+        emit('trace', {
+          verb: mcpRes.ok ? 'MCP' : 'Blocked',
+          arg: `${mcpEntry.server.name}/${mcpEntry.rawToolName}`,
+          detail: mcpRes.ok ? `Executed via ${mcpEntry.server.transport || 'stdio'}${mcpRes.reusedPool ? ' (warm pool)' : ''}` : mcpRes.error,
+        });
+        return mcpRes;
+      }
+
+      return { ok: false, error: `Unknown tool: ${name}` };
+    } catch (err) {
+      recordErrorForBreaker(err.message);
+      return { ok: false, error: err.message };
+    }
+  }
+
+  async function callOpenAiCompatible(spec, secret, messages, tools, signal) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (secret) headers.Authorization = `Bearer ${secret}`;
+    const body = {
+      model: spec.id,
+      messages,
+      temperature: 0.15,
+      tools: tools.map((t) => ({
+        type: 'function',
+        function: { name: t.name, description: t.description, parameters: t.parameters },
+      })),
+    };
+    const resp = await fetch(spec.endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`${spec.provider} API error (${resp.status}): ${redactSecrets(errText).slice(0, 240)}`);
+    }
+    const data = await resp.json();
+    const choice = data.choices?.[0]?.message || {};
+    return {
+      text: choice.content || '',
+      toolCalls: (choice.tool_calls || []).map((tc) => {
+        const parsed = safeParseToolArgs(tc.function?.arguments);
+        return {
+          id: tc.id || `tc-${crypto.randomBytes(3).toString('hex')}`,
+          name: tc.function?.name,
+          args: parsed.ok ? parsed.args : {},
+          parseError: parsed.ok ? null : parsed.error,
+        };
+      }),
+      usage: {
+        input: data.usage?.prompt_tokens || 0,
+        output: data.usage?.completion_tokens || 0,
+      },
+    };
+  }
+
+  async function callAnthropic(spec, secret, systemPrompt, messages, tools, signal) {
+    const resp = await fetch(spec.endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': secret,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: spec.id,
+        max_tokens: 4096,
+        system: systemPrompt,
+        tools: tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          input_schema: t.parameters,
+        })),
+        messages,
+      }),
+      signal,
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`Anthropic API error (${resp.status}): ${redactSecrets(errText).slice(0, 240)}`);
+    }
+    const data = await resp.json();
+    const textParts = [];
+    const toolCalls = [];
+    for (const block of data.content || []) {
+      if (block.type === 'text') textParts.push(block.text);
+      if (block.type === 'tool_use') {
+        toolCalls.push({ id: block.id, name: block.name, args: block.input || {}, parseError: null });
+      }
+    }
+    return {
+      text: textParts.join('\n'),
+      toolCalls,
+      usage: {
+        input: data.usage?.input_tokens || 0,
+        output: data.usage?.output_tokens || 0,
+      },
+    };
+  }
+
+  async function callGemini(spec, secret, systemPrompt, contents, tools, signal) {
+    const url = `${spec.endpoint}?key=${encodeURIComponent(secret)}`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: systemPrompt }] },
+        contents,
+        tools: [
+          {
+            function_declarations: tools.map((t) => ({
+              name: t.name,
+              description: t.description,
+              parameters: t.parameters,
+            })),
+          },
+        ],
+      }),
+      signal,
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`Gemini API error (${resp.status}): ${redactSecrets(errText).slice(0, 240)}`);
+    }
+    const data = await resp.json();
+    const parts = data.candidates?.[0]?.content?.parts || [];
+    const text = parts.filter((p) => p.text).map((p) => p.text).join('\n');
+    const toolCalls = parts
+      .filter((p) => p.functionCall)
+      .map((p) => ({
+        id: `gm-${crypto.randomBytes(3).toString('hex')}`,
+        name: p.functionCall.name,
+        args: p.functionCall.args || {},
+        parseError: null,
+      }));
+    return {
+      text,
+      rawParts: parts,
+      toolCalls,
+      usage: {
+        input: data.usageMetadata?.promptTokenCount || 0,
+        output: data.usageMetadata?.candidatesTokenCount || 0,
+      },
+    };
+  }
+
+  async function runLocalWorkspaceAnalysis(run, emit, reasonNote = '') {
+    const scan = scanWorkspaceFiles(workspaceRoot, { maxFiles: 250, maxFileBytes: 512 * 1024 });
+    emit('trace', {
+      verb: 'Indexed',
+      arg: `${scan.indexedCount} workspace files`,
+      detail: `Scanned real repository tree in ${scan.durationMs}ms.`,
+    });
+
+    const mentioned = Array.from(run.prompt.matchAll(/@([A-Za-z0-9_./-]+)/g)).map((m) => m[1]);
+    const hits = searchSymbolsBM25(scan.files, run.prompt).slice(0, 5);
+    const inspectedFiles = [];
+
+    for (const rel of mentioned) {
+      try {
+        const f = readWorkspaceFile(workspaceRoot, rel);
+        run.fileHashes.set(f.path, f.sha256);
+        inspectedFiles.push({ path: f.path, lines: f.lines, preview: f.content.split('\n').slice(0, 25).join('\n') });
+        emit('trace', { verb: 'Read', arg: f.path, detail: `${f.lines} lines loaded from disk.` });
+      } catch (err) {
+        emit('trace', { verb: 'Blocked', arg: rel, detail: err.message });
+      }
+    }
+
+    for (const h of hits.slice(0, 3)) {
+      if (inspectedFiles.some((f) => f.path === h.path)) continue;
+      const found = scan.files.find((f) => f.path === h.path);
+      if (found) {
+        inspectedFiles.push({ path: found.path, lines: found.lines, preview: found.content.split('\n').slice(0, 18).join('\n') });
+        const syms = Array.isArray(h.symbols) ? h.symbols : [];
+        emit('trace', {
+          verb: 'Matched',
+          arg: found.path,
+          detail: `BM25 score ${h.score}${syms.length ? ` · symbols: ${syms.slice(0, 4).join(', ')}` : ''}`,
+        });
+      }
+    }
+
+    const wantsShell = /\b(run|execute|test|lint|git status|git diff)\b/i.test(run.prompt);
+    let shellSummary = '';
+    if (wantsShell && run.mode !== 'Plan') {
+      const cmd = /\blint\b/i.test(run.prompt)
+        ? 'npm run lint'
+        : /\btest\b/i.test(run.prompt)
+          ? 'npm test'
+          : 'git status --short';
+      const toolRes = await executeTool(run, emit, 'run_command', { command: cmd });
+      if (toolRes.ok) {
+        shellSummary = `\n\n**Command output (\`${cmd}\`):**\n\`\`\`\n${toolRes.output.slice(0, 900)}\n\`\`\``;
+      } else if (toolRes.error || toolRes.output) {
+        shellSummary = `\n\n**Command (\`${cmd}\`):** ${toolRes.error || toolRes.output}`;
+      }
+    }
+
+    const diff = getWorkspaceGitDiffHunks(workspaceRoot);
+    const branch = getCurrentBranch(workspaceRoot);
+    const fileLines = inspectedFiles.length
+      ? inspectedFiles.map((f) => `- \`${f.path}\` (${f.lines} lines)`).join('\n')
+      : `- Indexed ${scan.indexedCount} files on branch \`${branch}\``;
+
+    const prose = [
+      reasonNote ? `> ${reasonNote}\n` : '',
+      `**Local Workspace Engine (${run.mode} · ${run.effort.label} effort)**`,
+      `Analyzed real repository files on branch \`${branch}\` (${scan.indexedCount} files indexed, ${diff.files.length} uncommitted modified file(s)):`,
+      '',
+      fileLines,
+      shellSummary,
+      '',
+      `_No live cloud API key or running local Ollama daemon detected for remote synthesis. Unlock a provider key in **Customize -> Models & Vault** (or configure environment variables) for full multi-turn cloud tool calling._`,
+    ]
+      .filter((s) => s !== '')
+      .join('\n')
+      .trim();
+
+    const chunks = prose.match(/.{1,80}(\s|$)/gs) || [prose];
+    for (const chunk of chunks) {
+      if (run.cancelled) break;
+      emit('token', { delta: chunk });
+    }
+
+    return {
+      ok: true,
+      live: false,
+      runId: run.id,
+      seq: run.seq,
+      status: run.cancelled ? 'CANCELLED' : 'COMPLETED',
+      prose,
+      model: `${run.modelSpec.label} (Local Indexer)`,
+      editedFiles: run.editedFiles,
+      meta: `${scan.indexedCount} files indexed · ${scan.durationMs}ms · ${run.mode} · Local Engine`,
+      traces: run.traces,
+    };
+  }
+
+  async function runAgentMission(
+    {
+      prompt,
+      history = [],
+      mode = 'Local',
+      effort = 'Medium',
+      model,
+      branch,
+      attachments = [],
+      depth = 0,
+      parentRunId = null,
+      ownedFiles = [],
+    },
+    emitRaw
+  ) {
+    monotonicSeq += 1;
+    const runId = `run-${crypto.randomBytes(4).toString('hex')}`;
+    const normMode = normalizeMode(mode);
+    const normEffort = normalizeEffort(effort);
+    const resolved = resolveModelSpec(model, vaultManager);
+    const spec = { ...resolved.spec };
+    const secret = resolved.secret;
+    const settings = loadSettings(workspaceRoot);
+    const budgetUsd = Number(settings.missionBudgetUsd || 2.5);
+
+    const normalizedHistory = Array.isArray(history)
+      ? history
+          .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+          .map((m) => ({
+            role: m.role,
+            text: String(m.text || m.prose || m.content || '').trim().slice(0, 4000),
+          }))
+          .filter((m) => m.text.length > 0)
+          .slice(-12)
+      : [];
+
+    const run = {
+      id: runId,
+      seq: monotonicSeq,
+      depth,
+      parentRunId,
+      ownedFiles,
+      childRunIds: [],
+      prompt: String(prompt || '').trim(),
+      history: normalizedHistory,
+      mode: normMode,
+      effort: normEffort,
+      modelSpec: spec,
+      cancelled: false,
+      abortController: new AbortController(),
+      pendingApprovals: new Map(),
+      sessionAllowlist: new Set(),
+      fileHashes: new Map(),
+      mcpToolsMap: new Map(),
+      checkpointCreated: false,
+      editedFiles: [],
+      traces: [],
+      toolCallCount: 0,
+      lastToolErrorSig: '',
+      identicalToolErrors: 0,
+      consecutiveDenials: 0,
+      circuitTripped: null,
+      lastCommandOk: null,
+    };
+    activeRuns.set(runId, run);
+
+    upsertTask(workspaceRoot, {
+      id: runId,
+      seq: run.seq,
+      parentRunId,
+      prompt: run.prompt.slice(0, 160),
+      mode: normMode,
+      model: spec.id,
+      branch: branch || getCurrentBranch(workspaceRoot),
+      status: 'RUNNING',
+      startedAt: new Date().toISOString(),
+      editedFiles: [],
+    });
+    recordUsageTelemetry(workspaceRoot, { runStarted: true });
+
+    const emit = (event, data) => {
+      if (event === 'trace') run.traces.push(data);
+      if (emitRaw) emitRaw(event, { runId, seq: run.seq, ...data });
+    };
+
+    emit('start', {
+      runId,
+      seq: run.seq,
+      mode: normMode,
+      effort: normEffort.label,
+      model: spec.id,
+      branch: branch || getCurrentBranch(workspaceRoot),
+      downgraded: resolved.downgraded,
+    });
+
+    if (resolved.downgraded) {
+      emit('trace', {
+        verb: 'Routed',
+        arg: spec.label,
+        detail: `No credential configured for ${resolved.requestedLabel}; transparently routed to configured provider ${spec.label}.`,
+      });
+    }
+
+    try {
+      let canCallRemote = Boolean(secret) && spec.protocol !== 'ollama';
+      let ollamaReason = '';
+      if (spec.protocol === 'ollama') {
+        const ollamaBase = secret || process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434';
+        const online = await probeOllamaReachable(ollamaBase, run.abortController.signal);
+        if (online) {
+          canCallRemote = true;
+          spec.endpoint = `${ollamaBase.replace(/\/+$/, '')}/v1/chat/completions`;
+        } else {
+          ollamaReason = `Local Ollama daemon not reachable at ${ollamaBase}; completed with Castforge local workspace indexer.`;
+        }
+      }
+
+      if (!canCallRemote) {
+        const localResult = await runLocalWorkspaceAnalysis(run, emit, ollamaReason);
+        upsertTask(workspaceRoot, {
+          id: runId,
+          status: localResult.status,
+          editedFiles: run.editedFiles,
+          endedAt: new Date().toISOString(),
+        });
+        recordUsageTelemetry(workspaceRoot, {
+          completed: !run.cancelled,
+          cancelled: run.cancelled,
+          toolCalls: run.toolCallCount,
+        });
+        emit('done', localResult);
+        return localResult;
+      }
+
+      const scan = scanWorkspaceFiles(workspaceRoot, { maxFiles: 150, maxFileBytes: 256 * 1024 });
+      const topFiles = searchSymbolsBM25(scan.files, run.prompt).slice(0, 6).map((h) => h.path);
+
+      const mentioned = Array.from(run.prompt.matchAll(/@([A-Za-z0-9_./-]+)/g)).map((m) => m[1]);
+      const expandedBlocks = [];
+      for (const rel of mentioned.slice(0, 4)) {
+        try {
+          const f = readWorkspaceFile(workspaceRoot, rel);
+          run.fileHashes.set(f.path, f.sha256);
+          emit('trace', { verb: 'Read', arg: f.path, detail: `Attached @${f.path} (${f.lines} lines)` });
+          expandedBlocks.push(`--- FILE: ${f.path} ---\n${f.content.slice(0, 4000)}`);
+        } catch (err) {
+          emit('trace', { verb: 'Blocked', arg: rel, detail: err.message });
+        }
+      }
+
+      const enrichedPrompt = expandedBlocks.length
+        ? `${run.prompt}\n\nATTACHED WORKSPACE FILES:\n${expandedBlocks.join('\n\n')}`
+        : run.prompt;
+
+      const discoveredMcpTools = await discoverEnabledMcpAgentTools(workspaceRoot, { timeoutMs: 3000 });
+      for (const mt of discoveredMcpTools) {
+        run.mcpToolsMap.set(mt.name, mt);
+      }
+
+      const enabledSkills = (settings.skills || []).filter((s) => s.enabled).map((s) => `- ${s.name}: ${s.desc}`);
+      const systemPrompt = [
+        `You are Castforge, an autonomous coding engineer operating inside a real workspace on branch "${getCurrentBranch(workspaceRoot)}".`,
+        `Execution mode: ${normMode}. ${normMode === 'Plan' ? 'You are in READ-ONLY Plan mode; inspect files and produce a concrete plan without modifying files.' : 'You may inspect files, apply minimal surgical edits via edit_file/write_file, delete/rename files safely, and verify via run_command.'}`,
+        run.ownedFiles.length ? `File ownership lock: You may ONLY modify these files: ${run.ownedFiles.join(', ')}.` : '',
+        `Relevant workspace files: ${topFiles.join(', ') || 'use list_files to inspect'}.`,
+        discoveredMcpTools.length ? `Active external MCP tools available: ${discoveredMcpTools.map((t) => t.name).join(', ')}.` : '',
+        enabledSkills.length ? `Active workspace directives:\n${enabledSkills.join('\n')}` : '',
+        attachments.length ? `User attached files: ${attachments.join(', ')}` : '',
+      ].filter(Boolean).join('\n');
+
+      const tools = toolDefinitionsForDepth(run.depth, discoveredMcpTools);
+      let totalInput = 0;
+      let totalOutput = 0;
+      let totalCostUsd = 0;
+      let finalProse = '';
+
+      const estimateTurnCost = (u) =>
+        ((u.input || 0) / 1000) * (spec.costPer1kInput || 0) +
+        ((u.output || 0) / 1000) * (spec.costPer1kOutput || 0);
+
+      const checkBudgetAndBreaker = () => {
+        if (run.circuitTripped) throw new Error(run.circuitTripped);
+        if (totalCostUsd > budgetUsd) {
+          throw new Error(`Mission spend ceiling reached ($${totalCostUsd.toFixed(4)} > $${budgetUsd.toFixed(2)}).`);
+        }
+      };
+
+      const dispatchToolCall = async (tc) => {
+        if (tc.parseError) {
+          emit('trace', { verb: 'Recover', arg: tc.name || 'tool', detail: tc.parseError });
+          return { ok: false, error: tc.parseError };
+        }
+        return executeTool(run, emit, tc.name, tc.args);
+      };
+
+      if (spec.protocol === 'gemini') {
+        const priorContents = normalizedHistory.map((m) => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: m.text }],
+        }));
+        const contents = [...priorContents, { role: 'user', parts: [{ text: enrichedPrompt }] }];
+        for (let turn = 1; turn <= normEffort.maxTurns; turn++) {
+          if (run.cancelled) throw new Error('Cancelled by operator.');
+          checkBudgetAndBreaker();
+          emit('trace', { verb: 'Thinking', arg: `${spec.id} (T${turn})`, detail: `Turn ${turn}/${normEffort.maxTurns}` });
+          const res = await callGemini(spec, secret, systemPrompt, contents, tools, run.abortController.signal);
+          totalInput += res.usage.input;
+          totalOutput += res.usage.output;
+          totalCostUsd += estimateTurnCost(res.usage);
+          if (res.text) {
+            finalProse = res.text;
+            emit('token', { delta: res.text });
+          }
+          if (!res.toolCalls.length) break;
+          contents.push({ role: 'model', parts: res.rawParts });
+          const fnResponses = [];
+          for (const tc of res.toolCalls) {
+            const out = await dispatchToolCall(tc);
+            fnResponses.push({ functionResponse: { name: tc.name, response: out } });
+          }
+          contents.push({ role: 'user', parts: fnResponses });
+        }
+      } else if (spec.protocol === 'anthropic') {
+        const priorMessages = normalizedHistory.map((m) => ({
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: m.text,
+        }));
+        let messages = [...priorMessages, { role: 'user', content: enrichedPrompt }];
+        for (let turn = 1; turn <= normEffort.maxTurns; turn++) {
+          if (run.cancelled) throw new Error('Cancelled by operator.');
+          checkBudgetAndBreaker();
+          const compacted = compactMessageHistory(messages);
+          if (compacted.compacted) {
+            messages = compacted.messages;
+            emit('trace', { verb: 'Compacted', arg: 'Context window', detail: 'Compacted older tool observations at turn boundary.' });
+          }
+          emit('trace', { verb: 'Thinking', arg: `${spec.id} (T${turn})`, detail: `Turn ${turn}/${normEffort.maxTurns}` });
+          const res = await callAnthropic(spec, secret, systemPrompt, messages, tools, run.abortController.signal);
+          totalInput += res.usage.input;
+          totalOutput += res.usage.output;
+          totalCostUsd += estimateTurnCost(res.usage);
+          if (res.text) {
+            finalProse = res.text;
+            emit('token', { delta: res.text });
+          }
+          if (!res.toolCalls.length) break;
+          const assistantBlocks = [];
+          if (res.text) assistantBlocks.push({ type: 'text', text: res.text });
+          for (const tc of res.toolCalls) {
+            assistantBlocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.args });
+          }
+          messages.push({ role: 'assistant', content: assistantBlocks });
+          const toolResults = [];
+          for (const tc of res.toolCalls) {
+            const out = await dispatchToolCall(tc);
+            toolResults.push({ type: 'tool_result', tool_use_id: tc.id, content: JSON.stringify(out) });
+          }
+          messages.push({ role: 'user', content: toolResults });
+        }
+      } else {
+        const priorMessages = normalizedHistory.map((m) => ({
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: m.text,
+        }));
+        let messages = [
+          { role: 'system', content: systemPrompt },
+          ...priorMessages,
+          { role: 'user', content: enrichedPrompt },
+        ];
+        for (let turn = 1; turn <= normEffort.maxTurns; turn++) {
+          if (run.cancelled) throw new Error('Cancelled by operator.');
+          checkBudgetAndBreaker();
+          const compacted = compactMessageHistory(messages);
+          if (compacted.compacted) {
+            messages = compacted.messages;
+            emit('trace', { verb: 'Compacted', arg: 'Context window', detail: 'Compacted older tool observations at turn boundary.' });
+          }
+          emit('trace', { verb: 'Thinking', arg: `${spec.id} (T${turn})`, detail: `Turn ${turn}/${normEffort.maxTurns}` });
+          const res = await callOpenAiCompatible(spec, secret, messages, tools, run.abortController.signal);
+          totalInput += res.usage.input;
+          totalOutput += res.usage.output;
+          totalCostUsd += estimateTurnCost(res.usage);
+          if (res.text) {
+            finalProse = res.text;
+            emit('token', { delta: res.text });
+          }
+          if (!res.toolCalls.length) break;
+          messages.push({
+            role: 'assistant',
+            content: res.text || null,
+            tool_calls: res.toolCalls.map((tc) => ({
+              id: tc.id,
+              type: 'function',
+              function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+            })),
+          });
+          for (const tc of res.toolCalls) {
+            const out = await dispatchToolCall(tc);
+            messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(out) });
+          }
+        }
+      }
+
+      if (run.lastCommandOk === false) {
+        finalProse = `> **Verification Incomplete**: The last shell command exited with a non-zero status. Review the command output before accepting changes.\n\n${finalProse}`;
+      }
+
+      const donePayload = {
+        ok: true,
+        live: true,
+        runId,
+        seq: run.seq,
+        status: 'COMPLETED',
+        prose: finalProse || 'Mission completed.',
+        model: spec.id,
+        editedFiles: run.editedFiles,
+        usage: { input: totalInput, output: totalOutput, costUsd: Number(totalCostUsd.toFixed(6)) },
+        meta: `${totalInput} / ${totalOutput} tok · $${totalCostUsd.toFixed(4)} · ${run.editedFiles.length} edit(s) · ${spec.provider}`,
+        traces: run.traces,
+      };
+      upsertTask(workspaceRoot, {
+        id: runId,
+        status: 'COMPLETED',
+        editedFiles: run.editedFiles,
+        usage: donePayload.usage,
+        endedAt: new Date().toISOString(),
+      });
+      recordUsageTelemetry(workspaceRoot, {
+        completed: true,
+        inputTokens: totalInput,
+        outputTokens: totalOutput,
+        costUsd: totalCostUsd,
+        toolCalls: run.toolCallCount,
+      });
+      emit('done', donePayload);
+      return donePayload;
+    } catch (err) {
+      const errText = String(err && err.message ? err.message : err);
+      const isEndpointRejection = /\((401|403|404|410)\)/.test(errText);
+      if (!run.cancelled && isEndpointRejection) {
+        emit('trace', {
+          verb: 'Fallback',
+          arg: 'Local Workspace Agent',
+          detail: `${spec.provider} rejected ${spec.id}; falling back transparently to local workspace analysis.`,
+        });
+        const fallbackResult = await runLocalWorkspaceAnalysis(
+          run,
+          emit,
+          `${spec.provider} (${spec.id}) returned an API error; completed using Castforge local workspace analysis.`
+        );
+        upsertTask(workspaceRoot, { id: runId, status: 'COMPLETED', editedFiles: run.editedFiles, endedAt: new Date().toISOString() });
+        recordUsageTelemetry(workspaceRoot, { completed: true, toolCalls: run.toolCallCount });
+        emit('done', fallbackResult);
+        return fallbackResult;
+      }
+      const status = run.cancelled ? 'CANCELLED' : 'FAILED';
+      const msg = run.cancelled ? 'Agent run cancelled by operator.' : `Agent stopped: ${errText}`;
+      const errPayload = {
+        ok: false,
+        live: Boolean(secret),
+        cancelled: run.cancelled,
+        runId,
+        seq: run.seq,
+        status,
+        prose: msg,
+        model: spec.id,
+        editedFiles: run.editedFiles,
+        meta: run.cancelled ? 'Cancelled' : `Failed · ${spec.provider}`,
+        traces: run.traces,
+      };
+      upsertTask(workspaceRoot, {
+        id: runId,
+        status,
+        error: errText,
+        editedFiles: run.editedFiles,
+        endedAt: new Date().toISOString(),
+      });
+      recordUsageTelemetry(workspaceRoot, {
+        failed: !run.cancelled,
+        cancelled: run.cancelled,
+        toolCalls: run.toolCallCount,
+      });
+      emit('done', errPayload);
+      return errPayload;
+    } finally {
+      activeRuns.delete(runId);
+    }
+  }
+
+  return {
+    runAgentMission,
+    cancelRun,
+    resolveApproval,
+    executeTool,
+  };
+}

@@ -20,12 +20,34 @@ import {
 } from './logic.mjs';
 import { STUDIO_SVGS, cubeIconSvg, fileIconSvg } from './icons.js';
 import {
-  bridgeAgentChat,
+  bridgeAgentApprove,
+  bridgeAgentCancel,
+  bridgeAgentStream,
+  bridgeCreateCheckpoint,
   bridgeCreateWorktree,
   bridgeDesktopState,
+  bridgeExportDiagnosticBundle,
+  bridgeFetchTasks,
+  bridgeFetchTelemetry,
+  bridgeFileDelete,
+  bridgeFileRead,
+  bridgeFileRename,
   bridgeFileSave,
+  bridgeGitDiff,
+  bridgeMergeWorktree,
   bridgePickFolder,
+  bridgeProbeMcp,
+  bridgeRestoreCheckpoint,
+  bridgeRunReliabilitySuite,
+  bridgeRunWorkflow,
+  bridgeSaveMcp,
+  bridgeSaveSessions,
+  bridgeSaveSettings,
+  bridgeSaveWorkflows,
+  bridgeSetTrust,
   bridgeShellExec,
+  bridgeShellKill,
+  bridgeShellStream,
   bridgeVaultEncrypt,
   bridgeVaultStatus,
   bridgeVaultVerifyPin,
@@ -46,322 +68,140 @@ const SLASH_COMMANDS = [
 ];
 
 const MODELS = [
-  { id: 'nvidia/nemotron-3.5-super-vl-120b-a12b', label: 'Nemotron 120B', provider: 'NVIDIA NIM', ready: true, ctx: '128k' },
-  { id: 'anthropic/claude-sonnet-4-5', label: 'Claude Sonnet 4.5', provider: 'Anthropic', ready: true, ctx: '200k' },
-  { id: 'ollama/qwen2.5-coder:32b', label: 'Qwen 2.5 Coder 32B', provider: 'Local Ollama', ready: true, ctx: '64k' },
-  { id: 'openai/gpt-5-codex', label: 'GPT-5 Codex', provider: 'OpenAI', ready: false, ctx: '256k' },
-  { id: 'google/gemini-2.5-pro', label: 'Gemini 2.5 Pro', provider: 'Google AI', ready: false, ctx: '1M' },
+  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', provider: 'Google AI', ready: true, ctx: '1M' },
+  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', provider: 'Google AI', ready: true, ctx: '1M' },
+  { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4', provider: 'Anthropic', ready: false, ctx: '200k' },
+  { id: 'gpt-4.1', label: 'GPT-4.1', provider: 'OpenAI', ready: false, ctx: '256k' },
+  { id: 'meta/llama-3.3-70b-instruct', label: 'Llama 3.3 70B (NIM)', provider: 'NVIDIA NIM', ready: false, ctx: '128k' },
+  { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner', provider: 'DeepSeek', ready: false, ctx: '128k' },
+  { id: 'qwen2.5-coder:14b', label: 'Qwen 2.5 Coder (Local)', provider: 'Local Ollama', ready: true, ctx: '64k' },
 ];
 
 const MODES = ['Local', 'Ask edits', 'Plan', 'Auto Swarm'];
 const EFFORTS = ['Low', 'Medium', 'High', 'Extra High'];
-const BRANCHES = ['usage-dashboard', 'main', 'wt/billing-revamp', 'wt/webhook-retries'];
+const BRANCHES = ['main'];
 
 const STARTER_PROMPTS = [
   {
     icon: STUDIO_SVGS.spark,
     color: '#5468D4',
-    title: 'Build from spec brief',
-    desc: 'Read docs/usage-dashboard.md and implement the ClickHouse query + CSV export.',
-    prompt: 'Read docs/usage-dashboard.md and add a 30-day rolling cost breakdown column with unit tests.',
+    title: 'Explore codebase architecture',
+    desc: 'Inspect @package.json and @web-preview/server.mjs to map API endpoints and test scripts.',
+    prompt: 'Inspect @package.json and @web-preview/server.mjs and summarize the API endpoints and test scripts.',
   },
   {
     icon: STUDIO_SVGS.shield,
     color: '#169486',
     title: 'Audit diffs & security',
-    desc: 'Inspect all modified files for SQL injection, XSS, or missing input validation.',
-    prompt: 'Review all modified files in src/usage/ for parameterized queries, escaping, and edge cases.',
+    desc: 'Inspect backend handlers for path confinement, command guards, and secret redaction.',
+    prompt: 'Audit @web-preview/backend/security.mjs for path traversal, command injection, and secret redaction.',
   },
   {
     icon: STUDIO_SVGS.terminal,
     color: '#7C5CE0',
     title: 'Run tests & self-heal',
-    desc: 'Execute test suite in isolated worktree and patch any failing assertions automatically.',
-    prompt: 'Run pnpm test, diagnose any failures, and propose minimal surgical patches.',
+    desc: 'Execute the workspace test suite and diagnose any failing assertions automatically.',
+    prompt: 'Run npm test, report the test results, and propose minimal surgical fixes for any failures.',
   },
 ];
 
-const SHARED_CONTEXT_DATA = {
-  Plans: {
-    summary: 'Active implementation blueprints synchronized across all coordinator lanes.',
-    items: [
-      { title: 'Usage dashboard ClickHouse rollup', detail: '3 files edited · 48 tests passing · Ready for Review', file: 'docs/usage-dashboard.md' },
-      { title: 'Webhook exponential backoff + DLQ', detail: 'In progress on wt/webhook-retries', file: 'src/usage/query.ts' },
-    ],
-  },
-  Docs: {
-    summary: 'Architecture briefs and API contracts indexed into BM25 memory.',
-    items: [
-      { title: 'docs/usage-dashboard.md', detail: 'ClickHouse schema & CSV export requirements', file: 'docs/usage-dashboard.md' },
-      { title: 'Tauri v2 Native Bridge Spec', detail: 'Zero-duplication Rust engine IPC contract', file: 'src/usage/export.ts' },
-    ],
-  },
-  Designs: {
-    summary: 'Swiss-editorial visual tokens, SVG icon system, and live HTML artifact previews.',
-    items: [
-      { title: 'preview/index.html', detail: 'Interactive ClickHouse usage table + CSV export preview', file: 'preview/index.html' },
-      { title: 'Color & Typography Tokens', detail: '4 themes · 4 accents · 3 sans + 2 mono fonts', action: () => openCustomizeTab('appearance') },
-    ],
-  },
-  Tasks: {
-    summary: 'Queued tasks distributed to Engineer, Designer, and PM coordinators.',
-    items: [
-      { title: 'Verify CSV RFC-4180 escaping on commas', detail: 'Assigned to Engineer · High priority', file: 'src/usage/export.ts' },
-      { title: 'Approve Thursday Launch Bot checklist', detail: 'Assigned to PM · 2 approvals pending', action: () => navigate('automations') },
-    ],
-  },
-  Skills: {
-    summary: 'Reusable instruction packs injected automatically into matching agent runs.',
-    items: [
-      { title: 'Surgical Patch & Minimal Diff Discipline', detail: 'Enabled globally across all worktrees', action: () => openCustomizeTab('mcp') },
-      { title: 'Zero-Trust Vault & Input Validation', detail: 'Enforces parameterized SQL + AES-256-GCM hygiene', action: () => openCustomizeTab('mcp') },
-    ],
-  },
-  Memories: {
-    summary: 'Persistent repository conventions learned from your reviews and checkpoints.',
-    items: [
-      { title: 'Prefer tabular-nums on all metrics & diffs', detail: 'Saved from UI Polish review', file: 'src/usage/dashboard.tsx' },
-      { title: 'Always create pre-merge checkpoint before --no-ff', detail: 'Enforced in git worktree manager', action: () => { state.drawerOpen = true; state.drawerTab = 'history'; renderAll(); } },
-    ],
-  },
-};
-
-function createInitialFiles() {
-  return [
-    {
-      path: 'src/usage/query.ts',
-      originalContent: `export async function fetchUsageTotals() {\n  return [];\n}`,
-      content: `import { clickhouse } from '../db/clickhouse';\n\nexport interface DailyModelUsage {\n  day: string;\n  model: string;\n  requests: number;\n  costUsd: number;\n}\n\nexport async function fetchUsageTotals(days = 14): Promise<DailyModelUsage[]> {\n  return clickhouse.query(\`\n    SELECT toDate(ts) AS day, model, count() AS requests, sum(cost_usd) AS costUsd\n    FROM usage_events\n    WHERE ts >= now() - INTERVAL {days:UInt16} DAY\n    GROUP BY day, model\n    ORDER BY day ASC\n  \`, { days });\n}`,
-      hunks: [
+function buildDynamicSharedContext() {
+  const docs = state.files.filter((f) => f.path.endsWith('.md') || f.path === 'package.json' || f.path === 'Cargo.toml').slice(0, 5);
+  const htmlFiles = state.files.filter((f) => f.path.endsWith('.html')).slice(0, 4);
+  const changedFiles = state.files.filter((f) => Array.isArray(f.hunks) && f.hunks.length > 0);
+  return {
+    Plans: {
+      summary: 'Live agent tasks and repository state synchronized from .castforge/tasks.json.',
+      items: (state.tasks || []).slice(0, 4).map((t) => ({
+        title: t.prompt || t.id,
+        detail: `${t.status} · ${t.model || 'agent'} · ${(t.editedFiles || []).length} edit(s)`,
+        action: () => navigate('thread', state.activeThreadId),
+      })),
+    },
+    Docs: {
+      summary: 'Real repository manifests and documentation indexed from disk.',
+      items: docs.map((f) => ({
+        title: f.path,
+        detail: `${f.lines || 0} lines · Indexed from workspace`,
+        file: f.path,
+      })),
+    },
+    Designs: {
+      summary: 'Real HTML entrypoints and live appearance settings.',
+      items: [
+        ...htmlFiles.map((f) => ({
+          title: f.path,
+          detail: 'Open in sandboxed Live Preview',
+          file: f.path,
+        })),
         {
-          id: 'q-h1',
-          header: '@@ -1,3 +1,12 @@',
-          status: 'pending',
-          comment: '',
-          lines: [
-            { kind: 'add', text: `import { clickhouse } from '../db/clickhouse';` },
-            { kind: 'add', text: '' },
-            { kind: 'add', text: 'export interface DailyModelUsage {' },
-            { kind: 'add', text: '  day: string;' },
-            { kind: 'add', text: '  model: string;' },
-            { kind: 'add', text: '  requests: number;' },
-            { kind: 'add', text: '  costUsd: number;' },
-            { kind: 'add', text: '}' },
-            { kind: 'add', text: '' },
-          ],
+          title: 'Appearance & Typography Settings',
+          detail: `${state.appearance.theme} theme · ${state.appearance.accent} accent`,
+          action: () => openCustomizeTab('appearance'),
         },
       ],
     },
-    {
-      path: 'src/usage/dashboard.tsx',
-      originalContent: `export function UsageDashboard() {\n  return <div>Loading...</div>;\n}`,
-      content: `import { fetchUsageTotals } from './query';\nimport { exportUsageCsv } from './export';\n\nexport function UsageDashboard({ rows }) {\n  return (\n    <section className="usage-grid">\n      <header>\n        <h2>Daily Model Usage</h2>\n        <button onClick={() => exportUsageCsv(rows)}>Export CSV</button>\n      </header>\n      <ModelUsageChart data={rows} />\n    </section>\n  );\n}`,
-      hunks: [
+    Tasks: {
+      summary: 'Recent autonomous task executions and workflow runs.',
+      items: [
+        ...(state.tasks || []).slice(0, 3).map((t) => ({
+          title: `${t.id} (${t.status})`,
+          detail: t.prompt || 'Agent task',
+          action: () => navigate('thread', state.activeThreadId),
+        })),
         {
-          id: 'd-h1',
-          header: '@@ -1,3 +1,12 @@',
-          status: 'pending',
-          comment: '',
-          lines: [
-            { kind: 'add', text: `import { fetchUsageTotals } from './query';` },
-            { kind: 'add', text: `import { exportUsageCsv } from './export';` },
-            { kind: 'rem', text: 'export function UsageDashboard() {' },
-            { kind: 'rem', text: '  return <div>Loading...</div>;' },
-            { kind: 'add', text: 'export function UsageDashboard({ rows }) {' },
-            { kind: 'add', text: '  return (' },
-            { kind: 'add', text: '    <section className="usage-grid">' },
-            { kind: 'add', text: '      <header>' },
-            { kind: 'add', text: '        <h2>Daily Model Usage</h2>' },
-            { kind: 'add', text: '        <button onClick={() => exportUsageCsv(rows)}>Export CSV</button>' },
-            { kind: 'add', text: '      </header>' },
-            { kind: 'add', text: '      <ModelUsageChart data={rows} />' },
-            { kind: 'add', text: '    </section>' },
-            { kind: 'ctx', text: '  );' },
-            { kind: 'ctx', text: '}' },
-          ],
+          title: 'Open Automation Pipelines',
+          detail: `${state.workflows.length} configured workflow(s)`,
+          action: () => navigate('automations'),
         },
       ],
     },
-    {
-      path: 'src/usage/export.ts',
-      originalContent: '',
-      content: `export function exportUsageCsv(rows: Array<{ day: string; model: string; requests: number; costUsd: number }>) {\n  const header = 'day,model,requests,cost_usd';\n  const body = rows.map((r) => \`\${r.day},\${r.model},\${r.requests},\${r.costUsd.toFixed(4)}\`);\n  const blob = new Blob([[header, ...body].join('\\n')], { type: 'text/csv;charset=utf-8' });\n  const url = URL.createObjectURL(blob);\n  return url;\n}`,
-      hunks: [
-        {
-          id: 'e-h1',
-          header: '@@ -0,0 +1,7 @@',
-          status: 'pending',
-          comment: '',
-          lines: [
-            { kind: 'add', text: 'export function exportUsageCsv(rows) {' },
-            { kind: 'add', text: `  const header = 'day,model,requests,cost_usd';` },
-            { kind: 'add', text: '  const body = rows.map((r) => `${r.day},${r.model},${r.requests},${r.costUsd.toFixed(4)}`);' },
-            { kind: 'add', text: `  const blob = new Blob([[header, ...body].join('\\n')], { type: 'text/csv;charset=utf-8' });` },
-            { kind: 'add', text: '  const url = URL.createObjectURL(blob);' },
-            { kind: 'add', text: '  return url;' },
-            { kind: 'add', text: '}' },
-          ],
-        },
+    Skills: {
+      summary: 'Active workspace directives injected into every agent mission.',
+      items: state.skills.map((sk) => ({
+        title: sk.name,
+        detail: `${sk.enabled ? 'Enabled' : 'Disabled'} · ${sk.desc}`,
+        action: () => openCustomizeTab('mcp'),
+      })),
+    },
+    Memories: {
+      summary: 'Recoverable disk checkpoints and modified workspace files.',
+      items: [
+        ...changedFiles.slice(0, 3).map((f) => ({
+          title: f.path,
+          detail: `${f.hunks.length} pending diff hunk(s)`,
+          file: f.path,
+        })),
+        ...state.checkpoints.slice(0, 3).map((cp) => ({
+          title: cp.label,
+          detail: `${cp.id} · ${cp.time} · ${cp.files} file(s)`,
+          action: () => {
+            state.drawerOpen = true;
+            state.drawerTab = 'history';
+            renderAll();
+          },
+        })),
       ],
     },
-    {
-      path: 'docs/usage-dashboard.md',
-      originalContent: '# Usage Dashboard Brief\n\nDaily totals per model, top requests by cost, and CSV export from ClickHouse `usage_events`.',
-      content: '# Usage Dashboard Brief\n\nDaily totals per model, top requests by cost, and CSV export from ClickHouse `usage_events`.',
-      hunks: [],
-    },
-    {
-      path: 'preview/index.html',
-      originalContent: '',
-      content: `<!DOCTYPE html>\n<html><head><style>body{font-family:'Plus Jakarta Sans',system-ui,sans-serif;padding:24px;color:#1d1d1f;background:#fafaf8;margin:0}h2{margin:0 0 12px;font-size:17px;font-weight:600}table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e8e8e5;border-radius:10px;overflow:hidden}th,td{padding:10px 12px;text-align:left;border-bottom:1px solid #efefe9;font-size:13px;font-variant-numeric:tabular-nums}th{color:#6b7280;font-size:11.5px;font-weight:600}button{margin-top:14px;padding:8px 14px;border-radius:8px;border:none;background:#161618;color:#fff;cursor:pointer;font-weight:500;font-size:12.5px}</style></head><body><h2>Usage Dashboard · Live Artifact Preview</h2><table><thead><tr><th>Model</th><th>Requests</th><th>Daily Cost</th></tr></thead><tbody><tr><td>Nemotron 120B</td><td>1,420</td><td>$0.84</td></tr><tr><td>Claude Sonnet 4.5</td><td>890</td><td>$2.15</td></tr><tr><td>Qwen 2.5 Local</td><td>2,110</td><td>$0.00</td></tr></tbody></table><button id="expBtn">Simulate CSV Export</button><p id="out" style="font-size:12.5px;color:#1e8e49;margin-top:10px"></p><script>document.getElementById('expBtn').onclick=()=>{document.getElementById('out').textContent='Exported 3 rows to usage-dashboard.csv (0.4ms)';};</script></body></html>`,
-      hunks: [],
-    },
-  ];
+  };
 }
 
 const PROJECTS = [
-  { id: 'billing', name: 'Billing revamp', age: '3d', top: '#9078EE', left: '#6E56CF', right: '#513BA8' },
-  { id: 'onboarding', name: 'Onboarding', age: '6d', top: '#43C982', left: '#2B8A57', right: '#1E6941' },
-  { id: 'docs-search', name: 'Docs search', age: '17d', top: '#9078EE', left: '#6E56CF', right: '#513BA8' },
+  { id: 'workspace-coord', name: 'Workspace Coordinator', age: 'live', top: '#43C982', left: '#2B8A57', right: '#1E6941' },
 ];
 
 const REPO_GROUPS = [
   {
-    name: 'web',
-    threads: [
-      { id: 'new-chat', title: 'New Chat', status: 'idle', cloud: false },
-      { id: 'usage-dashboard', title: 'Usage dashboard', status: 'idle', cloud: false },
-      { id: 'invite-email', title: 'Invite by email', status: 'idle', cloud: false },
-    ],
-  },
-  {
-    name: 'api',
-    threads: [
-      { id: 'webhook-retries', title: 'Webhook retries', status: 'running', cloud: true },
-      { id: 'rotate-keys', title: 'Rotate API keys', status: 'idle', cloud: false },
-    ],
-  },
-  {
-    name: 'mobile',
-    threads: [
-      { id: 'ios-signin', title: 'Fix iOS sign-in', status: 'idle', cloud: true },
-    ],
+    name: 'workspace',
+    threads: [{ id: 'new-chat', title: 'New Chat', status: 'idle', cloud: false }],
   },
 ];
 
 const THREAD_SEEDS = {
   'new-chat': {
     title: 'New Chat',
-    branch: 'usage-dashboard',
+    branch: 'main',
     messages: [],
-  },
-  'usage-dashboard': {
-    title: 'Usage dashboard',
-    branch: 'usage-dashboard',
-    messages: [
-      {
-        id: 'm1',
-        role: 'assistant',
-        prose:
-          'Drafted docs/usage-dashboard.md: daily totals per model, the top requests by cost, and a CSV export, all from usage_events in ClickHouse.',
-        traces: [],
-        editedFiles: [],
-      },
-      {
-        id: 'm2',
-        role: 'user',
-        text: 'Build the usage dashboard from the brief.',
-        attachments: [],
-      },
-      {
-        id: 'm3',
-        role: 'assistant',
-        prose:
-          'Done. The dashboard reads daily totals from ClickHouse, charts them per model with the chart kit that is already there, and exports the same rows as CSV. Tests pass.',
-        traces: [
-          { verb: 'Thought', arg: '3s', detail: 'Reviewed ClickHouse schema for usage_events, checked existing chart wrapper, and planned query + dashboard + CSV export modules.' },
-          { verb: 'Read', arg: 'docs/usage-dashboard.md', detail: 'Loaded brief specification (18 lines).' },
-          { verb: 'Grepped', arg: 'usage_events in src', detail: 'src/db/clickhouse.ts:42 — table usage_events(ts, model, input_tokens, output_tokens, cost_usd)' },
-          { verb: 'Edited', arg: 'src/usage/query.ts', detail: '+9 lines · Added DailyModelUsage query with parameterized interval.' },
-          { verb: 'Edited', arg: 'src/usage/dashboard.tsx', detail: '+11 -2 lines · Wired chart view and CSV export action.' },
-          { verb: 'Edited', arg: 'src/usage/export.ts', detail: '+7 lines · Added RFC-4180 CSV exporter.' },
-          { verb: 'Ran', arg: 'pnpm test · 48 passed', detail: 'PASS src/usage/__tests__/query.test.ts (18)\nPASS src/usage/__tests__/export.test.ts (30)\nDuration: 640ms' },
-        ],
-        editedFiles: ['src/usage/query.ts', 'src/usage/dashboard.tsx', 'src/usage/export.ts'],
-        model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-        meta: '27.5k / 1.7k tok · $0.0131 · 08:00',
-      },
-    ],
-  },
-  'invite-email': {
-    title: 'Invite by email',
-    branch: 'main',
-    messages: [
-      { id: 'im1', role: 'user', text: 'Add domain allowlist validation to team email invites.', attachments: [] },
-      {
-        id: 'im2',
-        role: 'assistant',
-        prose: 'Added strict RFC domain validation and rate-limiting on `POST /api/invites`. Ready for your review.',
-        traces: [
-          { verb: 'Thought', arg: '2s', detail: 'Checking existing invite handler and middleware.' },
-          { verb: 'Ran', arg: 'pnpm test · 14 passed', detail: 'All invite tests passing.' },
-        ],
-        editedFiles: [],
-        model: 'anthropic/claude-sonnet-4-5',
-        meta: '9.4k / 610 tok · $0.0082 · Yesterday',
-      },
-    ],
-  },
-  'webhook-retries': {
-    title: 'Webhook retries',
-    branch: 'wt/webhook-retries',
-    messages: [
-      { id: 'wm1', role: 'user', text: 'Implement exponential backoff with jitter for failed webhook deliveries.', attachments: [] },
-      {
-        id: 'wm2',
-        role: 'assistant',
-        prose: 'Running isolated worktree verification for **`src/webhooks/retry.ts`** with capped 5-attempt jitter schedule and dead-letter queue logging.',
-        traces: [
-          { verb: 'Thought', arg: '4s', detail: 'Calculating jitter bounds to prevent thundering herd.' },
-          { verb: 'Edited', arg: 'src/webhooks/retry.ts', detail: '+34 -6 lines' },
-        ],
-        editedFiles: [],
-        model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-        meta: '14.2k / 920 tok · $0.0064 · Live',
-      },
-    ],
-  },
-  'rotate-keys': {
-    title: 'Rotate API keys',
-    branch: 'main',
-    messages: [
-      { id: 'rm1', role: 'user', text: 'Audit zero-downtime key rotation window.', attachments: [] },
-      {
-        id: 'rm2',
-        role: 'assistant',
-        prose: 'Dual-key grace window is set to 24h with automatic revocation logged to `.castforge/audit.jsonl`.',
-        traces: [],
-        editedFiles: [],
-        model: 'ollama/qwen2.5-coder:32b',
-        meta: 'Local · $0.0000 · 2d ago',
-      },
-    ],
-  },
-  'ios-signin': {
-    title: 'Fix iOS sign-in',
-    branch: 'wt/ios-signin',
-    messages: [
-      { id: 'sm1', role: 'user', text: 'Fix PKCE callback redirect losing session cookie on iOS Safari.', attachments: [] },
-      {
-        id: 'sm2',
-        role: 'assistant',
-        prose: 'Updated callback redirect to set `SameSite=Lax; Secure` and preserve the PKCE verifier across universal link handoff.',
-        traces: [{ verb: 'Ran', arg: 'swift test · 22 passed', detail: 'AuthFlowTests passed.' }],
-        editedFiles: [],
-        model: 'anthropic/claude-sonnet-4-5',
-        meta: '12.1k / 780 tok · $0.0110 · 4d ago',
-      },
-    ],
   },
 };
 
@@ -379,103 +219,80 @@ function loadSavedAppearance() {
 const state = {
   appearance: loadSavedAppearance(),
   nativeDesktop: false,
+  isGitRepo: false,
+  workspaceTrusted: true,
+  missionBudgetUsd: 2.5,
   railOpen: true,
   view: 'thread', // thread | projects | automations | customize
-  activeProjectId: 'billing',
-  activeSharedContext: 'Plans',
-  customizeTab: 'appearance', // appearance | vault | mcp | benchmarks
+  activeProjectId: 'workspace-coord',
+  activeSharedContext: 'Docs',
+  customizeTab: 'appearance', // appearance | vault | mcp | safety | benchmarks
   activeThreadId: 'new-chat',
   navHistory: [],
   navFuture: [],
   drawerOpen: true,
   drawerTab: 'files', // diff | files | preview | shell | history
   previewViewport: 'full', // full | tablet | mobile
-  activeDiffFile: 'src/usage/query.ts',
-  activeFileView: 'preview/index.html',
+  activePreviewPath: '',
+  activeDiffFile: '',
+  activeFileView: '',
+  activeFileLine: null,
+  inFileSearchQuery: '',
   editingFileInDrawer: false,
+  renamingFileInDrawer: false,
+  fileConflict: null,
   fileTreeFilter: '',
   repoFilter: '',
   bm25Query: '',
-  files: createInitialFiles(),
+  files: [],
   threads: structuredClone(THREAD_SEEDS),
   selectedModelIdx: 0,
   modeIdx: 0,
   effortIdx: 1,
   branchIdx: 0,
-  ctxPct: 9,
+  ctxPct: 0,
   attachments: [],
   paletteIdx: 0,
   expandedTraces: new Set(),
   shellHistory: [],
   shellHistoryIdx: -1,
-  shellLines: [
-    'Castforge Persistent Shell (ConPTY · PowerShell / Bash)',
-    '$ git status --short',
-    ' M src/usage/query.ts',
-    ' M src/usage/dashboard.tsx',
-    ' A src/usage/export.ts',
-    'Type `pnpm test`, `ls`, `bench`, `help`, or `clear` below.',
-  ],
-  checkpoints: [
-    { id: 'chk-042', label: 'Pre-mission: Build usage dashboard', time: '07:59', files: 3 },
-    { id: 'chk-041', label: 'Draft docs/usage-dashboard.md', time: '07:48', files: 1 },
-  ],
-  worktrees: [
-    { branch: 'usage-dashboard', role: 'PM', path: '../wt-usage-dashboard', status: 'Active', filesChanged: 3, threadId: 'usage-dashboard' },
-    { branch: 'wt/webhook-retries', role: 'Engineer', path: '../wt-webhook-retries', status: 'Running', filesChanged: 2, threadId: 'webhook-retries' },
-    { branch: 'wt/ios-signin', role: 'Engineer', path: '../wt-ios-signin', status: 'Ready to merge', filesChanged: 1, threadId: 'ios-signin' },
-  ],
-  approvals: [
-    { id: 'ap-1', title: 'Retail shelf cards · v3', action: 'Send it', done: false },
-    { id: 'ap-2', title: 'Launch email', action: 'Schedule it', done: false },
-  ],
-  workflows: [
-    {
-      id: 'wf-1',
-      name: 'Nightly Regression & Auto-Fix DAG',
-      schedule: 'Daily 02:00 UTC',
-      enabled: true,
-      status: 'Idle',
-      lastRunLog: '',
-      nodes: [
-        { title: '1. Run Diagnostics', meta: 'pnpm test · Retries: 1 · Fail -> Patch', state: 'idle' },
-        { title: '2. Surgical Patch Agent', meta: 'Isolated worktree · Retries: 2', state: 'idle' },
-        { title: '3. Verify & Open PR', meta: 'Pass -> Launch Bot · Fail -> Rollback', state: 'idle' },
-      ],
-    },
-    {
-      id: 'wf-2',
-      name: 'Dependency & Vault Security Sweep',
-      schedule: 'Mon 06:00 UTC',
-      enabled: true,
-      status: 'Passed (3/3)',
-      lastRunLog: 'Checked 0 leaked secrets · AES-256-GCM vault signature valid.',
-      nodes: [
-        { title: '1. Secret Scanner', meta: 'Zero-trust regex & entropy check', state: 'passed' },
-        { title: '2. Lockfile Audit', meta: 'cargo audit + npm audit', state: 'passed' },
-        { title: '3. Notify Digest', meta: 'Post summary to Launch Bot', state: 'passed' },
-      ],
-    },
-  ],
-  mcpServers: [
-    { id: 'mcp-fs', name: 'filesystem-local', transport: 'stdio', command: 'npx @modelcontextprotocol/server-filesystem', tools: 11, enabled: true },
-    { id: 'mcp-pg', name: 'clickhouse-readonly', transport: 'stdio', command: 'castforge-mcp-clickhouse --readonly', tools: 4, enabled: true },
-    { id: 'mcp-gh', name: 'github-pull-requests', transport: 'sse', command: 'https://mcp.github.local/sse', tools: 9, enabled: false },
-  ],
+  shellLines: ['Connecting to Castforge workspace shell...'],
+  activeShellId: null,
+  shellRunning: false,
+  checkpoints: [],
+  worktrees: [],
+  tasks: [],
+  telemetry: {
+    totalRuns: 0,
+    completedRuns: 0,
+    failedRuns: 0,
+    cancelledRuns: 0,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalCostUsd: 0,
+    toolCalls: 0,
+    lastRunAt: null,
+  },
+  workflows: [],
+  mcpServers: [],
   skills: [
-    { id: 'sk-1', name: 'Surgical Patch & Minimal Diff', desc: 'Restricts edits to exact minimal hunks and runs unit tests before returning.', enabled: true },
-    { id: 'sk-2', name: 'Zero-Trust Secret & SQL Hygiene', desc: 'Blocks hardcoded keys and enforces parameterized queries across all languages.', enabled: true },
-    { id: 'sk-3', name: 'Swiss-Editorial UI Polish', desc: 'Applies tabular-nums, hairline dividers, and WCAG AA contrast checks.', enabled: true },
+    { id: 'sk-minimal', name: 'Minimal Surgical Edits', desc: 'Prefer minimal find-and-replace edits over full file rewrites.', enabled: true },
+    { id: 'sk-verify', name: 'Test-Before-Finish Verification', desc: 'Run npm run lint and npm test after editing workspace files.', enabled: true },
+    { id: 'sk-security', name: 'Strict Secret & Confinement Guard', desc: 'Never output raw secrets or write outside the confined workspace.', enabled: true },
   ],
   vaultStatus: null,
   vaultMsg: null,
   benchmarkResult: null,
+  reliabilityResult: null,
+  activeRunId: null,
+  latestRunSeq: 0,
+  pendingApproval: null,
   toastTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
 
-function applyAppearanceToDom() {
+function applyAppearanceToDom(persist = false) {
   const a = normalizeAppearance(state.appearance);
   state.appearance = a;
   const themeDef = THEME_PRESETS[a.theme];
@@ -492,6 +309,9 @@ function applyAppearanceToDom() {
     localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(a));
   } catch {
     // Ignore storage quota issues
+  }
+  if (persist && typeof bridgeSaveSettings === 'function') {
+    bridgeSaveSettings({ appearance: a }).catch(() => {});
   }
 }
 
@@ -813,11 +633,61 @@ function renderThread() {
         const forkTitle = `${thread.title} (Fork)`;
         state.threads[forkId] = { title: forkTitle, branch: thread.branch, messages: structuredClone(thread.messages) };
         REPO_GROUPS[0].threads.unshift({ id: forkId, title: forkTitle, status: 'idle', cloud: false });
+        persistSessions();
         navigate('thread', forkId);
         showToast(`Forked into "${forkTitle}".`);
       });
       col.appendChild(bar);
     }
+  }
+
+  // Interactive Ask-Edits Approval Gate Card
+  if (state.pendingApproval) {
+    const ap = state.pendingApproval;
+    const card = document.createElement('div');
+    card.className = 'files-changed-card';
+    card.style.marginTop = '12px';
+    card.innerHTML = `
+      <div class="files-changed-head">
+        <span class="files-changed-title">Approval Required · ${escapeHtml(ap.tool)}</span>
+        <div class="files-changed-actions">
+          <button class="btn-accept" data-dec="allow_once" type="button">Allow Once</button>
+          <button class="secondary-btn sm-btn" data-dec="allow_always" type="button">Allow Session</button>
+          <button class="btn-reject" data-dec="deny" type="button">Deny</button>
+        </div>
+      </div>
+      <div style="font-size:12.5px;color:var(--ink-secondary);font-family:var(--mono-font);padding:4px 0">${escapeHtml(ap.target || '')}</div>
+      <div style="font-size:12px;color:var(--ink-muted)">${escapeHtml(ap.detail || '')}</div>
+    `;
+    card.querySelectorAll('[data-dec]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const decision = btn.dataset.dec;
+        const cur = state.pendingApproval;
+        state.pendingApproval = null;
+        renderThread();
+        if (cur) {
+          await bridgeAgentApprove(cur.runId, cur.approvalId, decision);
+          showToast(`Sent approval decision: ${decision}.`);
+        }
+      });
+    });
+    col.appendChild(card);
+  }
+
+  // Active Streaming Run Cancel Bar
+  if (state.activeRunId) {
+    const bar = document.createElement('div');
+    bar.className = 'drawer-action-bar';
+    bar.style.marginTop = '10px';
+    bar.innerHTML = `<span style="font-size:12px;color:var(--ink-muted)">Agent streaming live (${escapeHtml(state.activeRunId)})…</span><button id="btnCancelActiveRun" class="btn-reject" type="button">Stop Run</button>`;
+    bar.querySelector('#btnCancelActiveRun').addEventListener('click', async () => {
+      const id = state.activeRunId;
+      if (id) {
+        await bridgeAgentCancel(id);
+        showToast('Requested agent run cancellation.');
+      }
+    });
+    col.appendChild(bar);
   }
 }
 
@@ -926,10 +796,11 @@ function applyPaletteChoice(mode, value) {
   }
 }
 
-function executeSlashCommand(cmd) {
+async function executeSlashCommand(cmd) {
   if (cmd === '/diff') {
     state.drawerOpen = true;
     state.drawerTab = 'diff';
+    await refreshGitDiffsIntoState();
     renderAll();
   } else if (cmd === '/preview') {
     state.drawerOpen = true;
@@ -938,12 +809,19 @@ function executeSlashCommand(cmd) {
   } else if (cmd === '/test') {
     state.drawerOpen = true;
     state.drawerTab = 'shell';
-    state.shellLines.push('$ pnpm test', 'PASS src/usage/__tests__/query.test.ts (18)', 'PASS src/usage/__tests__/export.test.ts (30)', '48 passed (0.62s)');
     renderAll();
+    await runStreamingShellCommand('npm test');
   } else if (cmd === '/undo') {
-    state.files = createInitialFiles();
-    showToast('Restored checkpoint chk-042 cleanly.');
-    renderAll();
+    if (state.checkpoints.length > 0) {
+      const latest = state.checkpoints[0];
+      const res = await bridgeRestoreCheckpoint(latest.id);
+      if (res && res.ok) {
+        await syncDesktopEngineState();
+        showToast(`Restored checkpoint ${latest.id} (${res.restoredCount || 0} files).`);
+        return;
+      }
+    }
+    showToast('No saved checkpoint found yet. Create one in History.');
   } else if (cmd === '/plan') {
     state.modeIdx = 2;
     showToast('Switched to Plan (read-only) mode.');
@@ -962,50 +840,51 @@ function executeSlashCommand(cmd) {
    =========================== */
 function renderProjectsView() {
   const agentsCols = $('topoAgentsCols');
-  const clusters = [
-    [
-      { id: 'webhook-retries', label: 'Webhook retries', glyph: 'ring' },
-      { id: 'ios-signin', label: 'Fix iOS sign-in', glyph: 'halo' },
-      { id: 'rotate-keys', label: 'Rotate API keys', glyph: 'dot' },
-    ],
-    [
-      { id: 'usage-dashboard', label: 'Onboarding screens', glyph: 'dot' },
-      { id: 'usage-dashboard', label: 'Icon audit', glyph: 'dot' },
-      { id: 'usage-dashboard', label: 'Dark mode tokens', glyph: 'dot' },
-    ],
-    [
-      { id: 'usage-dashboard', label: 'Usage dashboard', glyph: 'dot' },
-      { id: 'invite-email', label: 'Launch checklist', glyph: 'dot' },
-      { id: 'invite-email', label: 'Release notes', glyph: 'dot' },
-    ],
-  ];
-
   agentsCols.innerHTML = '';
-  clusters.forEach((items) => {
+
+  const recentTasks = (state.tasks || []).slice(0, 9);
+  const cols = [[], [], []];
+  if (recentTasks.length === 0) {
+    cols[0].push({ id: 'new-chat', label: 'No agent runs recorded yet', status: 'IDLE' });
+  } else {
+    recentTasks.forEach((t, i) => {
+      cols[i % 3].push({
+        id: state.activeThreadId || 'new-chat',
+        label: `${t.status}: ${(t.prompt || t.id).slice(0, 34)}`,
+        status: t.status,
+      });
+    });
+  }
+
+  cols.forEach((items) => {
     const box = document.createElement('div');
     box.className = 'topo-agent-box';
-    items.forEach((item) => {
-      const btn = document.createElement('button');
-      btn.className = 'topo-agent-item';
-      btn.type = 'button';
-      const glyphHtml =
-        item.glyph === 'ring'
-          ? '<span class="agent-ring-glyph"></span>'
-          : item.glyph === 'halo'
-            ? '<span class="agent-halo-glyph"></span>'
-            : '<span class="thread-dot"></span>';
-      btn.innerHTML = `<span class="topo-agent-left">${glyphHtml}<span>${escapeHtml(item.label)}</span></span>${STUDIO_SVGS.cloud}`;
-      btn.addEventListener('click', () => navigate('thread', item.id));
-      box.appendChild(btn);
-    });
+    if (items.length === 0) {
+      box.innerHTML = `<div style="font-size:12px;color:var(--ink-muted);padding:10px">Idle lane</div>`;
+    } else {
+      items.forEach((item) => {
+        const btn = document.createElement('button');
+        btn.className = 'topo-agent-item';
+        btn.type = 'button';
+        const glyphHtml =
+          item.status === 'RUNNING'
+            ? '<span class="agent-ring-glyph"></span>'
+            : item.status === 'WAITING_APPROVAL'
+              ? '<span class="agent-halo-glyph"></span>'
+              : '<span class="thread-dot"></span>';
+        btn.innerHTML = `<span class="topo-agent-left">${glyphHtml}<span>${escapeHtml(item.label)}</span></span>${STUDIO_SVGS.cloud}`;
+        btn.addEventListener('click', () => navigate('thread', item.id));
+        box.appendChild(btn);
+      });
+    }
     agentsCols.appendChild(box);
   });
 
-  // Shared context bar active state + inline inspector
   document.querySelectorAll('#sharedContextBar .ctx-pill-card').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.ctx === state.activeSharedContext);
   });
-  const ctxData = SHARED_CONTEXT_DATA[state.activeSharedContext] || SHARED_CONTEXT_DATA.Plans;
+  const dynamicCtx = buildDynamicSharedContext();
+  const ctxData = dynamicCtx[state.activeSharedContext] || dynamicCtx.Docs;
   const inspector = $('sharedContextInspector');
   inspector.innerHTML = `
     <div class="section-card-head" style="margin-bottom:8px">
@@ -1017,81 +896,90 @@ function renderProjectsView() {
     <div class="stack-md" id="ctxInspectorRows"></div>
   `;
   const ctxRows = inspector.querySelector('#ctxInspectorRows');
-  ctxData.items.forEach((item) => {
-    const row = document.createElement('div');
-    row.className = 'data-row';
-    row.innerHTML = `
-      <div class="data-row-main">
-        <div class="data-row-title">${item.file ? fileIconSvg(item.file) : STUDIO_SVGS.spark}<span>${escapeHtml(item.title)}</span></div>
-        <div class="data-row-sub">${escapeHtml(item.detail)}</div>
-      </div>
-      <div class="data-row-actions">
-        <button class="secondary-btn sm-btn" type="button">Open</button>
-      </div>
-    `;
-    row.querySelector('button').addEventListener('click', () => {
-      if (item.action) {
-        item.action();
-      } else if (item.file) {
-        state.drawerOpen = true;
-        state.drawerTab = item.file.endsWith('.html') ? 'preview' : 'files';
-        state.activeFileView = item.file;
-        renderAll();
-      }
+  if (ctxData.items.length === 0) {
+    ctxRows.innerHTML = `<div style="font-size:12.5px;color:var(--ink-muted);padding:6px 0">No items recorded in ${escapeHtml(state.activeSharedContext)} yet.</div>`;
+  } else {
+    ctxData.items.forEach((item) => {
+      const row = document.createElement('div');
+      row.className = 'data-row';
+      row.innerHTML = `
+        <div class="data-row-main">
+          <div class="data-row-title">${item.file ? fileIconSvg(item.file) : STUDIO_SVGS.spark}<span>${escapeHtml(item.title)}</span></div>
+          <div class="data-row-sub">${escapeHtml(item.detail)}</div>
+        </div>
+        <div class="data-row-actions">
+          <button class="secondary-btn sm-btn" type="button">Open</button>
+        </div>
+      `;
+      row.querySelector('button').addEventListener('click', async () => {
+        if (item.action) {
+          item.action();
+        } else if (item.file) {
+          state.drawerOpen = true;
+          state.drawerTab = item.file.endsWith('.html') ? 'preview' : 'files';
+          state.activeFileView = item.file;
+          if (item.file.endsWith('.html')) state.activePreviewPath = item.file;
+          await ensureFileContentLoaded(item.file);
+          renderAll();
+        }
+      });
+      ctxRows.appendChild(row);
     });
-    ctxRows.appendChild(row);
-  });
+  }
 
   // Active Git Worktrees
   const wtRoot = $('worktreesList');
   wtRoot.innerHTML = '';
-  state.worktrees.forEach((wt, idx) => {
+  if (!state.worktrees.length) {
+    wtRoot.innerHTML = `<div style="font-size:12.5px;color:var(--ink-muted);padding:6px 0">No Git worktrees detected.</div>`;
+  }
+  state.worktrees.forEach((wt) => {
     const row = document.createElement('div');
     row.className = 'data-row';
+    const canMerge = state.isGitRepo && wt.branch !== 'main' && wt.branch !== BRANCHES[0];
     row.innerHTML = `
       <div class="data-row-main">
         <div class="data-row-title">${STUDIO_SVGS.branch}<span style="font-family:var(--mono-font);font-size:12.5px">${escapeHtml(wt.branch)}</span></div>
-        <div class="data-row-sub">${escapeHtml(wt.role)} · ${escapeHtml(wt.status)} · ${wt.filesChanged} file(s) changed</div>
+        <div class="data-row-sub">${escapeHtml(wt.role)} · ${escapeHtml(wt.status)} · ${escapeHtml(wt.path || '')}</div>
       </div>
       <div class="data-row-actions">
         <button class="secondary-btn sm-btn" data-act="open" type="button">Thread</button>
-        ${wt.branch !== 'main' ? `<button class="secondary-btn sm-btn" data-act="merge" type="button">Merge</button>` : ''}
+        ${canMerge ? `<button class="secondary-btn sm-btn" data-act="merge" type="button">Merge</button>` : ''}
       </div>
     `;
     row.querySelector('[data-act="open"]').addEventListener('click', () => {
-      navigate('thread', wt.threadId || 'usage-dashboard');
+      navigate('thread', wt.threadId || state.activeThreadId || 'new-chat');
     });
     const mergeBtn = row.querySelector('[data-act="merge"]');
     if (mergeBtn) {
-      mergeBtn.addEventListener('click', () => {
-        state.checkpoints.unshift({
-          id: `chk-0${43 + state.checkpoints.length}`,
-          label: `Pre-merge ${wt.branch} (--no-ff)`,
-          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          files: wt.filesChanged,
-        });
-        state.worktrees[idx].status = 'Merged into main';
-        showToast(`Created safety checkpoint & merged ${wt.branch} cleanly.`);
-        renderProjectsView();
+      mergeBtn.addEventListener('click', async () => {
+        const res = await bridgeMergeWorktree(wt.branch);
+        if (res && res.ok) {
+          await syncDesktopEngineState();
+          showToast(`Created checkpoint ${res.checkpointId || ''} & merged ${wt.branch}.`);
+        } else {
+          showToast(res?.error || `Failed to merge ${wt.branch}.`);
+        }
       });
     }
     wtRoot.appendChild(row);
   });
 
-  // BM25 Symbol Search
   renderBm25Results();
 }
 
 function renderBm25Results() {
   const root = $('bm25Results');
   const q = state.bm25Query.trim();
-  const hits = q ? searchSymbolsBM25(state.files, q, 8) : state.files.map((f) => ({
-    path: f.path,
-    line: 1,
-    lineCount: f.content.split('\n').length,
-    score: null,
-    symbols: [],
-  }));
+  const hits = q
+    ? searchSymbolsBM25(state.files, q, 8)
+    : state.files.slice(0, 12).map((f) => ({
+        path: f.path,
+        line: 1,
+        lineCount: f.lines || (f.content ? f.content.split('\n').length : 0),
+        score: null,
+        symbols: [],
+      }));
 
   root.innerHTML = '';
   if (hits.length === 0) {
@@ -1103,18 +991,22 @@ function renderBm25Results() {
     const btn = document.createElement('button');
     btn.className = 'bm25-hit-row';
     btn.type = 'button';
+    const lineNum = hit.line || 1;
     btn.innerHTML = `
       <span class="tree-file-left">
         ${fileIconSvg(hit.path)}
-        <span style="font-family:var(--mono-font);font-size:12px">${escapeHtml(hit.path)}</span>
+        <span style="font-family:var(--mono-font);font-size:12px">${escapeHtml(hit.path)}<span style="color:var(--ink-muted)">:${lineNum}</span></span>
         ${hit.symbols.length ? `<span style="font-size:11.5px;color:var(--ink-muted)">${escapeHtml(hit.symbols.join(', '))}</span>` : ''}
       </span>
       <span class="bm25-score tabular-nums">${hit.score !== null ? `${hit.score.toFixed(1)}` : `${hit.lineCount}L`}</span>
     `;
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       state.drawerOpen = true;
       state.drawerTab = 'files';
       state.activeFileView = hit.path;
+      state.activeFileLine = lineNum;
+      state.editingFileInDrawer = false;
+      await ensureFileContentLoaded(hit.path);
       renderAll();
     });
     root.appendChild(btn);
@@ -1122,56 +1014,55 @@ function renderBm25Results() {
 }
 
 /* ===========================
-   PAGE 3: AUTOMATIONS & LAUNCH BOT
+   PAGE 3: AUTOMATIONS & REAL PIPELINES
    =========================== */
 function renderWorkflows() {
   const root = $('workflowsContainer');
   root.innerHTML = '';
 
-  const pendingCount = state.approvals.filter((a) => !a.done).length;
-  const botCard = document.createElement('div');
-  botCard.className = 'bot-approval-card';
-  botCard.innerHTML = `
-    <div class="bot-msg-bubble">
-      <div class="bot-mascot" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-          <circle cx="9" cy="12" r="2.2" fill="#FFFFFF" />
-          <circle cx="15" cy="12" r="2.2" fill="#FFFFFF" />
-        </svg>
-      </div>
+  const createCard = document.createElement('div');
+  createCard.className = 'section-card';
+  createCard.innerHTML = `
+    <div class="section-card-head" style="margin-bottom:10px">
       <div>
-        <div style="font-size:12px;color:var(--ink-muted)">Launch Bot · 7:48 am</div>
-        <div style="font-size:13.5px;color:var(--ink)">Scheduled for Thursday. ${
-          pendingCount === 0 ? 'All approvals complete.' : pendingCount === 1 ? 'One needs your OK.' : `${pendingCount} need your OK.`
-        }</div>
+        <h2 class="section-card-title">Create Sandboxed Automation Pipeline</h2>
+        <div class="section-card-meta">Commands persist in .castforge/workflows.json and execute under Workspace Trust &amp; shell confinement</div>
       </div>
+      <span style="font-size:12px;color:${state.workspaceTrusted ? 'var(--green)' : 'var(--amber)'};font-weight:600">${
+        state.workspaceTrusted ? '● Trusted' : '● Safe Mode (Paused)'
+      }</span>
     </div>
-    <div class="bot-ok-list">
-      <div class="bot-ok-title">Needs your OK</div>
-      ${state.approvals
-        .map(
-          (ap) => `
-          <div class="bot-ok-row">
-            <span>${escapeHtml(ap.title)}</span>
-            <button class="pill-action-btn${ap.done ? ' approved' : ''}" data-approve-id="${escapeHtml(ap.id)}" type="button">${
-            ap.done ? 'Approved' : escapeHtml(ap.action)
-          }</button>
-          </div>`
-        )
-        .join('')}
-    </div>
+    <form id="createWorkflowForm" class="form-row-3">
+      <input id="wfNameIn" class="field-input" type="text" placeholder="Pipeline name (e.g. Fast Lint)" aria-label="Pipeline name" />
+      <input id="wfCmdIn" class="field-input" type="text" placeholder="Shell command (e.g. npm run lint)" aria-label="Pipeline shell command" />
+      <button class="primary-btn" type="submit">Add Pipeline</button>
+    </form>
   `;
-  botCard.querySelectorAll('[data-approve-id]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const target = state.approvals.find((a) => a.id === btn.dataset.approveId);
-      if (target && !target.done) {
-        target.done = true;
-        showToast(`Approved "${target.title}".`);
-        renderWorkflows();
-      }
+  createCard.querySelector('#createWorkflowForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = createCard.querySelector('#wfNameIn').value.trim();
+    const cmd = createCard.querySelector('#wfCmdIn').value.trim();
+    const check = validateWorkflowDraft({ name, command: cmd });
+    if (!check.ok) {
+      showToast(check.error);
+      return;
+    }
+    state.workflows.unshift({
+      id: `wf-${Date.now()}`,
+      name,
+      schedule: 'On Demand',
+      enabled: true,
+      status: 'Idle',
+      command: cmd,
+      lastRun: 'Not run yet',
+      lastRunLog: '',
+      nodes: [{ id: 'n1', title: name, meta: cmd, state: 'idle' }],
     });
+    await bridgeSaveWorkflows(state.workflows);
+    renderWorkflows();
+    showToast(`Saved pipeline "${name}" to .castforge/workflows.json.`);
   });
-  root.appendChild(botCard);
+  root.appendChild(createCard);
 
   for (const wf of state.workflows) {
     const card = document.createElement('div');
@@ -1180,7 +1071,7 @@ function renderWorkflows() {
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
         <div>
           <div style="font-weight:600;font-size:14.5px">${escapeHtml(wf.name)}</div>
-          <div style="font-size:12.5px;color:var(--ink-muted)">${escapeHtml(wf.schedule)} · Status: ${escapeHtml(wf.status)}</div>
+          <div style="font-size:12.5px;color:var(--ink-muted)">${escapeHtml(wf.schedule)} · Status: ${escapeHtml(wf.status)} · Last run: ${escapeHtml(wf.lastRun || 'Not run yet')}</div>
         </div>
         <div style="display:flex;align-items:center;gap:10px">
           <button class="secondary-btn sm-btn" data-run-wf="${escapeHtml(wf.id)}" type="button">Run</button>
@@ -1190,14 +1081,14 @@ function renderWorkflows() {
         </div>
       </div>
       <div class="workflow-nodes">
-        ${wf.nodes
+        ${(wf.nodes || [])
           .map(
             (n) => `
             <div class="dag-node state-${escapeHtml(n.state || 'idle')}">
               <div class="dag-node-title">
                 <span>${escapeHtml(n.title)}</span>
-                <span style="font-size:11px;color:${n.state === 'passed' ? 'var(--green)' : n.state === 'running' ? 'var(--blue)' : 'var(--ink-muted)'}">${
-              n.state === 'passed' ? 'Passed' : n.state === 'running' ? 'Running' : 'Queued'
+                <span style="font-size:11px;color:${n.state === 'passed' ? 'var(--green)' : n.state === 'failed' ? 'var(--red)' : n.state === 'running' ? 'var(--blue)' : 'var(--ink-muted)'}">${
+              n.state === 'passed' ? 'Passed' : n.state === 'failed' ? 'Failed' : n.state === 'running' ? 'Running' : 'Idle'
             }</span>
               </div>
               <div class="dag-node-meta">${escapeHtml(n.meta)}</div>
@@ -1211,41 +1102,40 @@ function renderWorkflows() {
           : ''
       }
     `;
-    card.querySelector(`[data-toggle-wf="${wf.id}"]`).addEventListener('click', () => {
+    card.querySelector(`[data-toggle-wf="${wf.id}"]`).addEventListener('click', async () => {
       wf.enabled = !wf.enabled;
-      wf.status = wf.enabled ? 'Active' : 'Paused';
+      wf.status = wf.enabled ? 'Idle' : 'Paused';
+      await bridgeSaveWorkflows(state.workflows);
       renderWorkflows();
     });
-    card.querySelector(`[data-run-wf="${wf.id}"]`).addEventListener('click', () => runWorkflowAnimation(wf));
+    card.querySelector(`[data-run-wf="${wf.id}"]`).addEventListener('click', () => runWorkflowPipeline(wf));
     root.appendChild(card);
   }
 }
 
-function runWorkflowAnimation(wf) {
+async function runWorkflowPipeline(wf) {
   wf.status = 'Running...';
-  wf.nodes.forEach((n) => (n.state = 'idle'));
-  wf.nodes[0].state = 'running';
+  (wf.nodes || []).forEach((n) => (n.state = 'running'));
   renderWorkflows();
-
-  setTimeout(() => {
-    wf.nodes[0].state = 'passed';
-    if (wf.nodes[1]) wf.nodes[1].state = 'running';
+  const res = await bridgeRunWorkflow(wf.id);
+  if (res && res.blocked) {
+    wf.status = 'Blocked (Safe Mode)';
+    (wf.nodes || []).forEach((n) => (n.state = 'idle'));
+    wf.lastRunLog = res.error || 'Blocked by Workspace Trust Safe Mode.';
     renderWorkflows();
-  }, 180);
-
-  setTimeout(() => {
-    if (wf.nodes[1]) wf.nodes[1].state = 'passed';
-    if (wf.nodes[2]) wf.nodes[2].state = 'running';
+    showToast(wf.lastRunLog);
+    return;
+  }
+  if (res && res.workflow) {
+    Object.assign(wf, res.workflow);
     renderWorkflows();
-  }, 380);
-
-  setTimeout(() => {
-    wf.nodes.forEach((n) => (n.state = 'passed'));
-    wf.status = `Passed (${wf.nodes.length}/${wf.nodes.length} nodes · 0.6s)`;
-    wf.lastRunLog = `[${new Date().toLocaleTimeString()}] All ${wf.nodes.length} DAG stages completed on branch ${BRANCHES[state.branchIdx]} with 0 errors.`;
-    renderWorkflows();
-    showToast(`Completed "${wf.name}".`);
-  }, 600);
+    showToast(`${res.ok ? 'Passed' : 'Finished with errors'}: "${wf.name}".`);
+    return;
+  }
+  wf.status = 'Failed (backend unavailable)';
+  (wf.nodes || []).forEach((n) => (n.state = 'idle'));
+  renderWorkflows();
+  showToast(res?.error || 'Could not reach workflow runner endpoint.');
 }
 
 /* ===========================
@@ -1307,7 +1197,7 @@ function renderAppearanceTab(body) {
     `;
     btn.addEventListener('click', () => {
       state.appearance.theme = t.id;
-      applyAppearanceToDom();
+      applyAppearanceToDom(true);
       renderAll();
       showToast(`Applied ${t.label} theme.`);
     });
@@ -1335,7 +1225,7 @@ function renderAppearanceTab(body) {
     btn.innerHTML = `<span class="accent-dot" style="background:${ac.swatch}"></span><span>${escapeHtml(ac.label)}</span>`;
     btn.addEventListener('click', () => {
       state.appearance.accent = ac.id;
-      applyAppearanceToDom();
+      applyAppearanceToDom(true);
       renderCustomizeView();
       showToast(`Accent set to ${ac.label}.`);
     });
@@ -1369,7 +1259,7 @@ function renderAppearanceTab(body) {
     `;
     btn.addEventListener('click', () => {
       state.appearance.uiFont = f.id;
-      applyAppearanceToDom();
+      applyAppearanceToDom(true);
       renderCustomizeView();
       showToast(`UI font switched to ${f.label}.`);
     });
@@ -1386,7 +1276,7 @@ function renderAppearanceTab(body) {
     `;
     btn.addEventListener('click', () => {
       state.appearance.monoFont = f.id;
-      applyAppearanceToDom();
+      applyAppearanceToDom(true);
       renderCustomizeView();
       showToast(`Code font switched to ${f.label}.`);
     });
@@ -1425,7 +1315,7 @@ function renderAppearanceTab(body) {
     btn.innerHTML = `<span class="choice-card-title">${escapeHtml(m.label)} (${m.px})</span><span class="choice-card-sub">${escapeHtml(m.desc)}</span>`;
     btn.addEventListener('click', () => {
       state.appearance.measure = m.id;
-      applyAppearanceToDom();
+      applyAppearanceToDom(true);
       renderCustomizeView();
     });
     mGrid.appendChild(btn);
@@ -1442,7 +1332,7 @@ function renderAppearanceTab(body) {
     btn.innerHTML = `<span class="choice-card-title">${d.label}</span><span class="choice-card-sub">${d.sub}</span>`;
     btn.addEventListener('click', () => {
       state.appearance.density = d.id;
-      applyAppearanceToDom();
+      applyAppearanceToDom(true);
       renderCustomizeView();
     });
     dGrid.appendChild(btn);
@@ -1459,7 +1349,7 @@ function renderAppearanceTab(body) {
     btn.innerHTML = `<span class="choice-card-title">${w.label}</span><span class="choice-card-sub">${w.sub}</span>`;
     btn.addEventListener('click', () => {
       state.appearance.sidebarWidth = w.id;
-      applyAppearanceToDom();
+      applyAppearanceToDom(true);
       renderCustomizeView();
     });
     rwGrid.appendChild(btn);
@@ -1475,20 +1365,20 @@ function renderAppearanceTab(body) {
       <button id="btnResetAppearance" class="secondary-btn sm-btn" type="button">Reset Defaults</button>
     </div>
     <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:13px">
-      <span style="display:inline-flex;align-items:center;gap:6px">${cubeIconSvg('#9078EE', '#6E56CF', '#513BA8', 15)} Billing</span>
-      <span style="display:inline-flex;align-items:center;gap:6px">${cubeIconSvg('#43C982', '#2B8A57', '#1E6941', 15)} Onboarding</span>
+      <span style="display:inline-flex;align-items:center;gap:6px">${cubeIconSvg('#9078EE', '#6E56CF', '#513BA8', 15)} Workspace</span>
+      <span style="display:inline-flex;align-items:center;gap:6px">${cubeIconSvg('#43C982', '#2B8A57', '#1E6941', 15)} Pipelines</span>
       <span style="display:inline-flex;align-items:center;gap:6px">${fileIconSvg('src/main.rs')} main.rs</span>
-      <span style="display:inline-flex;align-items:center;gap:6px">${fileIconSvg('src/query.ts')} query.ts</span>
-      <span style="display:inline-flex;align-items:center;gap:6px">${fileIconSvg('src/dashboard.tsx')} dashboard.tsx</span>
+      <span style="display:inline-flex;align-items:center;gap:6px">${fileIconSvg('web-preview/server.mjs')} server.mjs</span>
+      <span style="display:inline-flex;align-items:center;gap:6px">${fileIconSvg('web-preview/app.js')} app.js</span>
       <span class="file-change-stats"><span class="stat-add">+27</span><span class="stat-rem">-2</span></span>
     </div>
     <div style="font-size:13.5px;color:var(--ink-secondary);line-height:1.55">
-      Edited <code class="cf-inline-code">src/usage/dashboard.tsx</code> using <strong>${escapeHtml(UI_FONT_PRESETS[a.uiFont].label)}</strong> + <strong>${escapeHtml(MONO_FONT_PRESETS[a.monoFont].label)}</strong> at <strong>${escapeHtml(LAYOUT_WIDTH_PRESETS[a.measure].px)}</strong> measure.
+      Edited <code class="cf-inline-code">web-preview/server.mjs</code> using <strong>${escapeHtml(UI_FONT_PRESETS[a.uiFont].label)}</strong> + <strong>${escapeHtml(MONO_FONT_PRESETS[a.monoFont].label)}</strong> at <strong>${escapeHtml(LAYOUT_WIDTH_PRESETS[a.measure].px)}</strong> measure.
     </div>
   `;
   spec.querySelector('#btnResetAppearance').addEventListener('click', () => {
     state.appearance = { ...DEFAULT_APPEARANCE };
-    applyAppearanceToDom();
+    applyAppearanceToDom(true);
     renderAll();
     showToast('Restored Swiss Light defaults.');
   });
@@ -1644,23 +1534,40 @@ function renderMcpTab(body) {
         <div class="data-row-title">
           <span style="color:var(--teal)">${STUDIO_SVGS.plug}</span>
           <span>${escapeHtml(srv.name)}</span>
-          <span style="font-size:11.5px;color:var(--ink-muted);font-weight:400">${escapeHtml(srv.transport)} · ${srv.tools} tools</span>
+          <span style="font-size:11.5px;color:var(--ink-muted);font-weight:400">${escapeHtml(srv.transport)} · ${srv.tools || 0} tools${srv.lastStatus ? ` · ${escapeHtml(srv.lastStatus)}` : ''}</span>
         </div>
         <div class="data-row-sub" style="font-family:var(--mono-font)">${escapeHtml(srv.command)}</div>
       </div>
-      <button class="toggle-switch${srv.enabled ? ' on' : ''}" type="button" role="switch" aria-checked="${srv.enabled}" aria-label="Toggle ${escapeHtml(srv.name)}">
-        <span class="toggle-knob"></span>
-      </button>
+      <div class="data-row-actions">
+        <button class="secondary-btn sm-btn" data-probe="${escapeHtml(srv.id)}" type="button">Probe</button>
+        <button class="toggle-switch${srv.enabled ? ' on' : ''}" data-toggle="${escapeHtml(srv.id)}" type="button" role="switch" aria-checked="${srv.enabled}" aria-label="Toggle ${escapeHtml(srv.name)}">
+          <span class="toggle-knob"></span>
+        </button>
+      </div>
     `;
-    row.querySelector('button').addEventListener('click', () => {
-      srv.enabled = !srv.enabled;
+    row.querySelector('[data-probe]').addEventListener('click', async () => {
+      showToast(`Probing MCP server "${srv.name}"...`);
+      const res = await bridgeProbeMcp(srv.id);
+      if (res && Array.isArray(res.servers)) {
+        state.mcpServers = res.servers;
+      }
       renderCustomizeView();
-      showToast(`${srv.name} ${srv.enabled ? 'enabled' : 'disabled'}.`);
+      if (res && res.ok) {
+        showToast(`${srv.name}: ${res.status} (${res.durationMs || 0}ms).`);
+      } else {
+        showToast(res?.error || `Failed to probe MCP server "${srv.name}".`);
+      }
+    });
+    row.querySelector('[data-toggle]').addEventListener('click', async () => {
+      srv.enabled = !srv.enabled;
+      await bridgeSaveMcp(state.mcpServers);
+      renderCustomizeView();
+      showToast(`${srv.name} ${srv.enabled ? 'enabled' : 'disabled'} (saved to .castforge/mcp.json).`);
     });
     rows.appendChild(row);
   });
 
-  mcpCard.querySelector('#addMcpForm').addEventListener('submit', (e) => {
+  mcpCard.querySelector('#addMcpForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const name = mcpCard.querySelector('#mcpNameIn').value.trim();
     const command = mcpCard.querySelector('#mcpCmdIn').value.trim();
@@ -1673,11 +1580,13 @@ function renderMcpTab(body) {
       name,
       transport: command.startsWith('http') ? 'sse' : 'stdio',
       command,
-      tools: 5,
+      tools: 0,
       enabled: true,
+      lastStatus: 'Not probed',
     });
+    await bridgeSaveMcp(state.mcpServers);
     renderCustomizeView();
-    showToast(`Added MCP server "${name}".`);
+    showToast(`Saved MCP server "${name}" to .castforge/mcp.json.`);
   });
   body.appendChild(mcpCard);
 
@@ -1688,7 +1597,7 @@ function renderMcpTab(body) {
     <div class="section-card-head">
       <div>
         <h2 class="section-card-title">Agent Skills &amp; Guardrails</h2>
-        <div class="section-card-meta">Reusable workflow directives loaded into every thread</div>
+        <div class="section-card-meta">Persisted in .castforge/settings.json and injected into agent system prompts</div>
       </div>
     </div>
     <div id="skillsRows" class="stack-md"></div>
@@ -1706,9 +1615,11 @@ function renderMcpTab(body) {
         <span class="toggle-knob"></span>
       </button>
     `;
-    row.querySelector('button').addEventListener('click', () => {
+    row.querySelector('button').addEventListener('click', async () => {
       sk.enabled = !sk.enabled;
+      await bridgeSaveSettings({ skills: state.skills });
       renderCustomizeView();
+      showToast(`Saved skill "${sk.name}" (${sk.enabled ? 'enabled' : 'disabled'}).`);
     });
     sRows.appendChild(row);
   });
@@ -1768,29 +1679,6 @@ function renderBenchmarksTab(body) {
   });
   body.appendChild(card);
 }
-
-const PRELAUNCH_20_CHECKS = [
-  { index: 1, category: 'State & Persistence', title: 'Crash-safe atomic temp-file + rename persistence', evidence: 'Verified sibling .tmp write + atomic fs::rename leaves zero partial files.' },
-  { index: 2, category: 'State & Persistence', title: 'Checkpoint & original buffer rollback preservation', evidence: 'WorkspaceFile original_content baseline & git checkpoint restore verified.' },
-  { index: 3, category: 'State & Persistence', title: 'Queued follow-up paused on cancel/error (no unintended execution)', evidence: 'Cancelled turn transitions queued message to PausedOnCancelOrError.' },
-  { index: 4, category: 'State & Persistence', title: 'Multi-workspace state & event isolation', evidence: 'Cross-workspace background event rejected by canonical path key.' },
-  { index: 5, category: 'State & Persistence', title: 'Turn-boundary context compaction preserves tool-call pairs', evidence: 'compact_conversation_turns truncates observations without splitting tool pairs.' },
-  { index: 6, category: 'Cancellation & Concurrency', title: 'Stop/Cancel propagates to child processes & subagents', evidence: 'Shared AtomicBool cancellation token + kill_on_drop(true) terminates child trees.' },
-  { index: 7, category: 'Cancellation & Concurrency', title: 'Hung MCP server times out cleanly without freezing UI', evidence: 'Dedicated worker thread enforces 15s recv_timeout and 256 KB line cap.' },
-  { index: 8, category: 'Cancellation & Concurrency', title: 'Subagent recursion depth & token budget cap', evidence: 'MAX_SUBAGENT_DEPTH = 1 strips spawn_subagent from child tool specs.' },
-  { index: 9, category: 'Cancellation & Concurrency', title: 'Monotonic turn-ID gate drops late events from cancelled turns', evidence: 'Event with stale run_id is deterministically ignored by poll_background_events.' },
-  { index: 10, category: 'Sandbox & Permissions', title: 'Zero pre-trust execution of repo hooks, .mcp.json, or workflows', evidence: 'New repositories default to untrusted in user-local registry outside the repo.' },
-  { index: 11, category: 'Sandbox & Permissions', title: 'Path confinement blocks traversal, .git/hooks, .mcp.json, and .env writes', evidence: 'Canonical ancestor check + protected path filter rejected all escape vectors.' },
-  { index: 12, category: 'Sandbox & Permissions', title: 'Pre-allowlist AST/token guard blocks destructive wipes & flag injections', evidence: 'Hard-denied rm -rf ~/, $UNSET_VAR/, find -exec, and out-of-workspace >| redirects.' },
-  { index: 13, category: 'Sandbox & Permissions', title: 'Untrusted tool output framing & automatic secret redaction', evidence: 'Injected directives flagged with SAFETY NOTICE and bearer keys redacted.' },
-  { index: 14, category: 'Cost & Quota', title: 'Identical tool-error circuit breaker halts loop at 3 failures', evidence: 'ToolLoopGuard trips deterministically on 3rd consecutive identical tool error.' },
-  { index: 15, category: 'Cost & Quota', title: 'Per-mission USD & token ceiling stops runaway spend + tracks cache hit %', evidence: 'Budget guard halts at configured cap with live prompt-cache hit telemetry.' },
-  { index: 16, category: 'Quality & Verification', title: 'Honest verification gate & provider output-corruption detector', evidence: 'Compiler error gate prepends Verification Incomplete warning; UTF-8 corruption detector active.' },
-  { index: 17, category: 'Quality & Verification', title: 'Atomic write failure leaves existing workspace files intact', evidence: 'Existing source file byte-for-byte identical after rejected/aborted write.' },
-  { index: 18, category: 'Quality & Verification', title: 'Worktree & subagent file-ownership scope enforcement', evidence: 'check_ownership_allowed rejects edit_file/write_file outside task.owned_files.' },
-  { index: 19, category: 'Quality & Verification', title: 'Large tool output ring-buffer truncation protects UI & context', evidence: '20,000-char output bounded to 4,000 chars with explicit truncation marker.' },
-  { index: 20, category: 'Quality & Verification', title: 'Redacted support diagnostic bundle strips all credentials', evidence: 'Export pipeline scrubs bearer tokens and secret env vars before writing JSON.' },
-];
 
 const SAFETY_DOMAINS = [
   'All (100)',
@@ -1873,14 +1761,14 @@ function renderSafetyTab(body) {
   if (!state.safetyDomain) state.safetyDomain = 'All (100)';
   if (typeof state.safetyQuery !== 'string') state.safetyQuery = '';
 
-  // 1. Workspace Trust & Mission Spend Cap
+  const tel = state.telemetry || {};
   const topCard = document.createElement('div');
   topCard.className = 'section-card';
   topCard.innerHTML = `
     <div class="section-card-head">
       <div>
         <h2 class="section-card-title">Workspace Trust &amp; Mission Spend Ceiling</h2>
-        <div class="section-card-meta">Out-of-repo trust registry gates repo-defined MCP servers, shell hooks, and workflows until explicitly trusted</div>
+        <div class="section-card-meta">Enforced server-side before executing workflows, external MCP servers, or agent turns</div>
       </div>
       <span style="font-size:12px;font-weight:600;color:${state.workspaceTrusted ? 'var(--green)' : 'var(--amber)'}">${state.workspaceTrusted ? '● Trusted Workspace' : '● Safe Mode (Untrusted)'}</span>
     </div>
@@ -1897,68 +1785,88 @@ function renderSafetyTab(body) {
       <button id="btnToggleTrust" class="secondary-btn sm-btn" type="button">${state.workspaceTrusted ? 'Revoke Trust (Safe Mode)' : 'Trust This Folder'}</button>
     </div>
     <div style="margin-top:10px;font-size:12px;font-family:var(--mono-font);color:var(--ink-muted)">
-      Session Spend: $0.0142 · Input: 28,400 (23,288 cached, 82.0% cache hit) · Output: 1,920 · Circuit Breaker: Armed (3-strike)
+      Recorded Spend: $${Number(tel.totalCostUsd || 0).toFixed(4)} · Runs: ${tel.totalRuns || 0} (${tel.completedRuns || 0} ok, ${tel.failedRuns || 0} failed) · Tokens: ${tel.totalInputTokens || 0} in / ${tel.totalOutputTokens || 0} out · Tool Calls: ${tel.toolCalls || 0}
     </div>
   `;
   topCard.querySelectorAll('[data-cap]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       state.missionBudgetUsd = parseFloat(btn.dataset.cap);
+      await bridgeSaveSettings({ missionBudgetUsd: state.missionBudgetUsd });
       renderCustomizeView();
-      showToast(`Mission spend ceiling set to $${state.missionBudgetUsd.toFixed(2)}.`);
+      showToast(`Mission spend ceiling saved ($${state.missionBudgetUsd.toFixed(2)}).`);
     });
   });
-  topCard.querySelector('#btnToggleTrust').addEventListener('click', () => {
-    state.workspaceTrusted = !state.workspaceTrusted;
+  topCard.querySelector('#btnToggleTrust').addEventListener('click', async () => {
+    const nextTrust = !state.workspaceTrusted;
+    const res = await bridgeSetTrust(nextTrust);
+    state.workspaceTrusted = typeof res?.trusted === 'boolean' ? res.trusted : nextTrust;
     renderCustomizeView();
     showToast(
       state.workspaceTrusted
-        ? 'Workspace trusted. Repo MCP connectors and hooks enabled.'
-        : 'Returned to Safe Mode (repo MCP and shell hooks paused).'
+        ? 'Workspace trusted (saved to .castforge/trust.json).'
+        : 'Returned to Safe Mode (repo workflows and external MCP servers blocked).'
     );
   });
   body.appendChild(topCard);
 
-  // 2. 20-Item Pre-Launch Reliability Verification Suite & Redacted Support Bundle
+  // 2. Live Pre-Launch Reliability Verification Suite & Redacted Support Bundle
   const suiteCard = document.createElement('div');
   suiteCard.className = 'section-card';
-  const suiteRan = state.prelaunchSuiteRan !== false;
+  const liveSuite = state.reliabilityResult;
+  const rowsToShow = liveSuite && Array.isArray(liveSuite.checks) ? liveSuite.checks : [];
   suiteCard.innerHTML = `
     <div class="section-card-head">
       <div>
-        <h2 class="section-card-title">Pre-Launch Reliability Verification Suite (20/20 Checks)</h2>
-        <div class="section-card-meta">Programmatic stress verification across State &amp; Persistence, Cancellation &amp; Concurrency, Sandbox, Cost, and Quality</div>
+        <h2 class="section-card-title">Live Reliability Verification Suite</h2>
+        <div class="section-card-meta">Executes real server-side checks for path confinement, secret protection, shell policy, network safety, checkpoints, and indexing</div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button id="btnRunPrelaunch20" class="primary-btn sm-btn" type="button">Run 20-Item Reliability Suite</button>
+        <button id="btnRunPrelaunch20" class="primary-btn sm-btn" type="button">Run Reliability Suite</button>
         <button id="btnExportRedactedBundle" class="secondary-btn sm-btn" type="button">Export Redacted Support Bundle</button>
       </div>
     </div>
-    <div style="font-size:12.5px;font-weight:600;color:var(--green);margin-bottom:8px">
-      Score: 20/20 Passed (0 Failed) ${suiteRan ? '· Verified live' : ''}
+    <div style="font-size:12.5px;font-weight:600;color:${liveSuite ? (liveSuite.passed === liveSuite.total ? 'var(--green)' : 'var(--red)') : 'var(--ink-muted)'};margin-bottom:8px">
+      ${
+        liveSuite
+          ? `Live Backend Result: ${liveSuite.passed}/${liveSuite.total} Passed (${liveSuite.durationMs}ms)`
+          : 'Not yet run in this session. Click "Run Reliability Suite" to execute live backend verification.'
+      }
     </div>
     <div class="stack-md">
-      ${PRELAUNCH_20_CHECKS.map(
-        (item) => `
+      ${rowsToShow
+        .map(
+          (item, i) => `
         <div class="data-row" style="padding:7px 10px">
           <div class="data-row-main">
             <div class="data-row-title" style="font-size:12.5px">
-              <span style="font-family:var(--mono-font);color:var(--green);font-weight:600">#${String(item.index).padStart(2, '0')} [PASS]</span>
+              <span style="font-family:var(--mono-font);color:${item.passed === false ? 'var(--red)' : 'var(--green)'};font-weight:600">#${String(item.index || item.id || i + 1).padStart(2, '0')} [${item.passed === false ? 'FAIL' : 'PASS'}]</span>
               <span style="color:var(--ink-muted)">[${escapeHtml(item.category)}]</span>
               <span>${escapeHtml(item.title)}</span>
             </div>
             <div class="data-row-sub">${escapeHtml(item.evidence)}</div>
           </div>
         </div>`
-      ).join('')}
+        )
+        .join('')}
     </div>
   `;
-  suiteCard.querySelector('#btnRunPrelaunch20').addEventListener('click', () => {
-    state.prelaunchSuiteRan = true;
-    renderCustomizeView();
-    showToast('Pre-Launch Reliability Suite: 20/20 checks passed.');
+  suiteCard.querySelector('#btnRunPrelaunch20').addEventListener('click', async () => {
+    const res = await bridgeRunReliabilitySuite();
+    if (res && Array.isArray(res.checks)) {
+      state.reliabilityResult = res;
+      renderCustomizeView();
+      showToast(`Live Reliability Suite: ${res.passed}/${res.total} checks passed (${res.durationMs}ms).`);
+    } else {
+      showToast('Could not reach reliability suite backend.');
+    }
   });
-  suiteCard.querySelector('#btnExportRedactedBundle').addEventListener('click', () => {
-    showToast('Exported redacted diagnostic bundle to .castforge/support-diagnostic-redacted.json (0 secrets).');
+  suiteCard.querySelector('#btnExportRedactedBundle').addEventListener('click', async () => {
+    const res = await bridgeExportDiagnosticBundle();
+    if (res && res.ok) {
+      showToast(`Exported redacted diagnostic bundle to ${res.path || '.castforge/support-diagnostic-redacted.json'}.`);
+    } else {
+      showToast('Could not export diagnostic bundle.');
+    }
   });
   body.appendChild(suiteCard);
 
@@ -1980,7 +1888,7 @@ function renderSafetyTab(body) {
     <div class="section-card-head">
       <div>
         <h2 class="section-card-title">Active Reliability &amp; Safety Guardrails (100 Rules)</h2>
-        <div class="section-card-meta">Compiled into src/engine/reliability_guard.rs across 10 engineering domains (${filtered.length} shown)</div>
+        <div class="section-card-meta">Reference guardrail catalog (src/engine/reliability_guard.rs); live Studio backend runs the 10 verified runtime checks above (${filtered.length} shown)</div>
       </div>
       <input id="safetyFilterInput" class="field-input" style="width:240px" type="text" placeholder="Filter 100 rules (e.g. CF-001, rm, MCP)..." value="${escapeHtml(state.safetyQuery)}" />
     </div>
@@ -2090,9 +1998,11 @@ function renderDrawer() {
         </div>
       `;
       bar.querySelectorAll('[data-bulk]').forEach((btn) => {
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', async () => {
           state.files = applyFileHunksDecision(state.files, activeFile.path, btn.dataset.bulk);
-          showToast(`${btn.dataset.bulk === 'accepted' ? 'Accepted' : 'Rejected'} all hunks in ${activeFile.path.split('/').pop()}.`);
+          const updated = state.files.find((f) => f.path === activeFile.path);
+          if (updated) await bridgeFileSave(updated.path, updated.content);
+          showToast(`${btn.dataset.bulk === 'accepted' ? 'Accepted' : 'Rejected'} all hunks in ${activeFile.path.split('/').pop()} and saved to disk.`);
           renderThread();
           renderDrawer();
         });
@@ -2113,9 +2023,11 @@ function renderDrawer() {
         acc.className = 'btn-accept';
         acc.type = 'button';
         acc.textContent = 'Accept';
-        acc.addEventListener('click', () => {
+        acc.addEventListener('click', async () => {
           state.files = applyHunkDecision(state.files, activeFile.path, hunk.id, 'accepted');
-          showToast(`Accepted hunk in ${activeFile.path.split('/').pop()}.`);
+          const updated = state.files.find((f) => f.path === activeFile.path);
+          if (updated) await bridgeFileSave(updated.path, updated.content);
+          showToast(`Accepted hunk in ${activeFile.path.split('/').pop()} and saved.`);
           renderThread();
           renderDrawer();
         });
@@ -2123,9 +2035,11 @@ function renderDrawer() {
         rej.className = 'btn-reject';
         rej.type = 'button';
         rej.textContent = 'Reject';
-        rej.addEventListener('click', () => {
+        rej.addEventListener('click', async () => {
           state.files = applyHunkDecision(state.files, activeFile.path, hunk.id, 'rejected');
-          showToast(`Rejected hunk in ${activeFile.path.split('/').pop()}.`);
+          const updated = state.files.find((f) => f.path === activeFile.path);
+          if (updated) await bridgeFileSave(updated.path, updated.content);
+          showToast(`Rejected hunk in ${activeFile.path.split('/').pop()} and saved.`);
           renderThread();
           renderDrawer();
         });
@@ -2182,6 +2096,26 @@ function renderDrawer() {
     });
     body.appendChild(filter);
 
+    const createRow = document.createElement('form');
+    createRow.style.cssText = 'display:flex;gap:6px;margin:6px 0 8px';
+    createRow.innerHTML = `<input class="field-input" style="flex:1;padding:5px 8px;font-size:12px" type="text" placeholder="New file path (e.g. notes/plan.md)" aria-label="New file path" /><button class="secondary-btn sm-btn" type="submit">+ File</button>`;
+    createRow.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const rel = createRow.querySelector('input').value.trim();
+      if (!rel) return;
+      const res = await bridgeFileSave(rel, '');
+      if (res && res.ok) {
+        await syncDesktopEngineState();
+        state.activeFileView = res.path;
+        state.editingFileInDrawer = true;
+        renderDrawer();
+        showToast(`Created ${res.path}.`);
+      } else {
+        showToast(res?.error || `Could not create ${rel}.`);
+      }
+    });
+    body.appendChild(createRow);
+
     const changedSet = new Set(state.files.filter((f) => f.hunks.some((h) => h.status === 'pending')).map((f) => f.path));
     const tree = buildWorkspaceTree(state.files.map((f) => f.path), changedSet, state.fileTreeFilter);
 
@@ -2195,9 +2129,10 @@ function renderDrawer() {
         btn.className = `tree-file-btn${state.activeFileView === p ? ' active' : ''}`;
         btn.type = 'button';
         btn.innerHTML = `<span class="tree-file-left">${fileIconSvg(p)}<span>${escapeHtml(p)}</span></span><span style="color:var(--green)">M</span>`;
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', async () => {
           state.activeFileView = p;
           state.editingFileInDrawer = false;
+          await ensureFileContentLoaded(p);
           renderDrawer();
         });
         body.appendChild(btn);
@@ -2209,6 +2144,8 @@ function renderDrawer() {
     expLbl.textContent = `Workspace Explorer (${state.files.length} files)`;
     body.appendChild(expLbl);
 
+    const treeScroll = document.createElement('div');
+    treeScroll.className = 'file-tree-scroll';
     for (const folder of tree.folders) {
       const det = document.createElement('details');
       det.open = true;
@@ -2220,53 +2157,265 @@ function renderDrawer() {
         b.className = `tree-file-btn${state.activeFileView === item.fullPath ? ' active' : ''}`;
         b.type = 'button';
         b.innerHTML = `<span class="tree-file-left">${fileIconSvg(item.fullPath)}<span>${escapeHtml(item.display)}</span></span>`;
-        b.addEventListener('click', () => {
+        b.addEventListener('click', async () => {
           state.activeFileView = item.fullPath;
+          state.activeFileLine = null;
           state.editingFileInDrawer = false;
+          await ensureFileContentLoaded(item.fullPath);
           renderDrawer();
         });
         ch.appendChild(b);
       }
       det.appendChild(ch);
-      body.appendChild(det);
+      treeScroll.appendChild(det);
     }
+    body.appendChild(treeScroll);
 
     const selectedFile = state.files.find((f) => f.path === state.activeFileView);
     if (selectedFile) {
+      if (selectedFile.lazy) {
+        ensureFileContentLoaded(selectedFile.path).then(() => renderDrawer());
+      }
+      const rawContent = selectedFile.lazy ? 'Loading file from disk...' : (selectedFile.content || '');
+      const contentLines = rawContent.split('\n');
+      const searchQ = (state.inFileSearchQuery || '').trim().toLowerCase();
+      const matchingLines = new Set();
+      if (searchQ) {
+        contentLines.forEach((lnText, idx) => {
+          if (lnText.toLowerCase().includes(searchQ)) matchingLines.add(idx + 1);
+        });
+      }
+
+      const saveSelectedFileNow = async (nextContent, expectedSha256 = selectedFile.sha256 || null) => {
+        const res = await bridgeFileSave(selectedFile.path, nextContent, expectedSha256);
+        if (res && res.ok) {
+          selectedFile.content = nextContent;
+          selectedFile.lines = nextContent.split('\n').length;
+          selectedFile.sha256 = res.sha256 || selectedFile.sha256;
+          state.fileConflict = null;
+          state.editingFileInDrawer = false;
+          await refreshGitDiffsIntoState();
+          showToast(`Saved ${selectedFile.path}.`);
+          renderDrawer();
+          return true;
+        }
+        if (res && res.status === 409) {
+          state.fileConflict = {
+            path: selectedFile.path,
+            localContent: nextContent,
+            message: res.error || `Disk conflict detected in ${selectedFile.path}.`,
+          };
+          state.editingFileInDrawer = true;
+          showToast(`Conflict detected on ${selectedFile.path}. Choose Reload or Force Overwrite.`);
+          renderDrawer();
+          return false;
+        }
+        showToast(res?.error || `Failed to save ${selectedFile.path}.`);
+        return false;
+      };
+
       const viewer = document.createElement('div');
       viewer.className = 'code-viewer-box';
       const bar = document.createElement('div');
       bar.className = 'code-viewer-bar';
-      bar.innerHTML = `<span style="display:inline-flex;align-items:center;gap:7px">${fileIconSvg(selectedFile.path)}<span>${escapeHtml(selectedFile.path)}</span></span>`;
+      const lineBadge = state.activeFileLine ? ` · L${state.activeFileLine}` : '';
+      bar.innerHTML = `<span style="display:inline-flex;align-items:center;gap:7px">${fileIconSvg(selectedFile.path)}<span>${escapeHtml(selectedFile.path)}</span><span style="font-size:11px;color:var(--ink-muted)">(${contentLines.length}L${lineBadge})</span></span>`;
+      const actions = document.createElement('div');
+      actions.style.cssText = 'display:flex;align-items:center;gap:4px;flex-wrap:wrap';
+
+      const findIn = document.createElement('input');
+      findIn.className = 'code-find-input';
+      findIn.type = 'text';
+      findIn.placeholder = 'Find in file...';
+      findIn.setAttribute('aria-label', 'Find in file');
+      findIn.value = state.inFileSearchQuery || '';
+      findIn.addEventListener('input', (e) => {
+        state.inFileSearchQuery = e.target.value;
+        renderDrawer();
+        const nextInput = $('drawerBody')?.querySelector('.code-find-input');
+        if (nextInput) {
+          nextInput.focus();
+          nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
+        }
+      });
+      actions.appendChild(findIn);
+
+      if (searchQ) {
+        const matchPill = document.createElement('span');
+        matchPill.style.cssText = 'font-size:11px;color:var(--teal);padding:0 4px';
+        matchPill.textContent = `${matchingLines.size} match`;
+        actions.appendChild(matchPill);
+      }
+
       const editBtn = document.createElement('button');
       editBtn.className = 'code-copy-btn';
       editBtn.type = 'button';
+      editBtn.title = state.editingFileInDrawer ? 'Save file (Ctrl/Cmd+S)' : 'Edit file';
       editBtn.textContent = state.editingFileInDrawer ? 'Save' : 'Edit';
       editBtn.addEventListener('click', async () => {
         if (state.editingFileInDrawer) {
           const ta = viewer.querySelector('textarea');
-          if (ta) selectedFile.content = ta.value;
-          state.editingFileInDrawer = false;
-          await bridgeFileSave(selectedFile.path, selectedFile.content);
-          showToast(`Saved ${selectedFile.path}.`);
+          const nextContent = ta ? ta.value : selectedFile.content;
+          await saveSelectedFileNow(nextContent, selectedFile.sha256 || null);
         } else {
+          await ensureFileContentLoaded(selectedFile.path);
           state.editingFileInDrawer = true;
+          renderDrawer();
         }
+      });
+      actions.appendChild(editBtn);
+
+      const renBtn = document.createElement('button');
+      renBtn.className = 'code-copy-btn';
+      renBtn.type = 'button';
+      renBtn.textContent = 'Rename';
+      renBtn.addEventListener('click', () => {
+        state.renamingFileInDrawer = !state.renamingFileInDrawer;
         renderDrawer();
       });
-      bar.appendChild(editBtn);
+      actions.appendChild(renBtn);
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'code-copy-btn';
+      delBtn.type = 'button';
+      delBtn.textContent = 'Delete';
+      delBtn.addEventListener('click', async () => {
+        const res = await bridgeFileDelete(selectedFile.path);
+        if (res && res.ok) {
+          state.editingFileInDrawer = false;
+          state.renamingFileInDrawer = false;
+          state.fileConflict = null;
+          await syncDesktopEngineState();
+          showToast(res.message || `Deleted ${selectedFile.path}.`);
+        } else {
+          showToast(res?.error || `Could not delete ${selectedFile.path}.`);
+        }
+      });
+      actions.appendChild(delBtn);
+      bar.appendChild(actions);
       viewer.appendChild(bar);
 
+      if (state.renamingFileInDrawer) {
+        const renForm = document.createElement('form');
+        renForm.className = 'code-inline-bar';
+        renForm.innerHTML = `
+          <span style="color:var(--ink-muted)">Rename to:</span>
+          <input id="renameFileInput" class="field-input" style="flex:1;height:26px;font-size:12px;font-family:var(--mono-font)" type="text" value="${escapeHtml(selectedFile.path)}" aria-label="Rename target path" />
+          <button class="primary-btn sm-btn" type="submit">Confirm Rename</button>
+          <button class="secondary-btn sm-btn" data-cancel-ren="1" type="button">Cancel</button>
+        `;
+        renForm.querySelector('[data-cancel-ren]').addEventListener('click', () => {
+          state.renamingFileInDrawer = false;
+          renderDrawer();
+        });
+        renForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const targetPath = renForm.querySelector('#renameFileInput').value.trim();
+          if (!targetPath || targetPath === selectedFile.path) {
+            state.renamingFileInDrawer = false;
+            renderDrawer();
+            return;
+          }
+          const res = await bridgeFileRename(selectedFile.path, targetPath);
+          if (res && res.ok) {
+            state.renamingFileInDrawer = false;
+            state.activeFileView = res.to || targetPath;
+            await syncDesktopEngineState();
+            showToast(res.message || `Renamed to ${state.activeFileView}.`);
+          } else {
+            showToast(res?.error || `Could not rename ${selectedFile.path}.`);
+          }
+        });
+        viewer.appendChild(renForm);
+      }
+
+      if (state.fileConflict && state.fileConflict.path === selectedFile.path) {
+        const conflictBar = document.createElement('div');
+        conflictBar.className = 'conflict-banner';
+        conflictBar.innerHTML = `
+          <span><strong>409 Disk Conflict:</strong> ${escapeHtml(state.fileConflict.message)}</span>
+          <div style="display:flex;gap:6px">
+            <button class="secondary-btn sm-btn" data-conf-act="reload" type="button">Reload from Disk</button>
+            <button class="btn-reject" data-conf-act="overwrite" type="button">Force Overwrite Disk</button>
+          </div>
+        `;
+        conflictBar.querySelector('[data-conf-act="reload"]').addEventListener('click', async () => {
+          await ensureFileContentLoaded(selectedFile.path, true);
+          state.fileConflict = null;
+          state.editingFileInDrawer = false;
+          renderDrawer();
+          showToast(`Reloaded latest disk version of ${selectedFile.path}.`);
+        });
+        conflictBar.querySelector('[data-conf-act="overwrite"]').addEventListener('click', async () => {
+          const localDraft = state.fileConflict.localContent;
+          await saveSelectedFileNow(localDraft, null);
+        });
+        viewer.appendChild(conflictBar);
+      }
+
       if (state.editingFileInDrawer) {
+        const draftValue =
+          state.fileConflict && state.fileConflict.path === selectedFile.path
+            ? state.fileConflict.localContent
+            : selectedFile.content;
+        const wrap = document.createElement('div');
+        wrap.className = 'code-editor-wrap';
+        const gutter = document.createElement('pre');
+        gutter.className = 'line-gutter';
+        const updateGutter = (text) => {
+          const count = Math.max(1, String(text || '').split('\n').length);
+          gutter.textContent = Array.from({ length: count }, (_, i) => i + 1).join('\n');
+        };
+        updateGutter(draftValue);
+
         const ta = document.createElement('textarea');
-        ta.style.cssText = 'width:100%;height:220px;border:none;padding:10px;font-family:var(--mono-font);font-size:12px;background:var(--canvas-bg);color:var(--ink);outline:none;resize:vertical';
-        ta.value = selectedFile.content;
-        viewer.appendChild(ta);
+        ta.className = 'code-editor-textarea';
+        ta.setAttribute('aria-label', `Code editor for ${selectedFile.path}`);
+        ta.value = draftValue;
+        ta.addEventListener('scroll', () => {
+          gutter.scrollTop = ta.scrollTop;
+        });
+        ta.addEventListener('input', () => {
+          updateGutter(ta.value);
+        });
+        ta.addEventListener('keydown', async (e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+            e.preventDefault();
+            await saveSelectedFileNow(ta.value, selectedFile.sha256 || null);
+          } else if (e.key === 'Tab') {
+            e.preventDefault();
+            const start = ta.selectionStart;
+            const end = ta.selectionEnd;
+            ta.value = `${ta.value.slice(0, start)}  ${ta.value.slice(end)}`;
+            ta.selectionStart = ta.selectionEnd = start + 2;
+            updateGutter(ta.value);
+          }
+        });
+        wrap.appendChild(gutter);
+        wrap.appendChild(ta);
+        viewer.appendChild(wrap);
       } else {
-        const pre = document.createElement('pre');
-        pre.className = 'code-block-pre';
-        pre.textContent = selectedFile.content;
-        viewer.appendChild(pre);
+        const linesBox = document.createElement('div');
+        linesBox.className = 'code-lines-view';
+        contentLines.forEach((lineText, idx) => {
+          const ln = idx + 1;
+          const row = document.createElement('div');
+          const isTarget = state.activeFileLine === ln;
+          const isMatch = matchingLines.has(ln);
+          row.className = `code-line-row${isTarget ? ' line-target' : ''}${isMatch ? ' line-match' : ''}`;
+          row.dataset.line = String(ln);
+          row.innerHTML = `<span class="code-ln">${ln}</span><span class="code-lc">${escapeHtml(lineText)}</span>`;
+          linesBox.appendChild(row);
+        });
+        viewer.appendChild(linesBox);
+        setTimeout(() => {
+          const targetEl =
+            linesBox.querySelector('.line-target') ||
+            linesBox.querySelector('.line-match');
+          if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+            targetEl.scrollIntoView({ block: 'center' });
+          }
+        }, 0);
       }
       body.appendChild(viewer);
     }
@@ -2274,12 +2423,16 @@ function renderDrawer() {
   }
 
   if (state.drawerTab === 'preview') {
-    const htmlFile = state.files.find((f) => f.path.endsWith('.html'));
+    const htmlFiles = state.files.filter((f) => f.path.endsWith('.html'));
+    const htmlFile = htmlFiles.find((f) => f.path === state.activePreviewPath) || htmlFiles[0] || null;
+    if (htmlFile && htmlFile.lazy) {
+      ensureFileContentLoaded(htmlFile.path).then(() => renderDrawer());
+    }
     const wrap = document.createElement('div');
     wrap.className = 'preview-frame-wrap';
     wrap.innerHTML = `
       <div class="preview-toolbar">
-        <span>preview/index.html</span>
+        <span>${escapeHtml(htmlFile ? htmlFile.path : 'No HTML file in workspace')}</span>
         <div style="display:flex;align-items:center;gap:4px">
           <button class="code-copy-btn" data-vp="full" type="button">Full</button>
           <button class="code-copy-btn" data-vp="tablet" type="button">Tablet</button>
@@ -2292,7 +2445,9 @@ function renderDrawer() {
       </div>
     `;
     const iframe = wrap.querySelector('iframe');
-    iframe.srcdoc = htmlFile ? htmlFile.content : '<p style="padding:16px;font-family:sans-serif">No HTML artifact yet.</p>';
+    iframe.srcdoc = htmlFile && !htmlFile.lazy
+      ? htmlFile.content
+      : '<p style="padding:16px;font-family:sans-serif;color:#555">No HTML artifact loaded yet.</p>';
     wrap.querySelectorAll('[data-vp]').forEach((b) => {
       if (b.dataset.vp === state.previewViewport) b.style.background = 'var(--active-bg)';
       b.addEventListener('click', () => {
@@ -2300,9 +2455,11 @@ function renderDrawer() {
         renderDrawer();
       });
     });
-    wrap.querySelector('#btnReloadPreview').addEventListener('click', () => {
+    wrap.querySelector('#btnReloadPreview').addEventListener('click', async () => {
+      if (!htmlFile) return;
+      await ensureFileContentLoaded(htmlFile.path, true);
       iframe.srcdoc = htmlFile.content;
-      showToast('Reloaded live preview.');
+      showToast(`Reloaded ${htmlFile.path}.`);
     });
     body.appendChild(wrap);
     return;
@@ -2310,6 +2467,7 @@ function renderDrawer() {
 
   if (state.drawerTab === 'shell') {
     const out = document.createElement('div');
+    out.id = 'liveShellBox';
     out.className = 'shell-box';
     out.textContent = state.shellLines.join('\n');
     body.appendChild(out);
@@ -2317,7 +2475,21 @@ function renderDrawer() {
 
     const form = document.createElement('form');
     form.className = 'shell-input-row';
-    form.innerHTML = `<input class="shell-input" type="text" placeholder="Run command (pnpm test, ls, bench, help, clear)..." aria-label="Shell command" /><button class="primary-btn" type="submit">Run</button>`;
+    form.innerHTML = `
+      <input class="shell-input" type="text" placeholder="Run command (npm test, git status, ls)..." aria-label="Shell command" />
+      ${state.shellRunning ? `<button id="btnKillShell" class="btn-reject" type="button">Stop Process</button>` : ''}
+      <button class="primary-btn" type="submit">${state.shellRunning ? 'Running…' : 'Run'}</button>
+    `;
+    const killBtn = form.querySelector('#btnKillShell');
+    if (killBtn) {
+      killBtn.addEventListener('click', async () => {
+        const res = await bridgeShellKill(state.activeShellId);
+        state.shellRunning = false;
+        state.activeShellId = null;
+        showToast(res?.message || 'Sent SIGKILL to active shell process group.');
+        renderDrawer();
+      });
+    }
     const inp = form.querySelector('input');
     inp.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowUp' && state.shellHistory.length) {
@@ -2334,6 +2506,7 @@ function renderDrawer() {
       e.preventDefault();
       const cmd = inp.value.trim();
       if (!cmd) return;
+      inp.value = '';
       state.shellHistory.push(cmd);
       state.shellHistoryIdx = -1;
       if (cmd === 'clear') {
@@ -2341,32 +2514,13 @@ function renderDrawer() {
         renderDrawer();
         return;
       }
-      if (state.nativeDesktop) {
-        const res = await bridgeShellExec(cmd);
-        if (res && Array.isArray(res.lines)) {
-          state.shellLines.push(...res.lines);
-          renderDrawer();
-          return;
-        }
-        if (res && typeof res.output === 'string') {
-          state.shellLines.push(`$ ${cmd}`, res.output);
-          renderDrawer();
-          return;
-        }
-      }
-      if (cmd === 'help') {
-        state.shellLines.push('$ help', 'Available: pnpm test, ls, git status, bench, clear');
-      } else if (cmd === 'ls') {
-        state.shellLines.push(`$ ${cmd}`, state.files.map((f) => f.path).join('  '));
-      } else if (cmd === 'bench') {
+      if (cmd === 'bench') {
         const res = runDeterministicBenchmarks(state.files);
-        state.shellLines.push(`$ bench`, `PASS ${res.passedCount}/${res.totalCount} deterministic checks (${res.totalMs}ms)`);
-      } else if (cmd.includes('test')) {
-        state.shellLines.push(`$ ${cmd}`, 'PASS src/usage/__tests__/query.test.ts (18)', 'PASS src/usage/__tests__/export.test.ts (30)', '48 passed · 0 failed');
-      } else {
-        state.shellLines.push(`$ ${cmd}`, `Executed '${cmd}' on branch ${BRANCHES[state.branchIdx]} (exit 0)`);
+        state.shellLines.push('$ bench', `PASS ${res.passedCount}/${res.totalCount} deterministic checks (${res.totalMs}ms)`);
+        renderDrawer();
+        return;
       }
-      renderDrawer();
+      await runStreamingShellCommand(cmd);
     });
     body.appendChild(form);
     return;
@@ -2376,15 +2530,16 @@ function renderDrawer() {
     const topBar = document.createElement('div');
     topBar.className = 'drawer-action-bar';
     topBar.innerHTML = `<span style="font-size:12px;color:var(--ink-muted)">${state.checkpoints.length} saved checkpoints</span><button id="btnCreateSnap" class="secondary-btn sm-btn" type="button">Create Snapshot</button>`;
-    topBar.querySelector('#btnCreateSnap').addEventListener('click', () => {
-      state.checkpoints.unshift({
-        id: `chk-0${43 + state.checkpoints.length}`,
-        label: `Manual snapshot (${BRANCHES[state.branchIdx]})`,
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        files: state.files.length,
-      });
-      renderDrawer();
-      showToast('Saved workspace snapshot.');
+    topBar.querySelector('#btnCreateSnap').addEventListener('click', async () => {
+      const label = `Manual snapshot (${BRANCHES[state.branchIdx] || 'main'})`;
+      const res = await bridgeCreateCheckpoint(label);
+      if (res && res.ok && Array.isArray(res.checkpoints)) {
+        state.checkpoints = res.checkpoints;
+        renderDrawer();
+        showToast(`Saved disk checkpoint ${res.checkpoint?.id || ''} (${res.checkpoint?.files || 0} files).`);
+      } else {
+        showToast('Failed to create checkpoint on disk.');
+      }
     });
     body.appendChild(topBar);
 
@@ -2401,10 +2556,14 @@ function renderDrawer() {
           <button class="secondary-btn sm-btn" type="button">Restore</button>
         </div>
       `;
-      card.querySelector('button').addEventListener('click', () => {
-        state.files = createInitialFiles();
-        showToast(`Restored checkpoint ${cp.id}.`);
-        renderAll();
+      card.querySelector('button').addEventListener('click', async () => {
+        const res = await bridgeRestoreCheckpoint(cp.id);
+        if (res && res.ok) {
+          await syncDesktopEngineState();
+          showToast(`Restored checkpoint ${cp.id} (${res.restoredCount || 0} files from disk).`);
+        } else {
+          showToast(res?.error || `Could not restore checkpoint ${cp.id}.`);
+        }
       });
       body.appendChild(card);
     }
@@ -2437,18 +2596,102 @@ function renderAll() {
   renderDrawer();
 }
 
-function submitComposer() {
+async function persistSessions() {
+  try {
+    await bridgeSaveSessions({
+      activeThreadId: state.activeThreadId,
+      threads: state.threads,
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
+async function refreshGitDiffsIntoState() {
+  const diff = await bridgeGitDiff();
+  if (!diff || !diff.ok || !Array.isArray(diff.files)) return;
+  const byPath = new Map(diff.files.map((f) => [f.path, f.hunks]));
+  for (const f of state.files) {
+    f.hunks = byPath.get(f.path) || [];
+  }
+  if (diff.files.length > 0 && !byPath.has(state.activeDiffFile)) {
+    state.activeDiffFile = diff.files[0].path;
+  }
+}
+
+async function runStreamingShellCommand(cmd) {
+  state.shellLines.push(`$ ${cmd}`);
+  state.shellRunning = true;
+  renderDrawer();
+  let streamedAnyChunk = false;
+  let partialLine = '';
+
+  const flushShellBox = () => {
+    const box = $('liveShellBox');
+    if (box) {
+      box.textContent = [...state.shellLines, ...(partialLine ? [partialLine] : [])].join('\n');
+      box.scrollTop = box.scrollHeight;
+    }
+  };
+
+  try {
+    const res = await bridgeShellStream(cmd, {
+      onStart: (ev) => {
+        state.activeShellId = ev.shellId || null;
+        renderDrawer();
+      },
+      onOutput: (ev) => {
+        streamedAnyChunk = true;
+        const combined = `${partialLine}${ev.text || ''}`;
+        const parts = combined.split('\n');
+        partialLine = parts.pop() || '';
+        for (const ln of parts) {
+          state.shellLines.push(ln);
+        }
+        flushShellBox();
+      },
+      onDone: (done) => {
+        if (partialLine) {
+          state.shellLines.push(partialLine);
+          partialLine = '';
+        }
+        if (!streamedAnyChunk && done && typeof done.output === 'string') {
+          state.shellLines.push(...done.output.split('\n').slice(0, 120));
+        }
+      },
+    });
+    if (!streamedAnyChunk && !res) {
+      state.shellLines.push('[ERROR] Shell execution endpoint unreachable.');
+    }
+  } catch (err) {
+    state.shellLines.push(`[ERROR] ${err?.message || 'Shell stream failed.'}`);
+  } finally {
+    state.shellRunning = false;
+    state.activeShellId = null;
+    renderDrawer();
+  }
+}
+
+async function submitComposer() {
   const ta = $('composerInput');
   const raw = ta.value.trim();
   if (!raw && state.attachments.length === 0) return;
 
   if (raw.startsWith('/')) {
     ta.value = '';
-    executeSlashCommand(raw.split(/\s+/)[0]);
+    await executeSlashCommand(raw.split(/\s+/)[0]);
     return;
   }
 
   const thread = state.threads[state.activeThreadId];
+  const priorHistory = (thread.messages || [])
+    .slice(-12)
+    .map((m) => ({
+      role: m.role === 'user' ? 'user' : 'assistant',
+      text: m.role === 'user' ? (m.text || '') : (m.prose || ''),
+    }))
+    .filter((m) => m.text.trim().length > 0);
+
   if (thread.title === 'New Chat' && raw.length > 0) {
     thread.title = raw.length > 26 ? `${raw.slice(0, 25)}…` : raw;
     const item = REPO_GROUPS[0].threads.find((t) => t.id === state.activeThreadId);
@@ -2466,6 +2709,18 @@ function submitComposer() {
   ta.style.height = 'auto';
   state.attachments = [];
   state.ctxPct = Math.min(92, state.ctxPct + 3);
+
+  const activeModel = MODELS[state.selectedModelIdx] || MODELS[0];
+  const assistantMsg = {
+    id: `a-${Date.now()}`,
+    role: 'assistant',
+    prose: '',
+    traces: [],
+    editedFiles: [],
+    model: activeModel.id,
+    meta: 'Streaming…',
+  };
+  thread.messages.push(assistantMsg);
   renderSidebar();
   renderTopbar();
   renderThread();
@@ -2474,47 +2729,101 @@ function submitComposer() {
   const scroller = $('threadScroll');
   scroller.scrollTop = scroller.scrollHeight;
 
-  const activeModel = MODELS[state.selectedModelIdx];
-  setTimeout(async () => {
-    if (state.nativeDesktop) {
-      const nativeRes = await bridgeAgentChat({
+  const localRunToken = (state.latestRunSeq || 0) + 1;
+  state.latestRunSeq = localRunToken;
+
+  try {
+    const finalRes = await bridgeAgentStream(
+      {
         prompt: raw || 'Inspect attached files.',
         model: activeModel.id,
-        branch: BRANCHES[state.branchIdx],
+        branch: BRANCHES[state.branchIdx] || 'main',
         mode: MODES[state.modeIdx],
         effort: EFFORTS[state.effortIdx],
-      });
-      if (nativeRes && nativeRes.ok) {
-        thread.messages.push({
-          id: `a-${Date.now()}`,
-          role: 'assistant',
-          prose: nativeRes.prose,
-          traces: Array.isArray(nativeRes.traces) ? nativeRes.traces : [],
-          editedFiles: [],
-          model: nativeRes.model || activeModel.id,
-          meta: nativeRes.meta || 'Native Rust Engine · Just now',
-        });
-        renderThread();
-        scroller.scrollTop = scroller.scrollHeight;
-        return;
+        attachments: atts,
+        history: priorHistory,
+      },
+      {
+        onStart: (ev) => {
+          if (state.latestRunSeq !== localRunToken) return;
+          state.activeRunId = ev.runId || null;
+          renderThread();
+        },
+        onTrace: (tr) => {
+          if (state.latestRunSeq !== localRunToken) return;
+          assistantMsg.traces.push({
+            verb: tr.verb || 'Step',
+            arg: tr.arg || '',
+            detail: tr.detail || '',
+          });
+          renderThread();
+          scroller.scrollTop = scroller.scrollHeight;
+        },
+        onToken: (tok) => {
+          if (state.latestRunSeq !== localRunToken) return;
+          assistantMsg.prose += tok.delta || '';
+          renderThread();
+          scroller.scrollTop = scroller.scrollHeight;
+        },
+        onApproval: (ap) => {
+          if (state.latestRunSeq !== localRunToken) return;
+          state.pendingApproval = ap;
+          renderThread();
+          scroller.scrollTop = scroller.scrollHeight;
+        },
+        onDone: (done) => {
+          if (state.latestRunSeq !== localRunToken) return;
+          state.activeRunId = null;
+          state.pendingApproval = null;
+          if (done.prose) assistantMsg.prose = done.prose;
+          if (Array.isArray(done.traces) && done.traces.length > 0) assistantMsg.traces = done.traces;
+          assistantMsg.editedFiles = Array.isArray(done.editedFiles) ? done.editedFiles : [];
+          assistantMsg.model = done.model || activeModel.id;
+          assistantMsg.meta = done.meta || 'Completed';
+        },
       }
+    );
+
+    if (finalRes && finalRes.editedFiles && finalRes.editedFiles.length > 0) {
+      for (const rel of finalRes.editedFiles) {
+        const refreshed = await bridgeFileRead(rel);
+        if (refreshed && refreshed.ok) {
+          const existing = state.files.find((f) => f.path === refreshed.path);
+          if (existing) {
+            existing.content = refreshed.content;
+            existing.sha256 = refreshed.sha256 || existing.sha256;
+            existing.lazy = false;
+          } else {
+            state.files.push({
+              path: refreshed.path,
+              content: refreshed.content,
+              originalContent: '',
+              sha256: refreshed.sha256 || null,
+              lazy: false,
+              hunks: [],
+            });
+          }
+        }
+      }
+      await refreshGitDiffsIntoState();
     }
-    thread.messages.push({
-      id: `a-${Date.now()}`,
-      role: 'assistant',
-      prose: `Completed follow-up for **"${raw.slice(0, 72)}"** on branch \`${BRANCHES[state.branchIdx]}\` using **\`${activeModel.label}\`** (${EFFORTS[state.effortIdx]} effort). Open **Review** or **Preview** to inspect live changes.`,
-      traces: [
-        { verb: 'Thought', arg: '1.4s', detail: `Planned surgical update in ${MODES[state.modeIdx]} mode.` },
-        { verb: 'Read', arg: 'src/usage/dashboard.tsx', detail: 'Verified component props and types.' },
-        { verb: 'Ran', arg: 'pnpm test · 48 passed', detail: 'Zero regressions detected.' },
-      ],
-      editedFiles: [],
-      model: activeModel.id,
-      meta: `3.2k / 410 tok · $0.0021 · Just now`,
-    });
-    renderThread();
+    const [tasksRes, telRes] = await Promise.all([bridgeFetchTasks(), bridgeFetchTelemetry()]);
+    if (tasksRes && Array.isArray(tasksRes.tasks)) state.tasks = tasksRes.tasks;
+    if (telRes && telRes.telemetry) state.telemetry = telRes.telemetry;
+  } catch (err) {
+    state.activeRunId = null;
+    state.pendingApproval = null;
+    assistantMsg.prose = `Backend connection error: ${err?.message || 'Unable to reach agent runtime.'}`;
+    assistantMsg.meta = 'Error';
+  } finally {
+    if (state.latestRunSeq === localRunToken) {
+      state.activeRunId = null;
+      state.pendingApproval = null;
+    }
+    persistSessions();
+    renderAll();
     scroller.scrollTop = scroller.scrollHeight;
-  }, 220);
+  }
 }
 
 /* ===========================
@@ -2529,7 +2838,7 @@ function renderSearchModalResults() {
     { kind: 'Page', title: 'Models & Encrypted Vault', action: () => openCustomizeTab('vault') },
     { kind: 'Page', title: 'MCP Servers & Agent Skills', action: () => openCustomizeTab('mcp') },
     { kind: 'Page', title: 'Projects, Coordinators & Worktrees', action: () => navigate('projects') },
-    { kind: 'Page', title: 'Automations & Launch Bot Approvals', action: () => navigate('automations') },
+    { kind: 'Page', title: 'Automations & Pipeline Approvals', action: () => navigate('automations') },
     ...state.files.map((f) => ({
       kind: 'File',
       title: f.path,
@@ -2628,19 +2937,12 @@ function wireEvents() {
     const picked = await bridgePickFolder();
     if (picked && typeof picked === 'object' && picked.picked) {
       if (Array.isArray(picked.files) && picked.files.length > 0) {
-        const starter = createInitialFiles();
-        const merged = [...starter];
-        for (const f of picked.files) {
-          if (!merged.some((m) => m.path === f.path)) {
-            merged.push({
-              path: f.path,
-              originalContent: f.originalContent || f.content || '',
-              content: f.content || '',
-              hunks: Array.isArray(f.hunks) ? f.hunks : [],
-            });
-          }
-        }
-        state.files = merged;
+        state.files = picked.files.map((f) => ({
+          path: f.path,
+          originalContent: f.originalContent || f.content || '',
+          content: f.content || '',
+          hunks: Array.isArray(f.hunks) ? f.hunks : [],
+        }));
         state.activeFileView = picked.files[0].path;
       }
       if (picked.branch && !BRANCHES.includes(picked.branch)) {
@@ -2650,6 +2952,7 @@ function wireEvents() {
       renderAll();
       showToast(`Opened workspace: ${picked.workspace_name || picked.workspace_root} (${picked.file_count || 0} files)`);
     } else if (typeof picked === 'string' && picked) {
+      await syncDesktopEngineState();
       showToast(`Loaded workspace: ${picked}`);
     } else {
       showToast('Native folder picker opens when running the Castforge Desktop binary.');
@@ -2684,6 +2987,7 @@ function wireEvents() {
     const isDark = THEME_PRESETS[state.appearance.theme]?.isDark;
     state.appearance.theme = isDark ? 'light' : 'dark';
     $('topMoreMenu').classList.add('hidden');
+    applyAppearanceToDom(true);
     renderAll();
   });
   $('btnMenuAppearance').addEventListener('click', () => {
@@ -2701,11 +3005,10 @@ function wireEvents() {
     $('topMoreMenu').classList.add('hidden');
     showToast('Copied full thread markdown.');
   });
-  $('btnMenuResetDemo').addEventListener('click', () => {
-    state.files = createInitialFiles();
+  $('btnMenuResetDemo').addEventListener('click', async () => {
     $('topMoreMenu').classList.add('hidden');
-    showToast('Reset pending hunks for review.');
-    renderAll();
+    await syncDesktopEngineState();
+    showToast('Reloaded live workspace state from disk.');
   });
 
   // Composer controls
@@ -2837,20 +3140,21 @@ function wireEvents() {
       showToast('Enter a branch name (e.g. wt/feature-auth).');
       return;
     }
-    await bridgeCreateWorktree(branch);
+    const res = await bridgeCreateWorktree(branch, role);
+    if (!res || !res.ok) {
+      showToast(res?.error || `Failed to create git worktree "${branch}".`);
+      return;
+    }
     if (!BRANCHES.includes(branch)) BRANCHES.push(branch);
-    state.worktrees.unshift({
-      branch,
-      role,
-      path: `../${branch.replace(/\//g, '-')}`,
-      status: 'Active',
-      filesChanged: 0,
-      threadId: 'usage-dashboard',
-    });
+    if (Array.isArray(res.worktrees)) {
+      state.worktrees = res.worktrees;
+    } else if (res.worktree) {
+      state.worktrees.unshift(res.worktree);
+    }
     $('worktreeBranchInput').value = '';
     $('worktreeCreateForm').classList.add('hidden');
     renderProjectsView();
-    showToast(`Spawned isolated git worktree ${branch}.`);
+    showToast(`Spawned real isolated git worktree ${branch}.`);
   });
   $('bm25SearchInput').addEventListener('input', (e) => {
     state.bm25Query = e.target.value;
@@ -2864,7 +3168,7 @@ function wireEvents() {
     if (!$('newWorkflowForm').classList.contains('hidden')) $('wfNameInput').focus();
   });
   $('btnCancelWorkflow').addEventListener('click', () => $('newWorkflowForm').classList.add('hidden'));
-  $('newWorkflowForm').addEventListener('submit', (e) => {
+  $('newWorkflowForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const res = validateWorkflowDraft({
       name: $('wfNameInput').value,
@@ -2877,15 +3181,16 @@ function wireEvents() {
       return;
     }
     state.workflows.unshift(res.workflow);
+    await bridgeSaveWorkflows(state.workflows);
     $('wfNameInput').value = '';
     $('wfScheduleInput').value = '';
     $('wfCommandInput').value = '';
     $('newWorkflowForm').classList.add('hidden');
     renderWorkflows();
-    showToast(`Created workflow "${res.workflow.name}".`);
+    showToast(`Saved workflow "${res.workflow.name}" to .castforge/workflows.json.`);
   });
   $('btnRunWorkflowNow').addEventListener('click', () => {
-    if (state.workflows[0]) runWorkflowAnimation(state.workflows[0]);
+    if (state.workflows[0]) runWorkflowPipeline(state.workflows[0]);
   });
 
   // Page 4: Customize tab switches
@@ -2938,31 +3243,89 @@ function wireEvents() {
   $('btnDismissToast').addEventListener('click', () => $('toastNotice').classList.add('hidden'));
 }
 
+async function ensureFileContentLoaded(relPath, force = false) {
+  const f = state.files.find((x) => x.path === relPath);
+  if (!f) return null;
+  if (!force && !f.lazy && f.content) return f;
+  const res = await bridgeFileRead(relPath);
+  if (res && res.ok) {
+    f.content = res.content;
+    if (!f.originalContent) f.originalContent = res.content;
+    f.sha256 = res.sha256 || f.sha256;
+    f.lines = res.lines || f.lines;
+    f.lazy = false;
+  }
+  return f;
+}
+
 async function syncDesktopEngineState() {
   const ds = await bridgeDesktopState();
   if (ds && ds.ok && ds.native_desktop) {
     state.nativeDesktop = true;
+    state.isGitRepo = Boolean(ds.is_git_repo);
     state.workspaceTrusted = typeof ds.trusted === 'boolean' ? ds.trusted : true;
-    if (Array.isArray(ds.files) && ds.files.length > 0) {
-      const merged = [...state.files];
-      for (const f of ds.files) {
-        if (!merged.some((m) => m.path === f.path)) {
-          merged.push({
-            path: f.path,
-            originalContent: f.originalContent || f.content || '',
-            content: f.content || '',
-            hunks: Array.isArray(f.hunks) ? f.hunks : [],
-          });
-        }
+    if (ds.workspace_name && REPO_GROUPS[0]) {
+      REPO_GROUPS[0].name = ds.workspace_name;
+    }
+    if (ds.branch) {
+      BRANCHES.length = 0;
+      BRANCHES.push(ds.branch);
+      state.branchIdx = 0;
+    }
+    if (Array.isArray(ds.files)) {
+      state.files = ds.files.map((f) => ({
+        path: f.path,
+        size: f.size || 0,
+        lines: f.lines || 0,
+        lazy: Boolean(f.lazy),
+        sha256: f.sha256 || null,
+        originalContent: f.originalContent || f.content || '',
+        content: f.content || '',
+        hunks: Array.isArray(f.hunks) ? f.hunks : [],
+      }));
+      if (state.files.length > 0 && !state.files.some((f) => f.path === state.activeFileView)) {
+        state.activeFileView = state.files[0].path;
       }
-      state.files = merged;
+      const firstChanged = state.files.find((f) => f.hunks.length > 0);
+      if (firstChanged) state.activeDiffFile = firstChanged.path;
     }
-    if (Array.isArray(ds.worktrees) && ds.worktrees.length > 0) {
-      state.worktrees = ds.worktrees;
+    if (Array.isArray(ds.worktrees)) state.worktrees = ds.worktrees;
+    if (Array.isArray(ds.checkpoints)) state.checkpoints = ds.checkpoints;
+    if (Array.isArray(ds.workflows)) state.workflows = ds.workflows;
+    if (Array.isArray(ds.mcpServers)) state.mcpServers = ds.mcpServers;
+    if (Array.isArray(ds.tasks)) state.tasks = ds.tasks;
+    if (ds.telemetry) state.telemetry = ds.telemetry;
+    if (ds.settings) {
+      if (typeof ds.settings.missionBudgetUsd === 'number') {
+        state.missionBudgetUsd = ds.settings.missionBudgetUsd;
+      }
+      if (Array.isArray(ds.settings.skills) && ds.settings.skills.length > 0) {
+        state.skills = ds.settings.skills;
+      }
+      if (ds.settings.appearance) {
+        state.appearance = normalizeAppearance(ds.settings.appearance);
+      }
     }
-    if (Array.isArray(ds.checkpoints) && ds.checkpoints.length > 0) {
-      state.checkpoints = ds.checkpoints;
+    if (Array.isArray(ds.models) && ds.models.length > 0) {
+      MODELS.length = 0;
+      for (const m of ds.models) MODELS.push(m);
+      const firstReady = MODELS.findIndex((m) => m.ready);
+      if (firstReady >= 0) state.selectedModelIdx = firstReady;
     }
+    if (ds.sessions && ds.sessions.threads && Object.keys(ds.sessions.threads).length > 0) {
+      state.threads = { ...THREAD_SEEDS, ...ds.sessions.threads };
+      REPO_GROUPS[0].threads = Object.entries(state.threads).map(([id, th]) => ({
+        id,
+        title: th.title || id,
+        status: 'idle',
+        cloud: false,
+      }));
+    }
+    state.shellLines = [
+      `Castforge Live Shell · Workspace: ${ds.workspace_name || 'workspace'} (${ds.branch || 'main'})`,
+      `Indexed ${ds.indexed_file_count || state.files.length} real workspace files in ${ds.index_duration_ms || 0}ms.`,
+      'Run real commands (e.g. npm run lint, npm test, ls, bench, clear).',
+    ];
     renderAll();
     if (!window.__castforgeHeartbeatStarted) {
       window.__castforgeHeartbeatStarted = true;

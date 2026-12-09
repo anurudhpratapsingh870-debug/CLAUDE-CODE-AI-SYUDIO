@@ -1613,7 +1613,12 @@ async fn request_operator_approval(
     }
 
     let Some(tx) = &control.approval_tx else {
-        // Headless CLI / background workflow runner without an interactive approval channel
+        if control.permission_mode == PermissionMode::Ask {
+            return Err(format!(
+                "Approval required for {} ({}) in Ask mode, but no interactive approval channel is attached. Switch to Auto mode or attach an interactive approval handler.",
+                tool_name, target
+            ));
+        }
         return Ok(());
     };
 

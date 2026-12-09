@@ -198,6 +198,201 @@ fn set_workspace_trust(state: State<'_, DesktopState>, trusted: bool) -> Result<
     Ok(trusted)
 }
 
+#[tauri::command]
+fn desktop_state(state: State<'_, DesktopState>) -> serde_json::Value {
+    use castforge_native::engine::checkpoints::load_checkpoints;
+    use castforge_native::engine::git_worktree::current_branch;
+    use castforge_native::engine::reliability_guard::is_workspace_trusted;
+    use castforge_native::engine::workspace::load_workspace_from_disk;
+
+    let root = state
+        .workspace_root
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let files: Vec<serde_json::Value> = load_workspace_from_disk(&root)
+        .unwrap_or_default()
+        .into_iter()
+        .take(300)
+        .map(|f| {
+            let size = f.content.len();
+            let lines = f.content.lines().count();
+            let lazy = size > 48 * 1024;
+            serde_json::json!({
+                "path": f.relative_path.replace('\\', "/"),
+                "size": size,
+                "lines": lines,
+                "lazy": lazy,
+                "content": if lazy { String::new() } else { f.content },
+                "originalContent": if lazy { String::new() } else { f.original_content },
+                "hunks": [],
+            })
+        })
+        .collect();
+    let checkpoints: Vec<serde_json::Value> = load_checkpoints(&root)
+        .into_iter()
+        .map(|cp| {
+            serde_json::json!({
+                "id": cp.id,
+                "label": cp.label,
+                "time": cp.created_at,
+                "files": cp.file_count,
+            })
+        })
+        .collect();
+    let worktrees = list_worktrees(&root).unwrap_or_default();
+    serde_json::json!({
+        "ok": true,
+        "native_desktop": true,
+        "workspace_root": root.display().to_string(),
+        "workspace_name": root.file_name().and_then(|s| s.to_str()).unwrap_or("workspace"),
+        "branch": current_branch(&root),
+        "trusted": is_workspace_trusted(&root),
+        "file_count": files.len(),
+        "files": files,
+        "worktrees": worktrees,
+        "checkpoints": checkpoints,
+    })
+}
+
+#[tauri::command]
+fn file_read(state: State<'_, DesktopState>, path: String) -> Result<serde_json::Value, String> {
+    let root = state
+        .workspace_root
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let abs = castforge_native::engine::workspace::resolve_confined_path(&root, &path)
+        .map_err(|e| e.to_string())?;
+    let content = std::fs::read_to_string(&abs).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "ok": true, "path": path, "content": content }))
+}
+
+#[tauri::command]
+fn file_save(
+    state: State<'_, DesktopState>,
+    path: String,
+    content: String,
+) -> Result<serde_json::Value, String> {
+    let root = state
+        .workspace_root
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    castforge_native::engine::workspace::write_confined_file(&root, &path, &content)
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "ok": true, "path": path, "message": format!("Saved {} atomically.", path) }))
+}
+
+#[tauri::command]
+fn shell_exec(state: State<'_, DesktopState>, command: String) -> serde_json::Value {
+    use castforge_native::engine::sandbox::{execute_workspace_command, ShellBackend};
+    let root = state
+        .workspace_root
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let res = execute_workspace_command(&root, &command, ShellBackend::PowerShell, false);
+    let mut lines = vec![format!("$ {}", command)];
+    lines.extend(res.stdout.iter().cloned());
+    lines.extend(res.stderr.iter().cloned());
+    serde_json::json!({
+        "ok": res.ok,
+        "exitCode": res.exit_code,
+        "output": lines.iter().skip(1).cloned().collect::<Vec<_>>().join("\n"),
+        "lines": lines,
+    })
+}
+
+#[tauri::command]
+fn git_diff(state: State<'_, DesktopState>) -> serde_json::Value {
+    use castforge_native::engine::sandbox::{execute_workspace_command, ShellBackend};
+    use castforge_native::ui::webview_host::parse_unified_git_diff_json;
+    let root = state
+        .workspace_root
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let res = execute_workspace_command(&root, "git diff --unified=3 --no-color", ShellBackend::DirectTool, false);
+    let raw_diff = res.stdout.join("\n");
+    let files = parse_unified_git_diff_json(&raw_diff);
+    serde_json::json!({
+        "ok": true,
+        "rawDiff": raw_diff,
+        "files": files,
+    })
+}
+
+#[tauri::command]
+async fn agent_chat(
+    state: State<'_, DesktopState>,
+    prompt: String,
+    model: Option<String>,
+    mode: Option<String>,
+    effort: Option<String>,
+) -> Result<serde_json::Value, String> {
+    use castforge_native::engine::autonomous_agent::{
+        run_autonomous_v3_mission_with_control, AgentExecutionControl, AgentTraceStep,
+    };
+    use castforge_native::engine::llm_router::default_model_routes;
+    use castforge_native::engine::repo_index::LargeRepoIndex;
+    use castforge_native::engine::sessions::{PermissionMode, ReasoningEffort};
+
+    let root = state
+        .workspace_root
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let routes = default_model_routes();
+    let route = model
+        .as_deref()
+        .and_then(|id| {
+            let low = id.to_lowercase();
+            routes
+                .iter()
+                .find(|r| r.id.to_lowercase() == low || r.model_slug.to_lowercase() == low)
+                .cloned()
+        })
+        .unwrap_or_else(|| routes[0].clone());
+    let eff = effort
+        .as_deref()
+        .and_then(ReasoningEffort::parse_loose)
+        .unwrap_or(ReasoningEffort::Medium);
+    let mode_low = mode.as_deref().unwrap_or("Local").to_lowercase();
+    let plan_only = mode_low.contains("plan");
+    let swarm = mode_low.contains("swarm") || mode_low.contains("auto");
+    let mut control = AgentExecutionControl::default();
+    control.permission_mode = if plan_only {
+        PermissionMode::Plan
+    } else {
+        PermissionMode::Auto
+    };
+    let index = LargeRepoIndex::build(&root, None);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentTraceStep>();
+    let outcome = run_autonomous_v3_mission_with_control(
+        &root, &index, &prompt, &route, eff, false, plan_only, swarm, tx, control,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut traces = Vec::new();
+    while let Ok(step) = rx.try_recv() {
+        traces.push(serde_json::json!({
+            "verb": step.tool.to_uppercase(),
+            "arg": step.file_path.unwrap_or_else(|| step.summary.clone()),
+            "detail": step.summary,
+        }));
+    }
+    Ok(serde_json::json!({
+        "ok": true,
+        "live": true,
+        "prose": outcome.architecture_summary,
+        "model": outcome.model_used,
+        "editedFiles": outcome.edited_files.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
+        "meta": format!("{} / {} tok · {} edit(s)", outcome.total_usage.input_tokens, outcome.total_usage.output_tokens, outcome.edited_files.len()),
+        "traces": traces,
+    }))
+}
+
 fn main() {
     let initial_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     tauri::Builder::default()
@@ -205,6 +400,12 @@ fn main() {
             workspace_root: Mutex::new(initial_root),
         })
         .invoke_handler(tauri::generate_handler![
+            desktop_state,
+            file_read,
+            file_save,
+            git_diff,
+            shell_exec,
+            agent_chat,
             vault_status,
             vault_encrypt,
             vault_verify_pin,

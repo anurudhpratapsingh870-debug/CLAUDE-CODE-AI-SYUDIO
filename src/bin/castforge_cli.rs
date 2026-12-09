@@ -1,6 +1,7 @@
 use castforge_native::engine::audit::TokenUsage;
 use castforge_native::engine::autonomous_agent::{
-    run_autonomous_v3_mission_with_effort, AgentTraceStep,
+    run_autonomous_v3_mission_with_control, run_autonomous_v3_mission_with_effort,
+    AgentExecutionControl, AgentTraceStep, ApprovalDecision, PendingAgentApproval,
 };
 use castforge_native::engine::benchmarks::run_investor_benchmark_suite;
 use castforge_native::engine::checkpoints::{
@@ -8,7 +9,8 @@ use castforge_native::engine::checkpoints::{
 };
 use castforge_native::engine::credentials::{
     inspect_encrypted_vault_summary, inspect_vault_status, lock_session_memory_secrets,
-    unlock_encrypted_git_vault_with_pin, workspace_needs_pin_unlock,
+    resolve_secret_for_http, unlock_encrypted_git_vault_with_pin, workspace_needs_pin_unlock,
+    ProviderId,
 };
 use castforge_native::engine::diagnostics::run_workspace_diagnostics_async;
 use castforge_native::engine::git_worktree::{current_branch, current_commit_head, list_worktrees};
@@ -149,11 +151,12 @@ async fn main() {
             let mode = opts.permission_mode.unwrap_or(PermissionMode::Ask);
             execute_cli_mission(
                 &root,
+                None,
                 &brief,
                 opts.route_idx,
                 opts.effort,
                 opts.enable_web_search,
-                mode == PermissionMode::Plan,
+                mode,
                 mode == PermissionMode::Auto,
             )
             .await;
@@ -168,11 +171,12 @@ async fn main() {
             let root = opts.workspace_override.unwrap_or(default_root);
             execute_cli_mission(
                 &root,
+                None,
                 &brief,
                 opts.route_idx,
                 opts.effort,
                 opts.enable_web_search,
-                false,
+                PermissionMode::Auto,
                 true,
             )
             .await;
@@ -187,11 +191,12 @@ async fn main() {
             let root = opts.workspace_override.unwrap_or(default_root);
             execute_cli_mission(
                 &root,
+                None,
                 &brief,
                 opts.route_idx,
                 opts.effort,
                 opts.enable_web_search,
-                true,
+                PermissionMode::Plan,
                 false,
             )
             .await;
@@ -655,14 +660,14 @@ async fn run_interactive_repl(
             continue;
         }
 
-        let (raw_brief, plan_only, swarm) = if let Some(rest) = input.strip_prefix("/swarm ") {
-            (rest.trim(), false, true)
+        let (raw_brief, effective_mode, swarm) = if let Some(rest) = input.strip_prefix("/swarm ") {
+            (rest.trim(), PermissionMode::Auto, true)
         } else if let Some(rest) = input.strip_prefix("/plan ") {
-            (rest.trim(), true, false)
+            (rest.trim(), PermissionMode::Plan, false)
         } else {
             (
                 input,
-                permission_mode == PermissionMode::Plan,
+                permission_mode,
                 permission_mode == PermissionMode::Auto,
             )
         };
@@ -679,15 +684,17 @@ async fn run_interactive_repl(
 
         if let Some((usage, summary)) = execute_cli_mission(
             &workspace_root,
+            Some(&index),
             &full_brief,
             route_idx,
             effort,
             enable_web_search,
-            plan_only,
+            effective_mode,
             swarm,
         )
         .await
         {
+            index = LargeRepoIndex::build(&workspace_root, Some(&index));
             session_usage.accumulate(&usage);
             session_history_summaries.push(format!(
                 "User: {} -> Agent: {}",
@@ -701,17 +708,34 @@ async fn run_interactive_repl(
     }
 }
 
+fn select_configured_default_route() -> castforge_native::engine::llm_router::ModelRoute {
+    let routes = default_model_routes();
+    routes
+        .iter()
+        .find(|r| {
+            r.provider != ProviderId::OllamaUrl
+                && resolve_secret_for_http(r.provider)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+        })
+        .cloned()
+        .unwrap_or_else(|| routes[0].clone())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_cli_mission(
     workspace_root: &Path,
+    existing_index: Option<&LargeRepoIndex>,
     brief: &str,
     route_idx: usize,
     effort: ReasoningEffort,
     enable_web_search: bool,
-    plan_only: bool,
+    permission_mode: PermissionMode,
     parallel_swarm: bool,
 ) -> Option<(TokenUsage, String)> {
     let routes = default_model_routes();
     let route = &routes[route_idx.min(routes.len() - 1)];
+    let plan_only = permission_mode == PermissionMode::Plan;
 
     if !plan_only {
         if let Ok(files) = load_workspace_from_disk(workspace_root) {
@@ -724,7 +748,14 @@ async fn execute_cli_mission(
         }
     }
 
-    let index = LargeRepoIndex::build(workspace_root, None);
+    let owned_index;
+    let index_ref = if let Some(idx) = existing_index {
+        idx
+    } else {
+        owned_index = LargeRepoIndex::build(workspace_root, None);
+        &owned_index
+    };
+
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentTraceStep>();
     let printer = tokio::spawn(async move {
         while let Some(step) = rx.recv().await {
@@ -740,9 +771,46 @@ async fn execute_cli_mission(
         }
     });
 
-    let res = run_autonomous_v3_mission_with_effort(
+    let mut control = AgentExecutionControl::default();
+    control.permission_mode = permission_mode;
+
+    let approval_task = if permission_mode == PermissionMode::Ask {
+        let (apr_tx, mut apr_rx) = mpsc::unbounded_channel::<PendingAgentApproval>();
+        control.approval_tx = Some(apr_tx);
+        Some(tokio::spawn(async move {
+            while let Some(mut req) = apr_rx.recv().await {
+                let decision = tokio::task::spawn_blocking(move || {
+                    println!(
+                        "\n[APPROVAL REQUIRED] {} wants to run `{}` on `{}`",
+                        req.agent_name, req.tool_name, req.target
+                    );
+                    if !req.detail.is_empty() {
+                        println!("  Detail: {}", req.detail);
+                    }
+                    print!("  Allow? [y] Once / [a] Always this session / [n] Deny: ");
+                    let _ = io::stdout().flush();
+                    let mut ans = String::new();
+                    let _ = io::stdin().read_line(&mut ans);
+                    let dec = match ans.trim().to_lowercase().as_str() {
+                        "y" | "yes" => ApprovalDecision::AllowOnce,
+                        "a" | "always" => ApprovalDecision::AllowAlways,
+                        _ => ApprovalDecision::Deny,
+                    };
+                    (req.responder.take(), dec)
+                })
+                .await;
+                if let Ok((Some(responder), dec)) = decision {
+                    let _ = responder.send(dec);
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let res = run_autonomous_v3_mission_with_control(
         workspace_root,
-        &index,
+        index_ref,
         brief,
         route,
         effort,
@@ -750,9 +818,13 @@ async fn execute_cli_mission(
         plan_only,
         parallel_swarm,
         tx,
+        control,
     )
     .await;
     let _ = printer.await;
+    if let Some(h) = approval_task {
+        let _ = h.await;
+    }
 
     match res {
         Ok(outcome) => {
@@ -814,7 +886,7 @@ async fn handle_cli_workflows(workspace_root: &Path, sub_args: &[String]) {
         let wf = workflows[pos].clone();
         println!("Executing Make/Integromat DAG workflow '{}'...", wf.name);
         let index = LargeRepoIndex::build(workspace_root, None);
-        let routes = default_model_routes();
+        let route = select_configured_default_route();
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentTraceStep>();
         let printer = tokio::spawn(async move {
             while let Some(step) = rx.recv().await {
@@ -825,7 +897,7 @@ async fn handle_cli_workflows(workspace_root: &Path, sub_args: &[String]) {
             }
         });
         let outcome =
-            execute_workflow_pipeline(workspace_root, &index, &routes[0], &wf, "CLI_MANUAL", tx)
+            execute_workflow_pipeline(workspace_root, &index, &route, &wf, "CLI_MANUAL", tx)
                 .await;
         let _ = printer.await;
         workflows[pos].last_run_at = Some(outcome.finished_at.clone());
@@ -895,8 +967,7 @@ async fn run_headless_workflow_daemon(workspace_root: &Path) {
         }
     }
 
-    let routes = default_model_routes();
-    let route = &routes[0];
+    let route = select_configured_default_route();
     let mut repo_index = LargeRepoIndex::build(workspace_root, None);
     let mut ticker = tokio::time::interval(Duration::from_secs(5));
     let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
@@ -916,7 +987,7 @@ async fn run_headless_workflow_daemon(workspace_root: &Path) {
                     let wf = workflows[pos].clone();
                     println!("[{}] Webhook triggered '{}'", Utc::now().format("%H:%M:%S"), wf.name);
                     let (tx, _rx) = mpsc::unbounded_channel();
-                    let outcome = execute_workflow_pipeline(workspace_root, &repo_index, route, &wf, &payload, tx).await;
+                    let outcome = execute_workflow_pipeline(workspace_root, &repo_index, &route, &wf, &payload, tx).await;
                     workflows[pos].last_run_at = Some(outcome.finished_at);
                     workflows[pos].last_status = outcome.overall_status.clone();
                     workflows[pos].last_run_trace = outcome.node_traces;
@@ -927,7 +998,15 @@ async fn run_headless_workflow_daemon(workspace_root: &Path) {
             _ = ticker.tick() => {
                 workflows = load_workflows(workspace_root);
                 automations = load_automations(workspace_root);
-                repo_index = LargeRepoIndex::build(workspace_root, Some(&repo_index));
+                let root_clone = workspace_root.to_path_buf();
+                let prev_index = repo_index.clone();
+                if let Ok(rebuilt) = tokio::task::spawn_blocking(move || {
+                    LargeRepoIndex::build(&root_clone, Some(&prev_index))
+                })
+                .await
+                {
+                    repo_index = rebuilt;
+                }
                 let head = current_commit_head(workspace_root);
                 let due_wf_ids = evaluate_workspace_background_workflows(
                     workspace_root,
@@ -941,7 +1020,7 @@ async fn run_headless_workflow_daemon(workspace_root: &Path) {
                         let wf = workflows[pos].clone();
                         println!("[{}] Daemon executing workflow '{}'", Utc::now().format("%H:%M:%S"), wf.name);
                         let (tx, _rx) = mpsc::unbounded_channel();
-                        let outcome = execute_workflow_pipeline(workspace_root, &repo_index, route, &wf, "DAEMON_TICK", tx).await;
+                        let outcome = execute_workflow_pipeline(workspace_root, &repo_index, &route, &wf, "DAEMON_TICK", tx).await;
                         workflows[pos].last_run_at = Some(outcome.finished_at);
                         workflows[pos].last_status = outcome.overall_status.clone();
                         workflows[pos].last_run_trace = outcome.node_traces;
@@ -962,7 +1041,7 @@ async fn run_headless_workflow_daemon(workspace_root: &Path) {
                             workspace_root,
                             &repo_index,
                             &auto.prompt,
-                            route,
+                            &route,
                             ReasoningEffort::Medium,
                             false,
                             plan_only,

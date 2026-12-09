@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Castforge — Autonomous Coding Studio</title>
+  <meta name="description" content="Autonomous multi-agent software engineering platform with an integrated IDE, task graph orchestrator, model router, and sandbox governance." />
+  <meta property="og:title" content="Castforge" />
+  <meta property="og:description" content="Autonomous multi-agent software engineering platform with an integrated IDE, task graph orchestrator, model router, and sandbox governance." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&family=JetBrains+Mono:wght@400;500&family=Manrope:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -155,7 +158,7 @@
               <button id="btnMenuAppearance" class="popover-item" type="button" role="menuitem">Fonts, Colors &amp; Layout</button>
               <button id="btnMenuSwarm" class="popover-item" type="button" role="menuitem">Projects &amp; Coordinator Map</button>
               <button id="btnMenuCopyThread" class="popover-item" type="button" role="menuitem">Copy Thread Markdown</button>
-              <button id="btnMenuResetDemo" class="popover-item" type="button" role="menuitem">Reset Pending Diff Hunks</button>
+              <button id="btnMenuResetDemo" class="popover-item" type="button" role="menuitem">Reload Workspace from Disk</button>
             </div>
           </div>
           <button id="btnToggleDrawer" class="icon-btn" type="button" title="Toggle Review, Files, Preview & Shell Drawer" aria-label="Toggle right workbench drawer">
@@ -235,7 +238,7 @@
                         <line x1="5" y1="5.5" x2="5" y2="10.5" />
                         <path d="M5 9.5c0-2 6-1 6-3" />
                       </svg>
-                      <span id="branchLabel">usage-dashboard</span>
+                      <span id="branchLabel">main</span>
                       <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <polyline points="4.5 6.5 8 10 11.5 6.5" />
                       </svg>
@@ -389,7 +392,7 @@
                         <div class="section-card-meta">Instant ranked lookup across repository declarations</div>
                       </div>
                     </div>
-                    <input id="bm25SearchInput" class="field-input" style="width:100%;margin-bottom:8px" type="text" placeholder="Search symbol (e.g. exportUsageCsv, UsageDashboard, clickhouse)..." aria-label="Search workspace symbols" />
+                    <input id="bm25SearchInput" class="field-input" style="width:100%;margin-bottom:8px" type="text" placeholder="Search symbol (e.g. createPreviewServer, resolveConfinedPath, probeMcpServer)..." aria-label="Search workspace symbols" />
                     <div id="bm25Results"></div>
                   </div>
                 </div>
@@ -397,17 +400,17 @@
             </div>
           </section>
 
-          <!-- PAGE 3: Automations, Launch Bot & DAG Workflows -->
+          <!-- PAGE 3: Automations & Sandboxed Pipelines -->
           <section id="viewAutomations" class="view-section hidden">
             <div class="page-scroll">
               <div class="page-container">
                 <div class="page-header">
                   <div>
-                    <h1 class="page-title">Automations &amp; DAG Workflows</h1>
-                    <p class="page-subtitle">Review Launch Bot approvals and run scheduled multi-step agent pipelines with automatic pass/fail routing.</p>
+                    <h1 class="page-title">Automations &amp; Sandboxed Pipelines</h1>
+                    <p class="page-subtitle">Run multi-step shell and verification pipelines with Workspace Trust enforcement and live command transcripts.</p>
                   </div>
                   <div class="form-actions" style="margin-top:0">
-                    <button id="btnToggleNewWorkflow" class="secondary-btn" type="button">New Workflow</button>
+                    <button id="btnToggleNewWorkflow" class="secondary-btn" type="button">New Pipeline</button>
                     <button id="btnRunWorkflowNow" class="primary-btn" type="button">Run Pipeline Now</button>
                   </div>
                 </div>
@@ -416,8 +419,8 @@
                 <form id="newWorkflowForm" class="section-card hidden">
                   <div class="section-card-head">
                     <div>
-                      <h2 class="section-card-title">Create Scheduled DAG Workflow</h2>
-                      <div class="section-card-meta">Runs diagnostics, attempts surgical fix in a worktree, and queues a Launch Bot approval gate.</div>
+                      <h2 class="section-card-title">Create Sandboxed Automation Pipeline</h2>
+                      <div class="section-card-meta">Executes real confined commands inside this workspace with shell policy enforcement and secret scrubbing.</div>
                     </div>
                   </div>
                   <div class="form-row-3">
