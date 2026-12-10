@@ -213,7 +213,11 @@ export function createVaultManager(workspaceRoot) {
     }
     const envName = PROVIDER_KEY_TO_ENV[providerKey];
     if (envName && process.env[envName] && process.env[envName].trim()) {
-      return process.env[envName].trim();
+      const val = process.env[envName].trim();
+      if (/^(?:MY_[A-Z0-9_]*API_KEY|YOUR_[A-Z0-9_]*KEY|REPLACE_ME|CHANGEME)$/i.test(val)) {
+        return null;
+      }
+      return val;
     }
     return null;
   }

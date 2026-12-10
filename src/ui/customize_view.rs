@@ -93,7 +93,7 @@ impl CastforgeNativeApp {
         // 1. Surface Theme Presets (Swiss Light vs Obsidian Dark)
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.border))
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
@@ -145,7 +145,7 @@ impl CastforgeNativeApp {
         // 2. Flex Layout & Workbench Panel Controls
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.border))
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
@@ -168,7 +168,7 @@ impl CastforgeNativeApp {
         // 3. Live GPU Vector Icon & Typography Specimen
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.border))
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
@@ -1245,7 +1245,7 @@ impl CastforgeNativeApp {
         // 1. Workspace Trust & Pre-Trust Execution Gate
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.border))
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
@@ -1324,7 +1324,7 @@ impl CastforgeNativeApp {
         // 2. Mission Cost Budget Ceiling & Prompt-Cache Hit-Rate Monitor
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.border))
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
@@ -1373,7 +1373,7 @@ impl CastforgeNativeApp {
         // 2b. 20-Item Pre-Launch Reliability Stress Suite & Redacted Support Diagnostic Export
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.border))
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
@@ -1491,7 +1491,7 @@ impl CastforgeNativeApp {
         // 3. Complete 100-Rule Engineering Reliability & Safety Catalog
         egui::Frame::new()
             .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.border))
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {

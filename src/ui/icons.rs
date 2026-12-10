@@ -52,7 +52,7 @@ pub fn icon_button(
         ui.painter().rect_stroke(
             rect,
             egui::CornerRadius::same(7),
-            egui::Stroke::new(1.0, border_col),
+            egui::Stroke::new(1.0_f32, border_col),
             egui::StrokeKind::Inside,
         );
     }
@@ -475,7 +475,7 @@ pub fn paint_context_ring(
     track_color: egui::Color32,
     arc_color: egui::Color32,
 ) {
-    painter.circle_stroke(center, radius, egui::Stroke::new(1.6, track_color));
+    painter.circle_stroke(center, radius, egui::Stroke::new(1.6_f32, track_color));
     let clamped = pct.clamp(0.0, 100.0);
     if clamped <= 0.5 {
         return;
@@ -492,7 +492,7 @@ pub fn paint_context_ring(
             center.y + a.sin() * radius,
         ));
     }
-    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.8, arc_color)));
+    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.8_f32, arc_color)));
 }
 
 pub fn paint_user_avatar(painter: &egui::Painter, center: egui::Pos2, radius: f32) {
@@ -510,7 +510,7 @@ pub fn paint_user_avatar(painter: &egui::Painter, center: egui::Pos2, radius: f3
     painter.circle_stroke(
         center,
         radius,
-        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 22)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 22)),
     );
 }
 

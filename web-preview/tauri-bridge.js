@@ -153,7 +153,7 @@ export async function bridgeGitDiff() {
 
 export async function bridgeShellExec(command, approvedOverride = false) {
   if (isTauriDesktop()) {
-    try { return await tauriInvoke('shell_exec', { command }); } catch { /* fallback */ }
+    try { return await tauriInvoke('shell_exec', { command, approvedOverride }); } catch { /* fallback */ }
   }
   try {
     return await postJson('/api/shell-exec', { command, approvedOverride });
@@ -356,4 +356,21 @@ export async function bridgeRunReliabilitySuite() {
 export async function bridgeExportDiagnosticBundle() {
   if (isTauriDesktop()) return tauriInvoke('export_diagnostic_bundle');
   return postJson('/api/diagnostic-bundle', {});
+}
+
+export async function bridgeDiagnostics() {
+  try {
+    const res = await fetch('/api/diagnostics');
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function bridgeVaultLock() {
+  return postJson('/api/vault-lock', {});
+}
+
+export async function bridgeInlineEdit({ path, instruction, model }) {
+  return postJson('/api/inline-edit', { path, instruction, model });
 }

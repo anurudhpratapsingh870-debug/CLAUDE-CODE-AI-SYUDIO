@@ -202,7 +202,7 @@ export function buildScrubbedEnv(extraEnv = {}) {
 export function executeSandboxedCommand(
   workspaceRoot,
   rawCommand,
-  { timeoutMs = 25000, approvedOverride = false, signal = null, maxCaptureBytes = 64 * 1024, onChunk = null } = {}
+  { timeoutMs = 25000, approvedOverride = false, signal = null, maxCaptureBytes = 64 * 1024, onChunk = null, cwd = null } = {}
 ) {
   return new Promise((resolve) => {
     const emitChunk = (stream, rawText) => {
@@ -257,9 +257,10 @@ export function executeSandboxedCommand(
     const isWin = process.platform === 'win32';
     const bin = isWin ? 'cmd.exe' : '/bin/sh';
     const args = isWin ? ['/C', rawCommand] : ['-c', rawCommand];
+    const effectiveCwd = cwd && fs.existsSync(cwd) ? cwd : workspaceRoot;
 
     const child = spawn(bin, args, {
-      cwd: workspaceRoot,
+      cwd: effectiveCwd,
       env: buildScrubbedEnv(),
       detached: !isWin,
       stdio: ['ignore', 'pipe', 'pipe'],

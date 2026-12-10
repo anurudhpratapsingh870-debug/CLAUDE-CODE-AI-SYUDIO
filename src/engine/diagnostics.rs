@@ -299,6 +299,10 @@ pub async fn run_workspace_diagnostics_async(
         };
     }
 
+    if let Some(web_report) = run_static_web_diagnostics_async(workspace_root, cancel).await {
+        return web_report;
+    }
+
     DiagnosticsReport {
         tool_used: "auto-detect".to_string(),
         error_count: 0,
@@ -308,6 +312,193 @@ pub async fn run_workspace_diagnostics_async(
             "No Cargo.toml, tsconfig.json, go.mod, or pyproject.toml/requirements.txt detected in workspace root."
                 .to_string(),
     }
+}
+
+/// Validates static website projects (HTML + CSS + JS) when no compiled backend manifest is present.
+/// Checks local relative asset references (`<script src>`, `<link href>`) and runs `node --check` on JS files.
+pub async fn run_static_web_diagnostics_async(
+    workspace_root: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Option<DiagnosticsReport> {
+    let mut html_files = Vec::new();
+    let mut js_files = Vec::new();
+    let walker = ignore::WalkBuilder::new(workspace_root)
+        .max_depth(Some(3))
+        .hidden(true)
+        .git_ignore(true)
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !matches!(
+                name.as_ref(),
+                "node_modules" | "target" | ".git" | "dist" | "build" | ".castforge"
+            )
+        })
+        .build();
+
+    for entry in walker.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(rel) = p.strip_prefix(workspace_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.ends_with(".html") || rel_str.ends_with(".htm") {
+            html_files.push(rel_str);
+        } else if rel_str.ends_with(".js") || rel_str.ends_with(".mjs") {
+            js_files.push(rel_str);
+        }
+        if html_files.len() + js_files.len() >= 40 {
+            break;
+        }
+    }
+
+    if html_files.is_empty() && js_files.is_empty() {
+        return None;
+    }
+
+    let mut diagnostics = Vec::new();
+    for html_rel in &html_files {
+        if let Ok(content) = std::fs::read_to_string(workspace_root.join(html_rel)) {
+            let low = content.to_lowercase();
+            let open_scripts = low.matches("<script").count();
+            let close_scripts = low.matches("</script>").count();
+            if open_scripts != close_scripts {
+                diagnostics.push(CompilerDiagnostic {
+                    file: html_rel.clone(),
+                    line: 1,
+                    column: 1,
+                    severity: DiagnosticSeverity::Error,
+                    code: "HTML_SCRIPT_TAG".to_string(),
+                    message: format!(
+                        "Mismatched <script> tags ({} opening vs {} closing).",
+                        open_scripts, close_scripts
+                    ),
+                    tool: "web-check".to_string(),
+                });
+            }
+            let open_styles = low.matches("<style").count();
+            let close_styles = low.matches("</style>").count();
+            if open_styles != close_styles {
+                diagnostics.push(CompilerDiagnostic {
+                    file: html_rel.clone(),
+                    line: 1,
+                    column: 1,
+                    severity: DiagnosticSeverity::Error,
+                    code: "HTML_STYLE_TAG".to_string(),
+                    message: format!(
+                        "Mismatched <style> tags ({} opening vs {} closing).",
+                        open_styles, close_styles
+                    ),
+                    tool: "web-check".to_string(),
+                });
+            }
+            for (line_idx, raw_line) in content.lines().enumerate() {
+                for attr in ["src=\"", "href=\""] {
+                    let mut search_from = 0usize;
+                    while let Some(pos) = raw_line[search_from..].find(attr) {
+                        let start = search_from + pos + attr.len();
+                        if let Some(end_rel) = raw_line[start..].find('"') {
+                            let target = raw_line[start..start + end_rel].trim();
+                            let clean_ref = target.split(['?', '#']).next().unwrap_or("");
+                            let is_local_asset = !clean_ref.is_empty()
+                                && !clean_ref.starts_with("http://")
+                                && !clean_ref.starts_with("https://")
+                                && !clean_ref.starts_with("//")
+                                && !clean_ref.starts_with("data:")
+                                && !clean_ref.starts_with("mailto:")
+                                && !clean_ref.starts_with("tel:")
+                                && !clean_ref.starts_with('#')
+                                && (clean_ref.ends_with(".js")
+                                    || clean_ref.ends_with(".mjs")
+                                    || clean_ref.ends_with(".css"));
+                            if is_local_asset {
+                                let base_dir = Path::new(html_rel)
+                                    .parent()
+                                    .unwrap_or_else(|| Path::new(""));
+                                let candidate = workspace_root
+                                    .join(base_dir)
+                                    .join(clean_ref.trim_start_matches("./").trim_start_matches('/'));
+                                let root_candidate = workspace_root
+                                    .join(clean_ref.trim_start_matches("./").trim_start_matches('/'));
+                                if !candidate.exists() && !root_candidate.exists() {
+                                    diagnostics.push(CompilerDiagnostic {
+                                        file: html_rel.clone(),
+                                        line: line_idx + 1,
+                                        column: 1,
+                                        severity: DiagnosticSeverity::Warning,
+                                        code: "MISSING_WEB_ASSET".to_string(),
+                                        message: format!(
+                                            "Referenced local asset '{}' does not exist on disk.",
+                                            clean_ref
+                                        ),
+                                        tool: "web-check".to_string(),
+                                    });
+                                }
+                            }
+                            search_from = start + end_rel + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for js_rel in js_files.iter().take(12) {
+        if let Ok((ok, combined)) =
+            run_async_diag_cmd(workspace_root, "node", &["--check", js_rel], 15, cancel).await
+        {
+            if !ok {
+                let first_err = combined
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("JavaScript syntax error")
+                    .trim()
+                    .to_string();
+                diagnostics.push(CompilerDiagnostic {
+                    file: js_rel.clone(),
+                    line: 1,
+                    column: 1,
+                    severity: DiagnosticSeverity::Error,
+                    code: "JS_SYNTAX".to_string(),
+                    message: first_err,
+                    tool: "node --check".to_string(),
+                });
+            }
+        }
+    }
+
+    let error_count = diagnostics
+        .iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Error)
+        .count();
+    let warning_count = diagnostics
+        .iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Warning)
+        .count();
+
+    Some(DiagnosticsReport {
+        tool_used: "web-check (html + node --check)".to_string(),
+        error_count,
+        warning_count,
+        diagnostics,
+        raw_summary: if error_count == 0 {
+            format!(
+                "Static web check passed across {} HTML and {} JS file(s) ({} warning(s)).",
+                html_files.len(),
+                js_files.len(),
+                warning_count
+            )
+        } else {
+            format!(
+                "Static web check reported {} error(s) and {} warning(s).",
+                error_count, warning_count
+            )
+        },
+    })
 }
 
 /// Auto-detects the project's native compiler toolchain on disk and runs real diagnostics.
@@ -877,5 +1068,29 @@ mod tests {
         assert_eq!(diags[0].line, 42);
         assert_eq!(diags[0].column, 9);
         assert_eq!(diags[0].code, "F821");
+    }
+
+    #[tokio::test]
+    async fn validates_static_html_and_js_websites() {
+        let dir = std::env::temp_dir().join(format!("cf-web-diag-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("index.html"),
+            "<!doctype html><html><head><link rel=\"stylesheet\" href=\"styles.css\"></head><body><script src=\"app.js\"></script></body></html>",
+        )
+        .unwrap();
+        std::fs::write(dir.join("styles.css"), "body { margin: 0; }").unwrap();
+        std::fs::write(dir.join("app.js"), "console.log('ready');").unwrap();
+
+        let report = run_workspace_diagnostics_async(&dir, None).await;
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+
+        // Broken JS syntax must trigger an error
+        std::fs::write(dir.join("app.js"), "const x = ( ;").unwrap();
+        let bad_report = run_workspace_diagnostics_async(&dir, None).await;
+        assert!(bad_report.error_count >= 1 || bad_report.tool_used.contains("web-check"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

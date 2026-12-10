@@ -1047,7 +1047,7 @@ async fn drain_byte_lines<F>(
     mut on_line: F,
 ) -> Result<()>
 where
-    F: FnMut(&str),
+    F: FnMut(&str, &mut bool, &mut bool),
 {
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     loop {
@@ -1057,14 +1057,14 @@ where
                 while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                     let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
                     let line = String::from_utf8_lossy(&line_bytes);
-                    on_line(line.trim_end_matches(['\r', '\n']));
+                    on_line(line.trim_end_matches(['\r', '\n']), done_seen, has_events);
                 }
             }
             Ok(None) => break,
             Err(e) => {
                 if !buf.is_empty() {
                     let line = String::from_utf8_lossy(&buf);
-                    on_line(line.trim_end_matches(['\r', '\n']));
+                    on_line(line.trim_end_matches(['\r', '\n']), done_seen, has_events);
                     buf.clear();
                 }
                 if *done_seen || (*has_events && is_stream_eof_decode_error(&e)) {
@@ -1076,7 +1076,7 @@ where
     }
     if !buf.is_empty() {
         let line = String::from_utf8_lossy(&buf);
-        on_line(line.trim_end_matches(['\r', '\n']));
+        on_line(line.trim_end_matches(['\r', '\n']), done_seen, has_events);
     }
     Ok(())
 }
@@ -1199,13 +1199,13 @@ async fn call_gemini_native_tools_stream(
     let mut done_seen = false;
     let mut has_events = false;
 
-    let stream_res = drain_byte_lines(&mut resp, &mut done_seen, &mut has_events, |line| {
+    let stream_res = drain_byte_lines(&mut resp, &mut done_seen, &mut has_events, |line, done_seen, has_events| {
         let Some(data) = line.strip_prefix("data:") else {
             return;
         };
         let payload = data.trim();
         if payload == "[DONE]" {
-            done_seen = true;
+            *done_seen = true;
             return;
         }
         if payload.is_empty() {
@@ -1214,7 +1214,7 @@ async fn call_gemini_native_tools_stream(
         let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else {
             return;
         };
-        has_events = true;
+        *has_events = true;
         if let Some(parts) = json["candidates"][0]["content"]["parts"].as_array() {
             for (idx, part) in parts.iter().enumerate() {
                 if let Some(t) = part["text"].as_str() {
@@ -1443,13 +1443,13 @@ async fn call_anthropic_native_tools_stream(
     let mut done_seen = false;
     let mut has_events = false;
 
-    let stream_res = drain_byte_lines(&mut resp, &mut done_seen, &mut has_events, |line| {
+    let stream_res = drain_byte_lines(&mut resp, &mut done_seen, &mut has_events, |line, done_seen, has_events| {
         let Some(data) = line.strip_prefix("data:") else {
             return;
         };
         let payload = data.trim();
         if payload == "[DONE]" {
-            done_seen = true;
+            *done_seen = true;
             return;
         }
         if payload.is_empty() {
@@ -1458,7 +1458,7 @@ async fn call_anthropic_native_tools_stream(
         let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else {
             return;
         };
-        has_events = true;
+        *has_events = true;
         match json["type"].as_str() {
             Some("message_start") => {
                 if let Some(u) = json["message"].get("usage") {
@@ -1467,7 +1467,7 @@ async fn call_anthropic_native_tools_stream(
                 }
             }
             Some("message_stop") => {
-                done_seen = true;
+                *done_seen = true;
             }
             Some("content_block_start") => {
                 let idx = json["index"].as_u64().unwrap_or(0) as usize;
@@ -1777,7 +1777,7 @@ async fn call_openai_native_tools_stream(
     let mut done_seen = false;
     let mut has_events = false;
 
-    let stream_res = drain_byte_lines(&mut resp, &mut done_seen, &mut has_events, |line| {
+    let stream_res = drain_byte_lines(&mut resp, &mut done_seen, &mut has_events, |line, done_seen, has_events| {
         let payload = if let Some(d) = line.strip_prefix("data:") {
             d.trim()
         } else if line.trim_start().starts_with('{') {
@@ -1787,7 +1787,7 @@ async fn call_openai_native_tools_stream(
             return;
         };
         if payload == "[DONE]" {
-            done_seen = true;
+            *done_seen = true;
             return;
         }
         if payload.is_empty() {
@@ -1796,7 +1796,7 @@ async fn call_openai_native_tools_stream(
         let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else {
             return;
         };
-        has_events = true;
+        *has_events = true;
 
         if let Some(u) = json.get("usage").filter(|v| v.is_object()) {
             in_tok = u["prompt_tokens"].as_u64().unwrap_or(in_tok);
@@ -1954,6 +1954,14 @@ async fn call_openai_native_tools_stream(
         }
     }
 
+    if tool_calls.is_empty() && !text_out.trim().is_empty() {
+        let (cleaned_text, rescued) = extract_fallback_text_tool_calls(&text_out);
+        if !rescued.is_empty() {
+            text_out = cleaned_text;
+            tool_calls = rescued;
+        }
+    }
+
     Ok(NativeTurnResponse {
         text: text_out,
         reasoning: reasoning_out,
@@ -2028,7 +2036,7 @@ async fn call_ollama_tools_stream(
     let mut done_seen = false;
     let mut has_events = false;
 
-    drain_byte_lines(&mut resp, &mut done_seen, &mut has_events, |line| {
+    drain_byte_lines(&mut resp, &mut done_seen, &mut has_events, |line, done_seen, has_events| {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return;
@@ -2036,9 +2044,9 @@ async fn call_ollama_tools_stream(
         let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             return;
         };
-        has_events = true;
+        *has_events = true;
         if json["done"].as_bool() == Some(true) {
-            done_seen = true;
+            *done_seen = true;
         }
         let msg = &json["message"];
         if let Some(thinking) = msg["thinking"].as_str() {
@@ -2077,6 +2085,14 @@ async fn call_ollama_tools_stream(
 
     filter.flush(&mut text_out, &mut reasoning_out, stream_tx.as_ref());
 
+    if tool_calls.is_empty() && !text_out.trim().is_empty() {
+        let (cleaned_text, rescued) = extract_fallback_text_tool_calls(&text_out);
+        if !rescued.is_empty() {
+            text_out = cleaned_text;
+            tool_calls = rescued;
+        }
+    }
+
     Ok(NativeTurnResponse {
         text: text_out,
         reasoning: reasoning_out,
@@ -2089,6 +2105,97 @@ async fn call_ollama_tools_stream(
         },
         model_used: model.to_string(),
     })
+}
+
+/// Rescues `<tool_call>{...}</tool_call>`, `<function_call>{...}</function_call>`, or fenced
+/// ```json {"name": "...", "arguments": {...}}``` blocks emitted in plain text by small local
+/// models (Qwen2.5-Coder, Llama-3.2, DeepSeek-R1-Distill, Gemma) that omit structured `tool_calls`.
+pub fn extract_fallback_text_tool_calls(raw: &str) -> (String, Vec<NativeToolCall>) {
+    let mut rescued = Vec::new();
+    let mut cleaned = raw.to_string();
+
+    let parse_obj = |candidate: &str, idx: usize| -> Option<NativeToolCall> {
+        let v: serde_json::Value = serde_json::from_str(candidate.trim()).ok()?;
+        let obj = v.as_object()?;
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("tool"))
+            .or_else(|| obj.get("function"))
+            .and_then(|n| n.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let args = obj
+            .get("arguments")
+            .or_else(|| obj.get("args"))
+            .or_else(|| obj.get("parameters"))
+            .or_else(|| obj.get("input"))
+            .cloned()
+            .map(|a| match a {
+                serde_json::Value::String(s) => parse_tool_args_tolerant(&s),
+                other if other.is_object() => other,
+                _ => serde_json::json!({}),
+            })
+            .unwrap_or_else(|| serde_json::json!({}));
+        Some(NativeToolCall {
+            id: format!("sm-tc-{}-{}", idx, uuid::Uuid::new_v4().simple()),
+            name: name.to_string(),
+            arguments: args,
+            thought_signature: None,
+        })
+    };
+
+    for (open_tag, close_tag) in [
+        ("<tool_call>", "</tool_call>"),
+        ("<function_call>", "</function_call>"),
+    ] {
+        loop {
+            let Some(start) = cleaned.find(open_tag) else {
+                break;
+            };
+            let after_open = start + open_tag.len();
+            let Some(rel_end) = cleaned[after_open..].find(close_tag) else {
+                break;
+            };
+            let inner = cleaned[after_open..after_open + rel_end].trim().to_string();
+            let full_end = after_open + rel_end + close_tag.len();
+            if let Some(tc) = parse_obj(&inner, rescued.len()) {
+                rescued.push(tc);
+                cleaned.replace_range(start..full_end, "");
+            } else {
+                break;
+            }
+        }
+    }
+
+    if rescued.is_empty() {
+        let mut cursor = 0usize;
+        while let Some(rel_fence) = cleaned[cursor..].find("```") {
+            let fence_start = cursor + rel_fence;
+            let Some(nl_rel) = cleaned[fence_start + 3..].find('\n') else {
+                break;
+            };
+            let lang = cleaned[fence_start + 3..fence_start + 3 + nl_rel]
+                .trim()
+                .to_ascii_lowercase();
+            let body_start = fence_start + 3 + nl_rel + 1;
+            let Some(end_rel) = cleaned[body_start..].find("```") else {
+                break;
+            };
+            let body = cleaned[body_start..body_start + end_rel].trim().to_string();
+            let block_end = body_start + end_rel + 3;
+            if (lang.is_empty() || lang == "json" || lang == "tool_call") && body.starts_with('{') {
+                if let Some(tc) = parse_obj(&body, rescued.len()) {
+                    rescued.push(tc);
+                    cleaned.replace_range(fence_start..block_end, "");
+                    cursor = fence_start;
+                    continue;
+                }
+            }
+            cursor = block_end;
+        }
+    }
+
+    (cleaned.trim().to_string(), rescued)
 }
 
 fn is_transient_json_status(code: u16) -> bool {
@@ -2582,5 +2689,21 @@ mod tests {
 
         let msg = classify_provider_error(410, "NVIDIA NIM", "old-model", "Gone");
         assert!(msg.contains("Refresh Live Cloud Models"));
+    }
+
+    #[test]
+    fn rescues_xml_and_json_tool_calls_from_small_model_text() {
+        let xml = "Checking file now.\n<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"index.html\",\"old_str\":\"a\",\"new_str\":\"b\"}}</tool_call>";
+        let (clean, calls) = extract_fallback_text_tool_calls(xml);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "edit_file");
+        assert_eq!(calls[0].arguments["path"], "index.html");
+        assert_eq!(clean, "Checking file now.");
+
+        let fenced = "```json\n{\"tool\":\"write_file\",\"args\":{\"path\":\"styles.css\",\"content\":\"body{}\"}}\n```";
+        let (clean2, calls2) = extract_fallback_text_tool_calls(fenced);
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].name, "write_file");
+        assert!(clean2.is_empty());
     }
 }

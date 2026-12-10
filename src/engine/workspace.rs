@@ -101,9 +101,16 @@ pub enum DiffKind {
 
 /// Opens the native Windows 11 IFileDialog folder picker using `rfd`.
 pub fn pick_local_folder() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_title("Open Workspace Folder in Castforge Native")
-        .pick_folder()
+    #[cfg(feature = "desktop-gui")]
+    {
+        rfd::FileDialog::new()
+            .set_title("Open Workspace Folder in Castforge Native")
+            .pick_folder()
+    }
+    #[cfg(not(feature = "desktop-gui"))]
+    {
+        std::env::current_dir().ok()
+    }
 }
 
 /// Returns `true` if a workspace-relative path targets secrets, Git hooks/config,

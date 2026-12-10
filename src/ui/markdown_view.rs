@@ -689,7 +689,7 @@ fn append_styled_segment(
             color,
             italics: italic,
             strikethrough: if strikethrough {
-                egui::Stroke::new(1.0, color)
+                egui::Stroke::new(1.0_f32, color)
             } else {
                 egui::Stroke::NONE
             },
@@ -733,7 +733,6 @@ pub fn build_highlighted_code_job(
                         ..Default::default()
                     },
                 );
-                i = bytes.len();
                 break;
             }
 

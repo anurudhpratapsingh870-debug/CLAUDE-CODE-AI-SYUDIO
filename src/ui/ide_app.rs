@@ -32,7 +32,7 @@ use crate::engine::llm_router::{
     estimated_context_window, ping_model_route, route_has_credentials, AutonomousFileEdit,
     ImageAttachment, ModelRoute, StreamDelta,
 };
-use crate::engine::mcp_client::{load_mcp_config, probe_all_mcp_servers, McpServerStatus};
+use crate::engine::mcp_client::{probe_all_mcp_servers, McpServerStatus};
 use crate::engine::pty_terminal::{PersistentPtySession, PtyShellKind};
 use crate::engine::reliability_guard::{
     inspect_workspace_trust_risks, is_workspace_trusted, revoke_workspace_trust, trust_workspace,
@@ -193,6 +193,7 @@ pub(super) enum BgEvent {
 pub struct CastforgeNativeApp {
     pub(super) tokio_handle: Handle,
     pub(super) tray: WindowsTrayHandle,
+    #[allow(dead_code)]
     pub(super) renderer_label: &'static str,
 
     // Persisted User Preferences
@@ -201,6 +202,7 @@ pub struct CastforgeNativeApp {
     // Appearance & Navigation
     pub(super) theme_mode: ThemeMode,
     pub(super) rail_open: bool,
+    #[allow(dead_code)]
     pub(super) rail_more_open: bool,
     pub(super) primary_view: PrimaryView,
     pub(super) nav_history: Vec<PrimaryView>,
@@ -821,7 +823,7 @@ impl CastforgeNativeApp {
 
     pub(super) fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<egui::DroppedFile> = ctx.input(|i| i.raw.dropped_files.clone());
-        let frame_nr = ctx.cumulative_frame_nr();
+        let frame_nr = ctx.cumulative_pass_nr();
         self.ingest_dropped_files(dropped, frame_nr);
     }
 
@@ -974,6 +976,7 @@ impl CastforgeNativeApp {
         self.navigate_to(PrimaryView::Thread(new_id));
     }
 
+    #[allow(dead_code)]
     pub(super) fn open_offline_scratch_workspace(&mut self) {
         let scratch = default_projects_parent_dir().join("Scratch");
         match std::fs::create_dir_all(&scratch) {
@@ -1138,7 +1141,10 @@ impl CastforgeNativeApp {
                 self.workspace_trusted = true;
                 self.workspace_trust_report = inspect_workspace_trust_risks(&root);
                 self.trust_banner_dismissed = true;
-                self.set_notice("Workspace trusted. MCP connectors, RunCommand hooks, and workflows are now enabled.", false);
+                self.set_notice(
+                    "Workspace trusted. MCP connectors, RunCommand hooks, and workflows are now enabled.".to_string(),
+                    false,
+                );
                 self.trigger_mcp_probe();
                 if self.workflows.iter().any(|w| {
                     w.enabled && matches!(w.trigger, WorkflowTriggerKind::LocalWebhook { .. })
@@ -1161,7 +1167,10 @@ impl CastforgeNativeApp {
                 self.trust_banner_dismissed = false;
                 self.permission_mode = PermissionMode::Ask;
                 self.mcp_statuses.clear();
-                self.set_notice("Workspace trust revoked. Returned to Safe Mode (Ask before edits/commands; repo MCP & shell hooks paused).", false);
+                self.set_notice(
+                    "Workspace trust revoked. Returned to Safe Mode (Ask before edits/commands; repo MCP & shell hooks paused).".to_string(),
+                    false,
+                );
             }
             Err(e) => self.set_notice(format!("Could not revoke workspace trust: {}", e), true),
         }
@@ -1705,6 +1714,20 @@ impl CastforgeNativeApp {
             }
         }
 
+        let prior_history_pairs: Vec<(String, String)> = self
+            .sessions
+            .iter()
+            .find(|s| s.id == thread_id)
+            .map(|t| {
+                let take_len = t.messages.len().saturating_sub(1);
+                let start = take_len.saturating_sub(12);
+                t.messages[start..take_len]
+                    .iter()
+                    .map(|m| (m.role.clone(), m.content.chars().take(1800).collect()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let context_prompt = self
             .sessions
             .iter()
@@ -1874,6 +1897,7 @@ impl CastforgeNativeApp {
             mission_budget_usd: self.mission_budget_usd,
             subagent_depth: 0,
             pre_shell_snapshot_taken: Arc::new(AtomicBool::new(false)),
+            prior_history: prior_history_pairs,
         };
 
         self.tokio_handle.spawn(async move {
@@ -2466,7 +2490,9 @@ impl CastforgeNativeApp {
                     }
                     self.persist_workflows();
                     if let Some(root) = &self.workspace_root {
-                        merge_disk_refresh_preserving_dirty(&mut self.files, root);
+                        if let Ok(refreshed) = merge_disk_refresh_preserving_dirty(root, &self.files) {
+                            self.files = refreshed;
+                        }
                     }
                     self.trigger_repo_index();
                     self.trigger_diagnostics();
@@ -2547,13 +2573,14 @@ impl CastforgeNativeApp {
                             self.launch_workflow_pipeline(pos, "DAEMON_AUTO_TRIGGER".to_string());
                         }
                     } else if !self.is_running_mission {
-                        let now_epoch = Utc::now().timestamp();
+                        let now = Utc::now();
+                        let now_epoch = now.timestamp();
                         let mut fired_auto: Option<(String, PermissionMode)> = None;
                         for item in &mut self.automations {
-                            if is_automation_due(item, now_epoch) {
+                            if is_automation_due(item, now) {
                                 item.last_run_epoch_secs = Some(now_epoch);
                                 item.last_run_at =
-                                    Some(Utc::now().format("%H:%M UTC").to_string());
+                                    Some(now.format("%H:%M UTC").to_string());
                                 item.last_status = "running".to_string();
                                 fired_auto = Some((item.prompt.clone(), item.permission_mode));
                                 break;
@@ -3318,7 +3345,7 @@ impl CastforgeNativeApp {
         // Directly monitor drag-and-drop file/screenshot events in the composer
         let dropped_in_composer = ui.input(|i| i.raw.dropped_files.clone());
         if !dropped_in_composer.is_empty() {
-            let frame_nr = ui.ctx().cumulative_frame_nr();
+            let frame_nr = ui.ctx().cumulative_pass_nr();
             self.ingest_dropped_files(dropped_in_composer, frame_nr);
         }
         let hovering_drop_files = ui.input(|i| !i.raw.hovered_files.is_empty());
@@ -4483,7 +4510,7 @@ impl CastforgeNativeApp {
                             "Review all modified files in src/usage/ for parameterized queries, escaping, and edge cases.",
                         ),
                         (
-                            StudioIcon::Terminal,
+                            StudioIcon::Laptop,
                             egui::Color32::from_rgb(124, 92, 224),
                             "Run tests & self-heal",
                             "Execute test suite in isolated worktree and patch any failing assertions automatically.",
@@ -6694,7 +6721,7 @@ impl CastforgeNativeApp {
                                                         .color(palette.ink),
                                                     )
                                                     .fill(palette.surface)
-                                                    .stroke(egui::Stroke::new(1.0, palette.border))
+                                                    .stroke(egui::Stroke::new(1.0_f32, palette.border))
                                                     .corner_radius(egui::CornerRadius::same(7)),
                                                 )
                                                 .clicked()
@@ -6710,7 +6737,7 @@ impl CastforgeNativeApp {
                                                             .color(palette.teal_fg),
                                                     )
                                                     .fill(palette.surface)
-                                                    .stroke(egui::Stroke::new(1.0, palette.border))
+                                                    .stroke(egui::Stroke::new(1.0_f32, palette.border))
                                                     .corner_radius(egui::CornerRadius::same(7)),
                                                 )
                                                 .clicked()
@@ -6725,7 +6752,7 @@ impl CastforgeNativeApp {
                                                         .color(palette.ink),
                                                 )
                                                 .fill(palette.surface)
-                                                .stroke(egui::Stroke::new(1.0, palette.border))
+                                                .stroke(egui::Stroke::new(1.0_f32, palette.border))
                                                 .corner_radius(egui::CornerRadius::same(7)),
                                             )
                                             .clicked()
@@ -6792,7 +6819,7 @@ impl CastforgeNativeApp {
             flex_centered_container(ui, box_max_w, |ui| {
                 egui::Frame::new()
                     .fill(palette.surface)
-                    .stroke(egui::Stroke::new(1.0, palette.amber_fg))
+                    .stroke(egui::Stroke::new(1.0_f32, palette.amber_fg))
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(14, 8))
                     .show(ui, |ui| {
@@ -6891,7 +6918,7 @@ impl CastforgeNativeApp {
                 ui.allocate_ui(egui::vec2(card_w, 0.0), |ui| {
                     egui::Frame::new()
                         .fill(palette.surface)
-                        .stroke(egui::Stroke::new(2.0, palette.accent))
+                        .stroke(egui::Stroke::new(2.0_f32, palette.accent))
                         .corner_radius(egui::CornerRadius::same(16))
                         .inner_margin(egui::Margin::symmetric(20, 18))
                         .show(ui, |ui| {
@@ -7086,7 +7113,7 @@ impl eframe::App for CastforgeNativeApp {
             && self
                 .workflows
                 .iter()
-                .any(|w| w.enabled && !matches!(w.trigger, WorkflowTriggerKind::Manual))
+                .any(|w| w.enabled && !matches!(w.trigger, WorkflowTriggerKind::ManualOnly))
         {
             ctx.request_repaint_after(Duration::from_secs(15));
         }
@@ -7722,7 +7749,7 @@ fn render_coordinator_topology_panel(
                                                         ui.painter().circle_stroke(
                                                             dot_rect.center(),
                                                             3.8,
-                                                            egui::Stroke::new(1.5, p.ink_muted),
+                                                            egui::Stroke::new(1.5_f32, p.ink_muted),
                                                         );
                                                     } else {
                                                         let dc = if status == "review_ready" {

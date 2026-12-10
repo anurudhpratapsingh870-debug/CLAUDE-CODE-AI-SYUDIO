@@ -1,4 +1,6 @@
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +11,7 @@ pub enum TrayAction {
     Quit,
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub struct WindowsTrayHandle {
     _tray: Option<TrayIcon>,
     show_id: MenuId,
@@ -17,6 +20,10 @@ pub struct WindowsTrayHandle {
     quit_id: MenuId,
 }
 
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub struct WindowsTrayHandle;
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl WindowsTrayHandle {
     /// Initializes the native Windows 11 system tray icon and context menu.
     pub fn initialize() -> Self {
@@ -72,6 +79,17 @@ impl WindowsTrayHandle {
     }
 }
 
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+impl WindowsTrayHandle {
+    pub fn initialize() -> Self {
+        Self
+    }
+
+    pub fn poll_action(&self) -> Option<TrayAction> {
+        None
+    }
+}
+
 /// Reports the active GPU presentation backend without altering DWM client margins.
 pub fn detect_renderer_label(cc: &eframe::CreationContext<'_>) -> &'static str {
     if cc.wgpu_render_state.is_some() {
@@ -99,6 +117,7 @@ pub fn build_castforge_window_icon() -> eframe::egui::IconData {
 }
 
 /// Generates a clean 16x16 RGBA icon in memory for the Windows system tray.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn build_castforge_rgba_icon() -> Icon {
     let size = 16usize;
     let rgba = generate_castforge_icon_rgba(size);

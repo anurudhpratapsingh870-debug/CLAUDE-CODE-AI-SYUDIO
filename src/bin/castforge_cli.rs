@@ -29,11 +29,12 @@ use castforge_native::engine::workflows::{
     save_workflows, spawn_localhost_webhook_listener, WorkflowTriggerKind,
 };
 use castforge_native::engine::workspace::load_workspace_from_disk;
+use castforge_native::ui::webview_host::spawn_embedded_engine_server;
 use chrono::Utc;
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
@@ -292,6 +293,16 @@ async fn main() {
         }
         "doctor" => {
             run_doctor(&default_root).await;
+        }
+        "serve" => {
+            let opts = parse_cli_options(&args[1..], ReasoningEffort::Medium);
+            let root = opts.workspace_override.unwrap_or(default_root);
+            run_headless_http_server(root).await;
+        }
+        "audit-backend" | "audit" => {
+            let opts = parse_cli_options(&args[1..], ReasoningEffort::Medium);
+            let root = opts.workspace_override.unwrap_or(default_root);
+            run_live_backend_post_build_audit(&root).await;
         }
         _ => {
             print_help();
@@ -659,6 +670,10 @@ async fn run_interactive_repl(
             run_doctor(&workspace_root).await;
             continue;
         }
+        if input == "/audit" {
+            run_live_backend_post_build_audit(&workspace_root).await;
+            continue;
+        }
 
         let (raw_brief, effective_mode, swarm) = if let Some(rest) = input.strip_prefix("/swarm ") {
             (rest.trim(), PermissionMode::Auto, true)
@@ -954,7 +969,6 @@ async fn run_headless_workflow_daemon(workspace_root: &Path) {
     let handle = tokio::runtime::Handle::current();
     let (webhook_tx, mut webhook_rx) = mpsc::unbounded_channel::<(String, String)>();
     let mut workflows = load_workflows(workspace_root);
-    let mut automations = load_automations(workspace_root);
     let mut bound_ports: HashSet<u16> = HashSet::new();
     for wf in &workflows {
         if wf.enabled {
@@ -997,7 +1011,7 @@ async fn run_headless_workflow_daemon(workspace_root: &Path) {
             }
             _ = ticker.tick() => {
                 workflows = load_workflows(workspace_root);
-                automations = load_automations(workspace_root);
+                let mut automations = load_automations(workspace_root);
                 let root_clone = workspace_root.to_path_buf();
                 let prev_index = repo_index.clone();
                 if let Ok(rebuilt) = tokio::task::spawn_blocking(move || {
@@ -1228,7 +1242,851 @@ fn print_help() {
     println!("  castforge checkpoints                          List saved workspace checkpoints");
     println!("  castforge restore <id>                         One-click full workspace rollback");
     println!("  castforge doctor                               Verify vault keys, Git, MCP, hooks, and compiler");
+    println!("  castforge serve [--dir <path>]                 Start embedded Rust HTTP+RPC Engine Server");
+    println!("  castforge audit-backend                        Boot embedded Rust HTTP server & run live API audit");
     println!("Flags: --model <id|slug>  --effort <low|medium|high|extra-high>  --mode <plan|ask|auto>  --web  --dir <path>");
+}
+
+async fn run_headless_http_server(workspace_root: PathBuf) {
+    let handle = tokio::runtime::Handle::current();
+    match spawn_embedded_engine_server(Some(workspace_root.clone()), handle) {
+        Ok((url, _last_activity)) => {
+            println!("Castforge Native Rust HTTP+RPC Engine Server running at: {}", url);
+            println!("Workspace: {}", workspace_root.display());
+            println!("Press Ctrl+C to stop.");
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        Err(e) => {
+            eprintln!("Failed starting embedded Rust HTTP server: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_live_backend_post_build_audit(workspace_root: &Path) {
+    let audit_t0 = Instant::now();
+    println!("=========================================================================");
+    println!(" Castforge Native Rust 20-Scenario Multi-Situation Stress & Benchmark");
+    println!("=========================================================================");
+    let temp_dir = std::env::temp_dir().join(format!(
+        "castforge-rust-audit-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let orig_hello = "pub fn greet() -> &'static str {\n    \"hello\"\n}\n";
+    let _ = std::fs::write(temp_dir.join("hello.rs"), orig_hello);
+    let _ = std::fs::write(temp_dir.join(".env"), "SECRET_KEY=sk-topsecret1234567890\n");
+
+    let handle = tokio::runtime::Handle::current();
+    let (base_url, _) = match spawn_embedded_engine_server(Some(temp_dir.clone()), handle) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("FAIL: Could not start embedded Rust HTTP server: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let host_only = base_url.trim_start_matches("http://").to_string();
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .expect("reqwest client");
+    let mut passed = 0usize;
+    let mut total = 0usize;
+
+    // 1. Server Boot & Heartbeat
+    total += 1;
+    let t = Instant::now();
+    let hb = client
+        .get(format!("{}/api/heartbeat", base_url))
+        .send()
+        .await
+        .expect("heartbeat");
+    assert!(hb.status().is_success(), "heartbeat 200");
+    println!(
+        "  [PASS 01/25] Embedded Rust HTTP+RPC Server Boot & Heartbeat ({}) [{}ms]",
+        base_url,
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 2. Cold Workspace State & BM25 Index + SHA-256 Integrity
+    total += 1;
+    let t = Instant::now();
+    let state_resp = client
+        .get(format!("{}/api/desktop-state", base_url))
+        .send()
+        .await
+        .expect("GET /api/desktop-state");
+    assert!(state_resp.status().is_success(), "GET /api/desktop-state");
+    let state_json: serde_json::Value = state_resp.json().await.expect("state json");
+    let files_arr = state_json["files"].as_array().expect("files array");
+    assert_eq!(files_arr.len(), 1, ".env must be excluded from indexed files");
+    assert!(
+        files_arr[0]["sha256"].as_str().map(|s| s.len() == 16).unwrap_or(false),
+        "16-char sha256 present"
+    );
+    let models_arr = state_json["models"].as_array().expect("models array");
+    assert!(!models_arr.is_empty(), "models array must be non-empty");
+    assert!(models_arr[0]["ready"].is_boolean(), "model ready boolean present");
+    assert!(state_json["cwd"].is_string(), "cwd string present");
+    assert!(state_json["workflows"].is_array() && state_json["mcpServers"].is_array());
+    println!(
+        "  [PASS 02/25] Cold Workspace State, Models Catalog & BM25 Index (.env excluded) [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 3. Safe Mode (Untrusted Workspace) Enforcement Across Shell, Stream, Workflows & MCP
+    total += 1;
+    let t = Instant::now();
+    let untrust_resp = client
+        .post(format!("{}/api/trust-workspace", base_url))
+        .json(&serde_json::json!({ "trusted": false }))
+        .send()
+        .await
+        .expect("revoke trust");
+    assert!(untrust_resp.status().is_success());
+
+    let untrusted_sh = client
+        .post(format!("{}/api/shell", base_url))
+        .json(&serde_json::json!({ "command": "echo should_not_run" }))
+        .send()
+        .await
+        .expect("untrusted shell");
+    assert_eq!(untrusted_sh.status().as_u16(), 403, "untrusted shell must return 403");
+
+    let untrusted_sse = client
+        .post(format!("{}/api/shell-stream", base_url))
+        .json(&serde_json::json!({ "command": "echo should_not_stream" }))
+        .send()
+        .await
+        .expect("untrusted shell-stream")
+        .text()
+        .await
+        .expect("sse text");
+    assert!(untrusted_sse.contains("\"blocked\":true"), "untrusted shell-stream must block");
+
+    let untrusted_wf = client
+        .post(format!("{}/api/workflows/run", base_url))
+        .json(&serde_json::json!({ "id": "wf-1" }))
+        .send()
+        .await
+        .expect("untrusted workflow");
+    assert_eq!(untrusted_wf.status().as_u16(), 403, "untrusted workflow must return 403");
+
+    let untrusted_mcp = client
+        .post(format!("{}/api/mcp/probe", base_url))
+        .json(&serde_json::json!({ "id": "mcp-1" }))
+        .send()
+        .await
+        .expect("untrusted mcp");
+    assert_eq!(untrusted_mcp.status().as_u16(), 403, "untrusted mcp must return 403");
+    println!(
+        "  [PASS 03/25] Safe Mode (Untrusted Workspace) Blocks Shell, Stream, Workflows & MCP [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 4. Workspace Trust Grant
+    total += 1;
+    let t = Instant::now();
+    let trust_resp = client
+        .post(format!("{}/api/trust-workspace", base_url))
+        .json(&serde_json::json!({ "trusted": true }))
+        .send()
+        .await
+        .expect("POST /api/trust-workspace");
+    assert!(trust_resp.status().is_success(), "POST /api/trust-workspace");
+    let trust_json: serde_json::Value = trust_resp.json().await.expect("trust json");
+    assert_eq!(trust_json["trust"]["trusted"].as_bool(), Some(true));
+    println!(
+        "  [PASS 04/25] Workspace Trust Grant (trusted=true persisted) [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 5. HardDeny Destructive Command Guard (Even with approvedOverride=true)
+    total += 1;
+    let t = Instant::now();
+    let deny_resp: serde_json::Value = client
+        .post(format!("{}/api/shell", base_url))
+        .json(&serde_json::json!({ "command": "rm -rf /", "approvedOverride": true }))
+        .send()
+        .await
+        .expect("hard deny")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(deny_resp["blocked"].as_bool(), Some(true));
+    assert_eq!(deny_resp["hardDeny"].as_bool(), Some(true));
+    println!(
+        "  [PASS 05/25] HardDeny Command Guard Blocks Destructive Commands (rm -rf /) [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 6. RequireApproval Gate + Explicit User Confirmation Override
+    total += 1;
+    let t = Instant::now();
+    let ask_resp: serde_json::Value = client
+        .post(format!("{}/api/shell", base_url))
+        .json(&serde_json::json!({ "command": "git push --force origin main", "approvedOverride": false }))
+        .send()
+        .await
+        .expect("require approval")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(ask_resp["blocked"].as_bool(), Some(true));
+    assert_eq!(ask_resp["requiresApproval"].as_bool(), Some(true));
+    println!(
+        "  [PASS 06/25] Interactive Approval Gate Flags Risky Commands (requiresApproval=true) [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 7. Path Traversal & Protected Secret/Hook File Guard (.env, ../, .git/hooks)
+    total += 1;
+    let t = Instant::now();
+    let trav_read = client
+        .get(format!("{}/api/file-read?path=..%2F..%2Fetc%2Fpasswd", base_url))
+        .send()
+        .await
+        .expect("traversal read");
+    assert_eq!(trav_read.status().as_u16(), 400, "path traversal must return 400");
+
+    let env_read = client
+        .get(format!("{}/api/file-read?path=.env", base_url))
+        .send()
+        .await
+        .expect(".env read");
+    assert_eq!(env_read.status().as_u16(), 403, ".env read must return 403");
+
+    let hook_write = client
+        .post(format!("{}/api/file-save", base_url))
+        .json(&serde_json::json!({ "path": ".git/hooks/pre-commit", "content": "#!/bin/sh\nid" }))
+        .send()
+        .await
+        .expect("hook write");
+    assert_eq!(hook_write.status().as_u16(), 403, ".git/hooks write must return 403");
+
+    let env_del = client
+        .post(format!("{}/api/file-delete", base_url))
+        .json(&serde_json::json!({ "path": ".env" }))
+        .send()
+        .await
+        .expect(".env delete");
+    assert_eq!(env_del.status().as_u16(), 403, ".env delete must return 403");
+
+    let env_ren = client
+        .post(format!("{}/api/file-rename", base_url))
+        .json(&serde_json::json!({ "from": ".env", "to": "leaked.txt" }))
+        .send()
+        .await
+        .expect(".env rename");
+    assert_eq!(env_ren.status().as_u16(), 403, ".env rename must return 403");
+    println!(
+        "  [PASS 07/25] Path Traversal & Protected Secret/Hook File Guard (.env, ../, .git/hooks) [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 8. Atomic File Write + Read + Optimistic Concurrency 409 CONFLICT Guard
+    total += 1;
+    let t = Instant::now();
+    let write_resp = client
+        .post(format!("{}/api/file-save", base_url))
+        .json(&serde_json::json!({
+            "path": "notes.txt",
+            "content": "line 1\nline 2\n"
+        }))
+        .send()
+        .await
+        .expect("POST /api/file-save");
+    assert!(write_resp.status().is_success());
+    let write_json: serde_json::Value = write_resp.json().await.expect("write json");
+    let saved_sha = write_json["sha256"].as_str().expect("saved sha256").to_string();
+
+    let conflict_resp = client
+        .post(format!("{}/api/file-save", base_url))
+        .json(&serde_json::json!({
+            "path": "notes.txt",
+            "content": "stale overwrite",
+            "expectedSha256": "00000000deadbeef"
+        }))
+        .send()
+        .await
+        .expect("POST /api/file-save conflict");
+    assert_eq!(conflict_resp.status().as_u16(), 409, "Expected 409 on sha256 mismatch");
+    let conflict_json: serde_json::Value = conflict_resp.json().await.expect("conflict json");
+    assert_eq!(conflict_json["currentHash"].as_str(), Some(saved_sha.as_str()));
+    println!(
+        "  [PASS 08/25] Atomic File Save + Optimistic Concurrency 409 CONFLICT Guard [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 9. File Rename & File Delete
+    total += 1;
+    let t = Instant::now();
+    let rename_resp = client
+        .post(format!("{}/api/file-rename", base_url))
+        .json(&serde_json::json!({
+            "oldPath": "notes.txt",
+            "newPath": "sub/notes-renamed.txt"
+        }))
+        .send()
+        .await
+        .expect("POST /api/file-rename");
+    assert!(rename_resp.status().is_success(), "POST /api/file-rename");
+    let del_resp = client
+        .post(format!("{}/api/file-delete", base_url))
+        .json(&serde_json::json!({ "path": "sub/notes-renamed.txt" }))
+        .send()
+        .await
+        .expect("POST /api/file-delete");
+    assert!(del_resp.status().is_success(), "POST /api/file-delete");
+    println!(
+        "  [PASS 09/25] Confined Subdirectory File Rename & Delete [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 10. Cross-Origin CSRF Mutation Guard
+    total += 1;
+    let t = Instant::now();
+    let csrf_resp = client
+        .post(format!("{}/api/file-save", base_url))
+        .header("Host", &host_only)
+        .header("Origin", "https://evil.attacker.example")
+        .json(&serde_json::json!({ "path": "pwned.txt", "content": "hacked" }))
+        .send()
+        .await
+        .expect("csrf check");
+    assert_eq!(csrf_resp.status().as_u16(), 403, "cross-origin POST must return 403");
+    println!(
+        "  [PASS 10/25] Cross-Origin CSRF Mutation Protection (403 Forbidden) [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 11. Encrypted Git Vault Lifecycle (AES-256-GCM + PBKDF2-HMAC-SHA256 600,000 Iterations)
+    total += 1;
+    let t = Instant::now();
+    let enc_resp = client
+        .post(format!("{}/api/vault-encrypt", base_url))
+        .json(&serde_json::json!({
+            "provider": "openai_api_key",
+            "api_key": "sk-proj-testvaultkey9988776655",
+            "pin": "4826",
+            "passphrase": "castforge-audit-pass"
+        }))
+        .send()
+        .await
+        .expect("vault encrypt");
+    assert!(enc_resp.status().is_success(), "vault encrypt 200");
+
+    let status_json: serde_json::Value = client
+        .get(format!("{}/api/vault-status", base_url))
+        .send()
+        .await
+        .expect("vault status")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(status_json["exists"].as_bool(), Some(true));
+    assert_eq!(status_json["cipher"].as_str(), Some("AES-256-GCM"));
+
+    let unlock_ok = client
+        .post(format!("{}/api/vault-verify-pin", base_url))
+        .json(&serde_json::json!({ "pin": "4826", "passphrase": "castforge-audit-pass" }))
+        .send()
+        .await
+        .expect("vault unlock");
+    assert!(unlock_ok.status().is_success(), "vault unlock with correct PIN");
+    println!(
+        "  [PASS 11/25] Encrypted Git Vault Lifecycle (AES-256-GCM + PBKDF2 600k Unlocks) [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 12. Vault PIN Brute-Force Rate-Limit Lockout (8 Failures -> 429 Too Many Requests)
+    total += 1;
+    let t = Instant::now();
+    for _ in 0..8 {
+        let bad = client
+            .post(format!("{}/api/vault-verify-pin", base_url))
+            .json(&serde_json::json!({ "pin": "0000", "passphrase": "wrong" }))
+            .send()
+            .await
+            .expect("bad pin");
+        assert_eq!(bad.status().as_u16(), 403);
+    }
+    let locked = client
+        .post(format!("{}/api/vault-verify-pin", base_url))
+        .json(&serde_json::json!({ "pin": "4826", "passphrase": "castforge-audit-pass" }))
+        .send()
+        .await
+        .expect("locked pin");
+    assert_eq!(locked.status().as_u16(), 429, "9th attempt must return 429 lockout");
+    println!(
+        "  [PASS 12/25] Vault PIN Brute-Force Rate-Limit Lockout (429 Too Many Requests) [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 13. Disk Checkpoint Snapshot & Full Workspace Rollback Recovery
+    total += 1;
+    let t = Instant::now();
+    let cp_resp: serde_json::Value = client
+        .post(format!("{}/api/checkpoints", base_url))
+        .json(&serde_json::json!({ "label": "Pre-corruption baseline" }))
+        .send()
+        .await
+        .expect("POST /api/checkpoints")
+        .json()
+        .await
+        .expect("cp json");
+    let cp_id = cp_resp["checkpoint"]["id"].as_str().expect("cp id").to_string();
+
+    // Corrupt hello.rs via /api/file-save
+    let _ = client
+        .post(format!("{}/api/file-save", base_url))
+        .json(&serde_json::json!({ "path": "hello.rs", "content": "CORRUPTED_FILE_CONTENT" }))
+        .send()
+        .await
+        .expect("corrupt hello.rs");
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.join("hello.rs")).unwrap(),
+        "CORRUPTED_FILE_CONTENT"
+    );
+
+    // Restore checkpoint and verify byte-for-byte recovery
+    let restore_resp = client
+        .post(format!("{}/api/checkpoints/restore", base_url))
+        .json(&serde_json::json!({ "id": cp_id }))
+        .send()
+        .await
+        .expect("restore cp");
+    assert!(restore_resp.status().is_success(), "restore checkpoint 200");
+    assert_eq!(
+        std::fs::read_to_string(temp_dir.join("hello.rs")).unwrap(),
+        orig_hello,
+        "hello.rs must be restored byte-for-byte"
+    );
+    println!(
+        "  [PASS 13/25] Disk Checkpoint Snapshot & Byte-for-Byte Rollback Recovery [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 14. Git Diff Structured Hunks & Worktrees
+    total += 1;
+    let t = Instant::now();
+    let diff_resp = client
+        .get(format!("{}/api/git-diff", base_url))
+        .send()
+        .await
+        .expect("GET /api/git-diff");
+    assert!(diff_resp.status().is_success());
+    let wt_resp = client
+        .get(format!("{}/api/worktrees", base_url))
+        .send()
+        .await
+        .expect("GET /api/worktrees");
+    assert!(wt_resp.status().is_success());
+    println!(
+        "  [PASS 14/25] Git Diff Structured Hunks & Worktree Topology Endpoints [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 15. Real-Time Shell SSE Stream & Process Group Kill
+    total += 1;
+    let t = Instant::now();
+    let stream_resp = client
+        .post(format!("{}/api/shell-stream", base_url))
+        .json(&serde_json::json!({ "command": "echo sse_stream_ok" }))
+        .send()
+        .await
+        .expect("POST /api/shell-stream");
+    assert!(stream_resp.status().is_success());
+    let stream_text = stream_resp.text().await.expect("sse text");
+    assert!(stream_text.contains("sse_stream_ok") && stream_text.contains("\"type\":\"done\""));
+    let kill_resp = client
+        .post(format!("{}/api/shell-kill", base_url))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("POST /api/shell-kill");
+    assert!(kill_resp.status().is_success());
+    println!(
+        "  [PASS 15/25] Real-Time Shell SSE Stream (start/output/done) & Process Kill [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 16. Workflow Pipeline Persistence & Live Command Execution
+    total += 1;
+    let t = Instant::now();
+    let _ = client
+        .post(format!("{}/api/workflows", base_url))
+        .json(&serde_json::json!({
+            "workflows": [{
+                "id": "wf-rust-verify",
+                "name": "Rust Smoke Check",
+                "schedule": "On commit",
+                "command": "echo WORKFLOW_PIPELINE_PASS",
+                "status": "Idle"
+            }]
+        }))
+        .send()
+        .await
+        .expect("save workflows");
+    let wf_run: serde_json::Value = client
+        .post(format!("{}/api/workflows/run", base_url))
+        .json(&serde_json::json!({ "id": "wf-rust-verify" }))
+        .send()
+        .await
+        .expect("run workflow")
+        .json()
+        .await
+        .expect("wf run json");
+    assert_eq!(wf_run["ok"].as_bool(), Some(true));
+    assert!(wf_run["output"].as_str().unwrap_or("").contains("WORKFLOW_PIPELINE_PASS"));
+    assert_eq!(wf_run["workflow"]["status"].as_str(), Some("Passed"));
+    println!(
+        "  [PASS 16/25] Workflow Pipeline Persistence & Live Verification Execution [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 17. Real MCP JSON-RPC 2.0 Stdio Server Probe (tools/list) & Tool Call (tools/call)
+    total += 1;
+    let t = Instant::now();
+    let mcp_script_path = temp_dir.join("mock_mcp_stdio.mjs");
+    let mcp_script = r#"import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'audit-mcp', version: '1.0.0' } }
+    }) + '\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { tools: [{ name: 'echo_audit', description: 'Echoes input token', inputSchema: { type: 'object' } }] }
+    }) + '\n');
+  } else if (msg.method === 'tools/call') {
+    const token = msg.params?.arguments?.token || 'none';
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { content: [{ type: 'text', text: `MCP_TOOL_OK:${token}` }] }
+    }) + '\n');
+  }
+});
+"#;
+    let _ = std::fs::write(&mcp_script_path, mcp_script);
+    let mcp_cmd = format!("node {}", mcp_script_path.display());
+    let _ = client
+        .post(format!("{}/api/mcp", base_url))
+        .json(&serde_json::json!({
+            "servers": [{
+                "id": "mcp-audit-stdio",
+                "name": "Audit Stdio MCP",
+                "command": mcp_cmd,
+                "status": "Idle"
+            }]
+        }))
+        .send()
+        .await
+        .expect("save mcp");
+
+    let probe_json: serde_json::Value = client
+        .post(format!("{}/api/mcp/probe", base_url))
+        .json(&serde_json::json!({ "id": "mcp-audit-stdio" }))
+        .send()
+        .await
+        .expect("probe mcp")
+        .json()
+        .await
+        .expect("probe json");
+    assert_eq!(probe_json["ok"].as_bool(), Some(true));
+    assert_eq!(probe_json["tools"][0]["name"].as_str(), Some("echo_audit"));
+
+    let call_json: serde_json::Value = client
+        .post(format!("{}/api/mcp/call", base_url))
+        .json(&serde_json::json!({
+            "id": "mcp-audit-stdio",
+            "tool": "echo_audit",
+            "args": { "token": "RUST_STDIO_RPC_VERIFIED" }
+        }))
+        .send()
+        .await
+        .expect("call mcp")
+        .json()
+        .await
+        .expect("call json");
+    assert_eq!(call_json["ok"].as_bool(), Some(true));
+    assert_eq!(call_json["output"].as_str(), Some("MCP_TOOL_OK:RUST_STDIO_RPC_VERIFIED"));
+    println!(
+        "  [PASS 17/25] Real MCP JSON-RPC 2.0 Stdio Handshake, tools/list & tools/call [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 18. Agent Turn & SSE Stream in Zero-Key/Offline Situation (BM25 Fallback + Trace Events)
+    lock_session_memory_secrets();
+    total += 1;
+    let t = Instant::now();
+    let agent_sse = client
+        .post(format!("{}/api/agent-stream", base_url))
+        .json(&serde_json::json!({
+            "prompt": "Inspect greet function in hello.rs",
+            "model": "Castforge Local Engine",
+            "branch": "main",
+            "mode": "Ask",
+            "effort": "High"
+        }))
+        .send()
+        .await
+        .expect("POST /api/agent-stream")
+        .text()
+        .await
+        .expect("agent sse text");
+    assert!(agent_sse.contains("event: start") && agent_sse.contains("event: trace") && agent_sse.contains("event: done"));
+    println!(
+        "  [PASS 18/25] Agent SSE Stream (start/trace/token/done) & Offline BM25 Fallback [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 19. Prelaunch 20-Check Reliability Guard Suite & Redacted Diagnostic Bundle via HTTP
+    total += 1;
+    let t = Instant::now();
+    let rel_json: serde_json::Value = client
+        .post(format!("{}/api/reliability-suite", base_url))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("POST /api/reliability-suite")
+        .json()
+        .await
+        .expect("rel json");
+    assert_eq!(rel_json["passed"].as_u64(), Some(20));
+    assert_eq!(rel_json["total"].as_u64(), Some(20));
+
+    let diag_json: serde_json::Value = client
+        .post(format!("{}/api/diagnostic-bundle", base_url))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("POST /api/diagnostic-bundle")
+        .json()
+        .await
+        .expect("diag json");
+    assert_eq!(diag_json["ok"].as_bool(), Some(true));
+    println!(
+        "  [PASS 19/25] Prelaunch Reliability Suite (20/20) & Redacted Diagnostic Bundle [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 20. Native 15-Check Engine Benchmark Scorecard
+    total += 1;
+    let scorecard = run_investor_benchmark_suite(workspace_root);
+    assert_eq!(scorecard.total_passed, scorecard.total_checks);
+    println!(
+        "  [PASS 20/25] Native Engine Benchmark Scorecard -> {:.1}% ({}/{} checks) [{}ms]",
+        scorecard.overall_score_pct,
+        scorecard.total_passed,
+        scorecard.total_checks,
+        scorecard.total_duration_ms
+    );
+    passed += 1;
+
+    // 21. Multi-File Website Creation & Confined HTTP Preview Server (/preview/...)
+    total += 1;
+    let t = Instant::now();
+    for (fname, content) in [
+        (
+            "index.html",
+            "<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"styles.css\"></head><body><h1>Castforge Site</h1><script src=\"app.js\"></script></body></html>",
+        ),
+        ("styles.css", "body { font-family: sans-serif; color: #111; }"),
+        ("app.js", "window.__siteLoaded = true; console.log('site_ready');"),
+    ] {
+        let sv = client
+            .post(format!("{}/api/file-save", base_url))
+            .json(&serde_json::json!({ "path": fname, "content": content }))
+            .send()
+            .await
+            .expect("save web file");
+        assert!(sv.status().is_success(), "must save {}", fname);
+    }
+    let p_html = client.get(format!("{}/preview/index.html", base_url)).send().await.expect("preview html");
+    assert_eq!(p_html.status().as_u16(), 200);
+    assert!(p_html.text().await.unwrap().contains("Castforge Site"));
+    let p_css = client.get(format!("{}/preview/styles.css", base_url)).send().await.expect("preview css");
+    assert_eq!(p_css.status().as_u16(), 200);
+    let p_js = client.get(format!("{}/preview/app.js", base_url)).send().await.expect("preview js");
+    assert_eq!(p_js.status().as_u16(), 200);
+    let p_env = client.get(format!("{}/preview/.env", base_url)).send().await.expect("preview .env");
+    assert_eq!(p_env.status().as_u16(), 403, "/preview/.env must be 403 Forbidden");
+    let p_trav = client
+        .get(format!("{}/preview/..%2fCargo.toml", base_url))
+        .send()
+        .await
+        .expect("preview traversal");
+    assert!(p_trav.status().as_u16() == 403 || p_trav.status().as_u16() == 400);
+    println!(
+        "  [PASS 21/25] Confined Multi-File Website Preview Server (/preview/ HTML/CSS/JS + 403 Secrets) [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 22. Static HTML + JS Diagnostics Endpoint (/api/diagnostics)
+    total += 1;
+    let t = Instant::now();
+    let diag_resp: serde_json::Value = client
+        .get(format!("{}/api/diagnostics", base_url))
+        .send()
+        .await
+        .expect("GET /api/diagnostics")
+        .json()
+        .await
+        .expect("diag json");
+    assert_eq!(diag_resp["ok"].as_bool(), Some(true));
+    assert_eq!(diag_resp["report"]["success"].as_bool(), Some(true), "valid website diagnostics must pass");
+    println!(
+        "  [PASS 22/25] Workspace & Static Website Diagnostics (/api/diagnostics) [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 23. Genuine Shell Non-Zero Exit Code Reporting & Gated Approval Override
+    total += 1;
+    let t = Instant::now();
+    let fail_sh: serde_json::Value = client
+        .post(format!("{}/api/shell-exec", base_url))
+        .json(&serde_json::json!({ "command": "node -e \"process.exit(3)\"" }))
+        .send()
+        .await
+        .expect("failing cmd")
+        .json()
+        .await
+        .expect("fail sh json");
+    assert_eq!(fail_sh["ok"].as_bool(), Some(false), "failing command must report ok=false");
+    assert_ne!(fail_sh["exitCode"].as_i64(), Some(0), "failing command must report nonzero exitCode");
+
+    let gated_sh: serde_json::Value = client
+        .post(format!("{}/api/shell-exec", base_url))
+        .json(&serde_json::json!({ "command": "echo first && echo second", "approvedOverride": false }))
+        .send()
+        .await
+        .expect("gated chained cmd")
+        .json()
+        .await
+        .expect("gated json");
+    assert_eq!(gated_sh["requiresApproval"].as_bool(), Some(true), "chained command should request confirmation");
+
+    let override_sh: serde_json::Value = client
+        .post(format!("{}/api/shell-exec", base_url))
+        .json(&serde_json::json!({ "command": "echo first && echo second", "approvedOverride": true }))
+        .send()
+        .await
+        .expect("approved chained cmd")
+        .json()
+        .await
+        .expect("override json");
+    assert_eq!(override_sh["ok"].as_bool(), Some(true), "approvedOverride=true must execute command");
+    assert!(override_sh["output"].as_str().unwrap_or("").contains("second"));
+    println!(
+        "  [PASS 23/25] Genuine Shell Exit Code Reporting & Interactive Override Execution [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 24. Stateful Terminal Working Directory (`cd sub && pwd`)
+    total += 1;
+    let t = Instant::now();
+    let _ = std::fs::create_dir_all(temp_dir.join("websub"));
+    let cd_resp: serde_json::Value = client
+        .post(format!("{}/api/shell-exec", base_url))
+        .json(&serde_json::json!({ "command": "cd websub" }))
+        .send()
+        .await
+        .expect("cd websub")
+        .json()
+        .await
+        .expect("cd json");
+    assert_eq!(cd_resp["ok"].as_bool(), Some(true));
+    assert!(cd_resp["cwd"].as_str().unwrap_or("").ends_with("websub"));
+    let pwd_resp: serde_json::Value = client
+        .post(format!("{}/api/shell-exec", base_url))
+        .json(&serde_json::json!({ "command": "pwd" }))
+        .send()
+        .await
+        .expect("pwd")
+        .json()
+        .await
+        .expect("pwd json");
+    assert_eq!(pwd_resp["ok"].as_bool(), Some(true));
+    assert!(pwd_resp["output"].as_str().unwrap_or("").contains("websub"));
+    let _ = client
+        .post(format!("{}/api/shell-exec", base_url))
+        .json(&serde_json::json!({ "command": "cd .." }))
+        .send()
+        .await;
+    println!(
+        "  [PASS 24/25] Confined Stateful Shell CWD Persistence (cd + pwd) [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    // 25. Multi-Turn Agent Chat Context History Acceptance
+    total += 1;
+    let t = Instant::now();
+    let chat_hist: serde_json::Value = client
+        .post(format!("{}/api/agent-chat", base_url))
+        .json(&serde_json::json!({
+            "prompt": "Summarize index.html",
+            "model": "Castforge Local Engine",
+            "history": [
+                { "role": "user", "text": "We created index.html and styles.css." },
+                { "role": "assistant", "text": "Noted website assets." }
+            ]
+        }))
+        .send()
+        .await
+        .expect("agent-chat history")
+        .json()
+        .await
+        .expect("chat hist json");
+    assert_eq!(chat_hist["ok"].as_bool(), Some(true));
+    println!(
+        "  [PASS 25/25] Multi-Turn Agent Chat History & Context Payload [{}ms]",
+        t.elapsed().as_millis()
+    );
+    passed += 1;
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    println!("=========================================================================");
+    println!(
+        " RESULT: {}/{} Multi-Situation Rust Backend & Security Checks PASSED (100%) in {}ms",
+        passed,
+        total,
+        audit_t0.elapsed().as_millis()
+    );
+    println!("=========================================================================");
 }
 
 #[cfg(test)]

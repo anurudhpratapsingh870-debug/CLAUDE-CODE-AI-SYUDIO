@@ -4,8 +4,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   executeSandboxedCommand,
+  resolveConfinedPath,
   validateSameOriginRequest,
 } from './backend/security.mjs';
+import { execFileSync } from 'node:child_process';
 import { createVaultManager } from './backend/vault.mjs';
 import {
   scanWorkspaceFiles,
@@ -39,10 +41,12 @@ import {
   exportRedactedDiagnosticBundle,
 } from './backend/workspace.mjs';
 import { probeMcpServer, callMcpServerTool } from './backend/mcp.mjs';
-import { createAgentRuntime, MODEL_CATALOG } from './backend/agent.mjs';
+import { createAgentRuntime, MODEL_CATALOG, validateFileSyntax } from './backend/agent.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_WORKSPACE = path.resolve(__dirname, '..');
+const DEFAULT_WORKSPACE = process.env.CASTFORGE_WORKSPACE
+  ? path.resolve(process.env.CASTFORGE_WORKSPACE)
+  : path.resolve(__dirname, '..');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -90,7 +94,49 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
   const vault = createVaultManager(workspaceRoot);
   const agent = createAgentRuntime(workspaceRoot, vault);
   const activeShellRuns = new Map();
+  let currentShellCwd = workspaceRoot;
   markInterruptedTasksOnBoot(workspaceRoot);
+
+  const applyConfinedCdTarget = (rawTarget) => {
+    const target = String(rawTarget || '.').trim().replace(/^["']|["']$/g, '') || '.';
+    const rootReal = fs.realpathSync(workspaceRoot);
+    let nextCandidate;
+    if (target === '~' || target === '/') {
+      nextCandidate = rootReal;
+    } else {
+      nextCandidate = path.resolve(currentShellCwd, target);
+    }
+    if (!fs.existsSync(nextCandidate) || !fs.statSync(nextCandidate).isDirectory()) {
+      return { ok: false, exitCode: 1, cwd: currentShellCwd, output: `cd: no such directory: ${target}` };
+    }
+    const nextReal = fs.realpathSync(nextCandidate);
+    if (nextReal !== rootReal && !nextReal.startsWith(rootReal + path.sep)) {
+      return { ok: false, exitCode: 1, cwd: currentShellCwd, output: 'cd: cannot navigate outside workspace root.' };
+    }
+    currentShellCwd = nextReal;
+    return { ok: true, exitCode: 0, cwd: currentShellCwd, output: `cwd -> ${currentShellCwd}` };
+  };
+
+  const processLeadingCd = (cmd) => {
+    const trim = String(cmd || '').trim();
+    const compoundMatch = trim.match(/^(?:cd|set-location)\s+(.+?)\s*(?:&&|;)\s*([\s\S]+)$/i);
+    if (compoundMatch) {
+      const targetPart = compoundMatch[1].trim();
+      const restCmd = compoundMatch[2].trim();
+      if (!/[|&;<>`$\n]/.test(targetPart) && restCmd) {
+        const cdRes = applyConfinedCdTarget(targetPart);
+        if (!cdRes.ok) return { done: cdRes };
+        return { nextCmd: restCmd, cdNote: cdRes.output };
+      }
+      return { nextCmd: trim };
+    }
+    if (/[;&|]/.test(trim)) return { nextCmd: trim };
+    const parts = trim.split(/\s+/);
+    const first = (parts[0] || '').toLowerCase();
+    if (first !== 'cd' && first !== 'set-location') return { nextCmd: trim };
+    const target = parts.length === 1 ? '~' : parts.slice(1).join(' ');
+    return { done: applyConfinedCdTarget(target) };
+  };
 
   const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url || '/', 'http://localhost');
@@ -112,6 +158,44 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
     try {
       if (method === 'GET' && urlPath === '/api/heartbeat') {
         return sendJson(res, 200, { ok: true, backend: 'castforge-unified-node' });
+      }
+
+      if (method === 'GET' && urlPath === '/api/health') {
+        return sendJson(res, 200, { ok: true, status: 'healthy', cwd: currentShellCwd });
+      }
+
+      if (method === 'GET' && urlPath === '/api/diagnostics') {
+        const diagnostics = [];
+        const scan = scanWorkspaceFiles(workspaceRoot, { maxFiles: 250, maxFileBytes: 512 * 1024, inlineContentLimitBytes: 64 * 1024 });
+        for (const f of scan.files) {
+          if (f.path.endsWith('.js') || f.path.endsWith('.mjs')) {
+            try {
+              execFileSync(process.execPath, ['--check', path.join(workspaceRoot, f.path)], { stdio: 'pipe' });
+            } catch (err) {
+              diagnostics.push({
+                file: f.path,
+                line: 1,
+                column: 1,
+                severity: 'Error',
+                code: 'syntax',
+                message: String(err.stderr || err.message || 'Syntax error').slice(0, 220),
+              });
+            }
+          }
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          report: {
+            tool_used: 'node --check / static web audit',
+            success: diagnostics.length === 0,
+            error_count: diagnostics.length,
+            warning_count: 0,
+            raw_summary: diagnostics.length === 0
+              ? `Validated ${scan.files.length} workspace file(s) with 0 errors.`
+              : `${diagnostics.length} diagnostic issue(s) found.`,
+            diagnostics,
+          },
+        });
       }
 
       if (method === 'GET' && urlPath === '/api/desktop-state') {
@@ -149,6 +233,7 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
           backend_kind: 'unified-server',
           workspace_root: workspaceRoot,
           workspace_name: path.basename(workspaceRoot),
+          cwd: currentShellCwd,
           is_git_repo: isGitRepository(workspaceRoot),
           branch: getCurrentBranch(workspaceRoot),
           trusted: getTrustStatus(workspaceRoot),
@@ -224,6 +309,105 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
         });
       }
 
+      if (method === 'POST' && urlPath === '/api/inline-edit') {
+        const body = await readJsonBody(req);
+        const relPath = String(body.path || '').trim();
+        const instruction = String(body.instruction || '').trim();
+        if (!relPath || !instruction) {
+          return sendJson(res, 400, { ok: false, error: 'Both path and instruction are required.' });
+        }
+        const existing = readWorkspaceFile(workspaceRoot, relPath);
+        const cp = createCheckpointSnapshot(workspaceRoot, `Ctrl+K: ${existing.path}`);
+
+        const applyDeterministicInlineTransform = (src, instr, filePath) => {
+          const repMatch = instr.match(/^(?:replace|change)\s+["'`]?([^"'`]+?)["'`]?\s+(?:with|to)\s+["'`]?([^"'`]+?)["'`]?$/i);
+          if (repMatch) {
+            const [, fromStr, toStr] = repMatch;
+            if (fromStr && src.includes(fromStr)) {
+              return { changed: true, next: src.split(fromStr).join(toStr), summary: `Replaced "${fromStr}" with "${toStr}".` };
+            }
+          }
+          const titleMatch = instr.match(/^(?:set\s+)?title\s+(?:to\s+)?["'`]?(.+?)["'`]?$/i);
+          if (titleMatch && /\.html?$/i.test(filePath)) {
+            const nextTitle = titleMatch[1].trim();
+            let next = src.replace(/<title>[\s\S]*?<\/title>/i, `<title>${nextTitle}</title>`);
+            next = next.replace(/(<h1[^>]*>)[\s\S]*?(<\/h1>)/i, `$1${nextTitle}$2`);
+            if (next !== src) {
+              return { changed: true, next, summary: `Updated page title & heading to "${nextTitle}".` };
+            }
+          }
+          const appendMatch = instr.match(/^append\s+([\s\S]+)$/i);
+          if (appendMatch) {
+            const addition = appendMatch[1].trim();
+            return { changed: true, next: `${src.replace(/\s*$/, '')}\n${addition}\n`, summary: `Appended snippet to ${filePath}.` };
+          }
+          const prependMatch = instr.match(/^prepend\s+([\s\S]+)$/i);
+          if (prependMatch) {
+            const addition = prependMatch[1].trim();
+            return { changed: true, next: `${addition}\n${src}`, summary: `Prepended snippet to ${filePath}.` };
+          }
+          const commentMatch = instr.match(/^add\s+comment\s+([\s\S]+)$/i);
+          if (commentMatch) {
+            const note = commentMatch[1].trim();
+            const line = /\.html?$/i.test(filePath)
+              ? `<!-- ${note} -->`
+              : /\.css$/i.test(filePath)
+                ? `/* ${note} */`
+                : /\.py$/i.test(filePath)
+                  ? `# ${note}`
+                  : `// ${note}`;
+            return { changed: true, next: `${line}\n${src}`, summary: `Added header comment to ${filePath}.` };
+          }
+          return { changed: false, next: src, summary: '' };
+        };
+
+        const det = applyDeterministicInlineTransform(existing.content, instruction, existing.path);
+        if (det.changed) {
+          const saved = writeWorkspaceFileAtomic(workspaceRoot, existing.path, det.next);
+          const syntax = validateFileSyntax(workspaceRoot, saved.path, det.next);
+          const warn = syntax && syntax.syntaxValid === false ? syntax.syntaxError || 'Syntax check reported an issue' : null;
+          return sendJson(res, 200, {
+            ok: true,
+            path: saved.path,
+            sha256: saved.sha256,
+            content: det.next,
+            checkpointId: cp.checkpoint.id,
+            syntaxWarning: warn,
+            message: `${det.summary}${warn ? ` (Warning: ${warn})` : ''}`,
+          });
+        }
+
+        const scopedPrompt = `Inline Edit (Ctrl+K) ONLY on file @${existing.path}.\nInstruction: ${instruction}\nApply a minimal surgical edit to ${existing.path} only and verify syntax.`;
+        const result = await agent.runAgentMission({
+          prompt: scopedPrompt,
+          mode: 'Local',
+          effort: 'Low',
+          model: body.model,
+          ownedFiles: [existing.path],
+        });
+        const reloaded = readWorkspaceFile(workspaceRoot, existing.path);
+        const modified = reloaded.sha256 !== existing.sha256;
+        if (!modified) {
+          return sendJson(res, 200, {
+            ok: false,
+            path: existing.path,
+            checkpointId: cp.checkpoint.id,
+            error: 'No live LLM key unlocked for open-ended inline edit. Unlock a key in Customize -> Vault, or use direct commands like: replace "old" with "new", set title to "...", add comment ..., or append ....',
+          });
+        }
+        const syntax = validateFileSyntax(workspaceRoot, reloaded.path, reloaded.content);
+        const warn = syntax && syntax.syntaxValid === false ? syntax.syntaxError || 'Syntax check reported an issue' : null;
+        return sendJson(res, 200, {
+          ok: true,
+          path: reloaded.path,
+          sha256: reloaded.sha256,
+          content: reloaded.content,
+          checkpointId: cp.checkpoint.id,
+          syntaxWarning: warn,
+          message: result.prose || `Applied inline edit to ${reloaded.path}.`,
+        });
+      }
+
       if (method === 'GET' && urlPath === '/api/git-diff') {
         const diff = getWorkspaceGitDiffHunks(workspaceRoot);
         return sendJson(res, 200, { ok: true, ...diff });
@@ -234,16 +418,20 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
         const body = await readJsonBody(req);
         const cmd = String(body.command || '').trim();
         if (!cmd) return sendJson(res, 400, { ok: false, error: 'Empty command.' });
+        const cdStep = processLeadingCd(cmd);
+        if (cdStep.done) return sendJson(res, 200, cdStep.done);
+        const effectiveCmd = cdStep.nextCmd;
         const shellId = body.shellId || `sh-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
         const controller = new AbortController();
-        activeShellRuns.set(shellId, { controller, command: cmd, startedAt: Date.now() });
+        activeShellRuns.set(shellId, { controller, command: effectiveCmd, startedAt: Date.now() });
         try {
-          const result = await executeSandboxedCommand(workspaceRoot, cmd, {
+          const result = await executeSandboxedCommand(workspaceRoot, effectiveCmd, {
+            cwd: currentShellCwd,
             timeoutMs: Number(body.timeoutMs || 25000),
             approvedOverride: Boolean(body.approvedOverride),
             signal: controller.signal,
           });
-          return sendJson(res, 200, { shellId, ...result });
+          return sendJson(res, 200, { shellId, cwd: currentShellCwd, ...result });
         } finally {
           activeShellRuns.delete(shellId);
         }
@@ -254,8 +442,17 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
         const cmd = String(body.command || '').trim();
         if (!cmd) return sendJson(res, 400, { ok: false, error: 'Empty command.' });
         const shellId = body.shellId || `sh-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        const cdStep = processLeadingCd(cmd);
+        if (cdStep.done) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform' });
+          res.write(`event: start\ndata: ${JSON.stringify({ shellId, command: cmd, cwd: cdStep.done.cwd })}\n\n`);
+          res.write(`event: output\ndata: ${JSON.stringify({ shellId, stream: cdStep.done.ok ? 'stdout' : 'stderr', text: cdStep.done.output + '\n' })}\n\n`);
+          res.write(`event: done\ndata: ${JSON.stringify({ shellId, ...cdStep.done })}\n\n`);
+          return res.end();
+        }
+        const effectiveCmd = cdStep.nextCmd;
         const controller = new AbortController();
-        activeShellRuns.set(shellId, { controller, command: cmd, startedAt: Date.now() });
+        activeShellRuns.set(shellId, { controller, command: effectiveCmd, startedAt: Date.now() });
 
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -275,9 +472,13 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
         };
         res.on('close', onDisconnect);
 
-        writeEvent('start', { shellId, command: cmd });
+        writeEvent('start', { shellId, command: cmd, cwd: currentShellCwd });
+        if (cdStep.cdNote) {
+          writeEvent('output', { shellId, stream: 'stdout', text: `${cdStep.cdNote}\n` });
+        }
         try {
-          const result = await executeSandboxedCommand(workspaceRoot, cmd, {
+          const result = await executeSandboxedCommand(workspaceRoot, effectiveCmd, {
+            cwd: currentShellCwd,
             timeoutMs: Number(body.timeoutMs || 60000),
             approvedOverride: Boolean(body.approvedOverride),
             signal: controller.signal,
@@ -285,7 +486,7 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
               writeEvent('output', { shellId, stream, text });
             },
           });
-          writeEvent('done', { shellId, ...result });
+          writeEvent('done', { shellId, cwd: currentShellCwd, ...result });
         } finally {
           activeShellRuns.delete(shellId);
           res.off('close', onDisconnect);
@@ -565,6 +766,33 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
 
       if (urlPath.startsWith('/api/')) {
         return sendJson(res, 404, { ok: false, error: `Unknown API route: ${method} ${urlPath}` });
+      }
+
+      /* ---- CONFINED WORKSPACE PREVIEW SERVER (/preview/...) ---- */
+      if (urlPath === '/preview' || urlPath.startsWith('/preview/')) {
+        const rawSub = decodeURIComponent(urlPath.slice('/preview'.length).replace(/^\/+/, ''));
+        const cleanSub = rawSub || 'index.html';
+        if (cleanSub === '.git' || cleanSub.startsWith('.git/')) {
+          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end('Forbidden');
+        }
+        let targetAbs;
+        try {
+          targetAbs = resolveConfinedPath(workspaceRoot, cleanSub, { forWrite: false }).absPath;
+          if (fs.existsSync(targetAbs) && fs.statSync(targetAbs).isDirectory()) {
+            targetAbs = path.join(targetAbs, 'index.html');
+          }
+        } catch (err) {
+          res.writeHead(String(err.message || '').includes('secret') ? 403 : 400, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end(err.message || 'Forbidden');
+        }
+        if (!fs.existsSync(targetAbs) || fs.statSync(targetAbs).isDirectory()) {
+          res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+          return res.end('<html><body style="font-family:sans-serif;padding:24px;color:#555"><h3>Preview File Not Found</h3><p>Create <code>index.html</code> or select an HTML artifact to preview.</p></body></html>');
+        }
+        const pExt = path.extname(targetAbs).toLowerCase();
+        res.writeHead(200, { 'Content-Type': MIME[pExt] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+        return fs.createReadStream(targetAbs).pipe(res);
       }
 
       /* ---- STATIC ASSETS ---- */

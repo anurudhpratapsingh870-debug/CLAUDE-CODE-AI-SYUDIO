@@ -43,6 +43,8 @@ import {
   safeParseToolArgs,
   compactMessageHistory,
   applySurgicalEdit,
+  extractFallbackTextToolCalls,
+  normalizeSmallModelToolCall,
   validateFileSyntax,
   createAgentRuntime,
 } from './backend/agent.mjs';
@@ -744,4 +746,144 @@ test('Phase 5: 3-Backend API contract parity across tauri-bridge.js, server.mjs,
     assert.equal(rustHostSrc.includes(route), true, `Missing route ${route} in src/ui/webview_host.rs`);
   }
 });
+
+test('Phase 6: confined /preview website serving, /api/diagnostics, and stateful cd persistence', async () => {
+  const dir = makeTempWorkspace();
+  fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html><link rel="stylesheet" href="styles.css"><h1>Site OK</h1><script src="app.js"></script></html>', 'utf8');
+  fs.writeFileSync(path.join(dir, 'styles.css'), 'h1 { color: teal; }', 'utf8');
+  fs.writeFileSync(path.join(dir, 'app.js'), 'window.ready = true;', 'utf8');
+  fs.writeFileSync(path.join(dir, '.env'), 'SECRET=1234', 'utf8');
+
+  const server = createPreviewServer({ workspaceRoot: dir });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const hdr = { 'Content-Type': 'application/json', 'X-Castforge-Client': 'studio' };
+
+  try {
+    const htmlRes = await fetch(`${base}/preview/index.html`);
+    assert.equal(htmlRes.status, 200);
+    assert.equal((await htmlRes.text()).includes('Site OK'), true);
+    assert.equal((await fetch(`${base}/preview/styles.css`)).status, 200);
+    assert.equal((await fetch(`${base}/preview/app.js`)).status, 200);
+    assert.equal((await fetch(`${base}/preview/.env`)).status, 403);
+
+    const diag = await (await fetch(`${base}/api/diagnostics`)).json();
+    assert.equal(diag.ok, true);
+    assert.equal(diag.report.success, true);
+
+    const cdRes = await (await fetch(`${base}/api/shell-exec`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ command: 'cd src' }),
+    })).json();
+    assert.equal(cdRes.ok, true);
+    const pwdRes = await (await fetch(`${base}/api/shell-exec`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ command: 'pwd' }),
+    })).json();
+    assert.equal(pwdRes.ok, true);
+    assert.equal(pwdRes.output.includes('src'), true);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 7: small-model tool rescue, compound cd && cmd, Ctrl+K /api/inline-edit, /api/vault-lock, and offline website scaffolding', async () => {
+  const xmlText = 'Applying patch.\n<tool_call>{"name":"str_replace","arguments":{"file_path":"src/hello.js","old_str":"a","new_str":"b"}}</tool_call>';
+  const rescued = extractFallbackTextToolCalls(xmlText);
+  assert.equal(rescued.text, 'Applying patch.');
+  assert.equal(rescued.toolCalls.length, 1);
+  assert.equal(rescued.toolCalls[0].name, 'edit_file');
+  assert.equal(rescued.toolCalls[0].args.path, 'src/hello.js');
+  assert.equal(rescued.toolCalls[0].args.old_text, 'a');
+  assert.equal(rescued.toolCalls[0].args.new_text, 'b');
+
+  const normBash = normalizeSmallModelToolCall('bash', { cmd: 'npm test' });
+  assert.equal(normBash.name, 'run_command');
+  assert.equal(normBash.args.command, 'npm test');
+
+  const dir = makeTempWorkspace();
+  fs.mkdirSync(path.join(dir, 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.env'), 'SECRET=xyz', 'utf8');
+
+  const server = createPreviewServer({ workspaceRoot: dir });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const hdr = { 'Content-Type': 'application/json', 'X-Castforge-Client': 'studio' };
+
+  try {
+    // 1. Offline multi-file website scaffolding via /api/agent-chat
+    const chatRes = await (await fetch(`${base}/api/agent-chat`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({
+        prompt: 'Create a modern developer portfolio website',
+        mode: 'Local',
+        model: 'qwen2.5-coder:14b',
+      }),
+    })).json();
+    assert.equal(chatRes.ok, true);
+    assert.deepEqual(chatRes.editedFiles, ['index.html', 'styles.css', 'app.js']);
+    const prevHtml = await fetch(`${base}/preview/index.html`);
+    assert.equal(prevHtml.status, 200);
+    assert.equal((await prevHtml.text()).includes('styles.css'), true);
+
+    // 2. Cursor-style Ctrl+K inline edit on index.html + protected .env refusal
+    const ieRes = await (await fetch(`${base}/api/inline-edit`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ path: 'index.html', instruction: 'set title to "Turbo Portfolio"' }),
+    })).json();
+    assert.equal(ieRes.ok, true);
+    assert.equal(ieRes.content.includes('<title>Turbo Portfolio</title>'), true);
+
+    const ieSecret = await fetch(`${base}/api/inline-edit`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ path: '.env', instruction: 'append FOO=1' }),
+    });
+    assert.equal(ieSecret.status >= 400, true);
+
+    // 3. Compound cd nested && pwd persists cwd while blocking escape & dangerous commands
+    const compCd = await (await fetch(`${base}/api/shell-exec`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ command: 'cd nested && pwd' }),
+    })).json();
+    assert.equal(compCd.ok, true);
+    assert.equal(compCd.cwd.endsWith('nested'), true);
+    assert.equal(compCd.output.includes('nested'), true);
+
+    const escapeCd = await (await fetch(`${base}/api/shell-exec`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ command: 'cd ../../../.. && pwd' }),
+    })).json();
+    assert.equal(escapeCd.ok, false);
+
+    const dangerousCd = await (await fetch(`${base}/api/shell-exec`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({ command: 'cd .. && rm -rf /' }),
+    })).json();
+    assert.equal(dangerousCd.ok, false);
+    assert.equal(dangerousCd.blocked, true);
+
+    // 4. Vault lock parity endpoint
+    const lockRes = await (await fetch(`${base}/api/vault-lock`, {
+      method: 'POST',
+      headers: hdr,
+      body: JSON.stringify({}),
+    })).json();
+    assert.equal(lockRes.ok, true);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 

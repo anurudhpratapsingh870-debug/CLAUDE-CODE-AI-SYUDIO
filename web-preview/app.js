@@ -26,6 +26,7 @@ import {
   bridgeCreateCheckpoint,
   bridgeCreateWorktree,
   bridgeDesktopState,
+  bridgeDiagnostics,
   bridgeExportDiagnosticBundle,
   bridgeFetchTasks,
   bridgeFetchTelemetry,
@@ -34,6 +35,7 @@ import {
   bridgeFileRename,
   bridgeFileSave,
   bridgeGitDiff,
+  bridgeInlineEdit,
   bridgeMergeWorktree,
   bridgePickFolder,
   bridgeProbeMcp,
@@ -49,6 +51,7 @@ import {
   bridgeShellKill,
   bridgeShellStream,
   bridgeVaultEncrypt,
+  bridgeVaultLock,
   bridgeVaultStatus,
   bridgeVaultVerifyPin,
   isTauriDesktop,
@@ -234,12 +237,16 @@ const state = {
   drawerTab: 'files', // diff | files | preview | shell | history
   previewViewport: 'full', // full | tablet | mobile
   activePreviewPath: '',
+  previewUrlOverride: '',
+  previewRevision: 1,
   activeDiffFile: '',
   activeFileView: '',
   activeFileLine: null,
   inFileSearchQuery: '',
   editingFileInDrawer: false,
   renamingFileInDrawer: false,
+  inlineEditOpen: false,
+  inlineEditBusy: false,
   fileConflict: null,
   fileTreeFilter: '',
   repoFilter: '',
@@ -257,6 +264,9 @@ const state = {
   shellHistory: [],
   shellHistoryIdx: -1,
   shellLines: ['Connecting to Castforge workspace shell...'],
+  shellCwd: '',
+  pendingShellApproval: null,
+  detectedPreviewUrls: [],
   activeShellId: null,
   shellRunning: false,
   checkpoints: [],
@@ -666,7 +676,7 @@ function renderThread() {
         state.pendingApproval = null;
         renderThread();
         if (cur) {
-          await bridgeAgentApprove(cur.runId, cur.approvalId, decision);
+          await bridgeAgentApprove(cur.runId || state.activeRunId, cur.approvalId, decision);
           showToast(`Sent approval decision: ${decision}.`);
         }
       });
@@ -805,12 +815,38 @@ async function executeSlashCommand(cmd) {
   } else if (cmd === '/preview') {
     state.drawerOpen = true;
     state.drawerTab = 'preview';
+    state.previewRevision += 1;
     renderAll();
   } else if (cmd === '/test') {
     state.drawerOpen = true;
     state.drawerTab = 'shell';
     renderAll();
-    await runStreamingShellCommand('npm test');
+    const paths = new Set(state.files.map((f) => f.path));
+    const hasCargo = paths.has('Cargo.toml');
+    const hasPkg = paths.has('package.json');
+    const hasGo = paths.has('go.mod');
+    const hasPy = paths.has('pyproject.toml') || paths.has('pytest.ini');
+    if (hasPkg) {
+      await runStreamingShellCommand('npm test');
+    } else if (hasCargo) {
+      await runStreamingShellCommand('cargo test');
+    } else if (hasGo) {
+      await runStreamingShellCommand('go test ./...');
+    } else if (hasPy) {
+      await runStreamingShellCommand('pytest');
+    } else {
+      state.shellLines.push('$ /test (static web & syntax check)');
+      const diag = await bridgeDiagnostics();
+      if (diag && diag.ok && diag.report) {
+        state.shellLines.push(`[${diag.report.tool_used}] ${diag.report.raw_summary}`);
+        for (const d of (diag.report.diagnostics || []).slice(0, 20)) {
+          state.shellLines.push(`  ${d.file}:${d.line}:${d.column} [${d.code}] ${d.message}`);
+        }
+      } else {
+        state.shellLines.push('[WARN] Could not reach /api/diagnostics endpoint.');
+      }
+      renderDrawer();
+    }
   } else if (cmd === '/undo') {
     if (state.checkpoints.length > 0) {
       const latest = state.checkpoints[0];
@@ -1466,6 +1502,7 @@ function renderVaultTab(body) {
       <div class="form-actions">
         <button id="btnVaultSave" class="primary-btn" type="submit">Encrypt &amp; Save to Vault</button>
         <button id="btnVaultVerify" class="secondary-btn" type="button">Verify 4-Digit PIN</button>
+        <button id="btnVaultLock" class="secondary-btn" type="button">Lock Session Keys</button>
       </div>
       <div id="vaultResultMsg" class="vault-msg ${state.vaultMsg ? (state.vaultMsg.ok ? 'ok' : 'err') : 'hidden'}">${state.vaultMsg ? escapeHtml(state.vaultMsg.text) : ''}</div>
     </form>
@@ -1500,6 +1537,18 @@ function renderVaultTab(body) {
       renderCustomizeView();
     } catch {
       state.vaultMsg = { ok: false, text: 'Could not reach local vault API.' };
+      renderCustomizeView();
+    }
+  });
+
+  vaultCard.querySelector('#btnVaultLock').addEventListener('click', async () => {
+    try {
+      const data = await bridgeVaultLock();
+      state.vaultMsg = { ok: Boolean(data?.ok), text: data?.message || 'Locked session vault keys.' };
+      await refreshVaultStatus();
+      renderCustomizeView();
+    } catch {
+      state.vaultMsg = { ok: false, text: 'Could not lock session vault.' };
       renderCustomizeView();
     }
   });
@@ -2105,8 +2154,10 @@ function renderDrawer() {
       if (!rel) return;
       const res = await bridgeFileSave(rel, '');
       if (res && res.ok) {
-        await syncDesktopEngineState();
+        await syncDesktopEngineState({ preserveShell: true });
         state.activeFileView = res.path;
+        if (res.path.toLowerCase().endsWith('.html')) state.activePreviewPath = res.path;
+        state.previewRevision += 1;
         state.editingFileInDrawer = true;
         renderDrawer();
         showToast(`Created ${res.path}.`);
@@ -2146,6 +2197,22 @@ function renderDrawer() {
 
     const treeScroll = document.createElement('div');
     treeScroll.className = 'file-tree-scroll';
+    if (tree.rootFiles && tree.rootFiles.length > 0) {
+      for (const rootPath of tree.rootFiles) {
+        const b = document.createElement('button');
+        b.className = `tree-file-btn${state.activeFileView === rootPath ? ' active' : ''}`;
+        b.type = 'button';
+        b.innerHTML = `<span class="tree-file-left">${fileIconSvg(rootPath)}<span>${escapeHtml(rootPath)}</span></span>`;
+        b.addEventListener('click', async () => {
+          state.activeFileView = rootPath;
+          state.activeFileLine = null;
+          state.editingFileInDrawer = false;
+          await ensureFileContentLoaded(rootPath);
+          renderDrawer();
+        });
+        treeScroll.appendChild(b);
+      }
+    }
     for (const folder of tree.folders) {
       const det = document.createElement('details');
       det.open = true;
@@ -2194,6 +2261,7 @@ function renderDrawer() {
           selectedFile.sha256 = res.sha256 || selectedFile.sha256;
           state.fileConflict = null;
           state.editingFileInDrawer = false;
+          state.previewRevision += 1;
           await refreshGitDiffsIntoState();
           showToast(`Saved ${selectedFile.path}.`);
           renderDrawer();
@@ -2247,6 +2315,22 @@ function renderDrawer() {
         actions.appendChild(matchPill);
       }
 
+      const inlineEditBtn = document.createElement('button');
+      inlineEditBtn.id = 'btnInlineEditToggle';
+      inlineEditBtn.className = 'code-copy-btn';
+      inlineEditBtn.type = 'button';
+      inlineEditBtn.title = 'Cursor-style inline edit on this file (Ctrl+Shift+K)';
+      inlineEditBtn.textContent = 'Ctrl+K Edit';
+      inlineEditBtn.addEventListener('click', () => {
+        state.inlineEditOpen = !state.inlineEditOpen;
+        renderDrawer();
+        if (state.inlineEditOpen) {
+          const inp = $('drawerBody')?.querySelector('#inlineEditInput');
+          if (inp) inp.focus();
+        }
+      });
+      actions.appendChild(inlineEditBtn);
+
       const editBtn = document.createElement('button');
       editBtn.className = 'code-copy-btn';
       editBtn.type = 'button';
@@ -2294,6 +2378,52 @@ function renderDrawer() {
       actions.appendChild(delBtn);
       bar.appendChild(actions);
       viewer.appendChild(bar);
+
+      if (state.inlineEditOpen) {
+        const ieForm = document.createElement('form');
+        ieForm.id = 'inlineEditBar';
+        ieForm.className = 'inline-edit-bar';
+        ieForm.innerHTML = `
+          <span class="inline-edit-badge">Ctrl+K</span>
+          <input id="inlineEditInput" class="field-input" style="flex:1;min-width:170px;height:28px;font-size:12px" type="text" placeholder='Edit ${escapeHtml(selectedFile.path)} (e.g. replace "old" with "new", set title to "...", add comment ...)' aria-label="Inline edit instruction" ${state.inlineEditBusy ? 'disabled' : ''} />
+          <button id="btnInlineEditApply" class="primary-btn sm-btn" type="submit" ${state.inlineEditBusy ? 'disabled' : ''}>${state.inlineEditBusy ? 'Applying…' : 'Apply'}</button>
+          <button class="secondary-btn sm-btn" data-cancel-ie="1" type="button">Close</button>
+        `;
+        ieForm.querySelector('[data-cancel-ie]').addEventListener('click', () => {
+          state.inlineEditOpen = false;
+          renderDrawer();
+        });
+        ieForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const instruction = ieForm.querySelector('#inlineEditInput').value.trim();
+          if (!instruction || state.inlineEditBusy) return;
+          state.inlineEditBusy = true;
+          renderDrawer();
+          try {
+            const activeModel = MODELS[state.selectedModelIdx] || MODELS[0];
+            const res = await bridgeInlineEdit({
+              path: selectedFile.path,
+              instruction,
+              model: activeModel.id,
+            });
+            if (res && res.ok) {
+              selectedFile.content = res.content ?? selectedFile.content;
+              selectedFile.sha256 = res.sha256 || selectedFile.sha256;
+              selectedFile.lazy = false;
+              state.previewRevision += 1;
+              await refreshGitDiffsIntoState();
+              showToast(res.message || `Updated ${selectedFile.path}.`);
+              state.inlineEditOpen = false;
+            } else {
+              showToast(res?.error || `Could not apply inline edit to ${selectedFile.path}.`);
+            }
+          } finally {
+            state.inlineEditBusy = false;
+            renderDrawer();
+          }
+        });
+        viewer.appendChild(ieForm);
+      }
 
       if (state.renamingFileInDrawer) {
         const renForm = document.createElement('form');
@@ -2423,31 +2553,156 @@ function renderDrawer() {
   }
 
   if (state.drawerTab === 'preview') {
-    const htmlFiles = state.files.filter((f) => f.path.endsWith('.html'));
+    const htmlFiles = state.files
+      .filter((f) => f.path.toLowerCase().endsWith('.html'))
+      .sort((a, b) => {
+        const score = (p) =>
+          p === 'index.html' ? 0 : p === 'public/index.html' ? 1 : p.startsWith('web-preview/') ? 9 : 2 + p.split('/').length;
+        return score(a.path) - score(b.path) || a.path.localeCompare(b.path);
+      });
     const htmlFile = htmlFiles.find((f) => f.path === state.activePreviewPath) || htmlFiles[0] || null;
-    if (htmlFile && htmlFile.lazy) {
-      ensureFileContentLoaded(htmlFile.path).then(() => renderDrawer());
-    }
+    if (htmlFile && !state.activePreviewPath) state.activePreviewPath = htmlFile.path;
+
+    const canServeHttpPreview =
+      typeof window !== 'undefined' &&
+      (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
+      !isTauriDesktop();
+
+    const sanitizePreviewOverride = (raw) => {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed) return '';
+      if (trimmed.startsWith('/preview')) return trimmed;
+      try {
+        const u = new URL(trimmed);
+        if (
+          (u.protocol === 'http:' || u.protocol === 'https:') &&
+          (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '0.0.0.0')
+        ) {
+          return u.toString();
+        }
+      } catch {
+        // ignore invalid URLs
+      }
+      return '';
+    };
+
+    const safeOverrideUrl = sanitizePreviewOverride(state.previewUrlOverride);
+    const buildHttpPreviewPath = (rel) =>
+      `/preview/${rel.split('/').map((seg) => encodeURIComponent(seg)).join('/')}?v=${state.previewRevision}`;
+    const displayTarget = safeOverrideUrl || (htmlFile ? `/preview/${htmlFile.path}` : 'No HTML file in workspace');
+
     const wrap = document.createElement('div');
     wrap.className = 'preview-frame-wrap';
     wrap.innerHTML = `
       <div class="preview-toolbar">
-        <span>${escapeHtml(htmlFile ? htmlFile.path : 'No HTML file in workspace')}</span>
-        <div style="display:flex;align-items:center;gap:4px">
-          <button class="code-copy-btn" data-vp="full" type="button">Full</button>
-          <button class="code-copy-btn" data-vp="tablet" type="button">Tablet</button>
-          <button class="code-copy-btn" data-vp="mobile" type="button">Mobile</button>
-          <button id="btnReloadPreview" class="code-copy-btn" type="button">Reload</button>
+        <div class="preview-toolbar-row">
+          ${
+            htmlFiles.length > 0
+              ? `<select id="previewHtmlSelect" class="preview-select" aria-label="Select HTML preview entry">${htmlFiles
+                  .map(
+                    (f) =>
+                      `<option value="${escapeHtml(f.path)}"${htmlFile && f.path === htmlFile.path ? ' selected' : ''}>${escapeHtml(f.path)}</option>`
+                  )
+                  .join('')}</select>`
+              : `<span style="font-size:11.5px;color:var(--ink-muted)">No HTML files yet</span>`
+          }
+          <div style="display:flex;align-items:center;gap:4px">
+            <button class="code-copy-btn" data-vp="full" type="button">Full</button>
+            <button class="code-copy-btn" data-vp="tablet" type="button">Tablet</button>
+            <button class="code-copy-btn" data-vp="mobile" type="button">Mobile</button>
+            <button id="btnReloadPreview" class="code-copy-btn" type="button">Reload</button>
+            ${
+              safeOverrideUrl || (htmlFile && canServeHttpPreview)
+                ? `<a id="btnOpenPreviewTab" class="code-copy-btn" style="text-decoration:none" href="${escapeHtml(
+                    safeOverrideUrl || buildHttpPreviewPath(htmlFile.path)
+                  )}" target="_blank" rel="noopener">Open</a>`
+                : ''
+            }
+          </div>
         </div>
+        <form id="previewUrlForm" class="preview-toolbar-row">
+          <input id="previewUrlInput" class="preview-url-input" type="text" value="${escapeHtml(
+            safeOverrideUrl || (htmlFile ? `/preview/${htmlFile.path}` : '')
+          )}" placeholder="/preview/index.html or http://127.0.0.1:5173" aria-label="Preview path or localhost dev server URL" />
+          <button class="secondary-btn sm-btn" type="submit">Go</button>
+          ${
+            safeOverrideUrl && htmlFile
+              ? `<button id="btnPreviewResetFile" class="code-copy-btn" type="button">Use File</button>`
+              : ''
+          }
+        </form>
       </div>
       <div class="preview-viewport-stage">
-        <iframe class="preview-iframe${state.previewViewport === 'tablet' ? ' vp-tablet' : state.previewViewport === 'mobile' ? ' vp-mobile' : ''}" sandbox="allow-scripts" title="Live HTML Artifact Preview"></iframe>
+        <iframe id="livePreviewIframe" class="preview-iframe${state.previewViewport === 'tablet' ? ' vp-tablet' : state.previewViewport === 'mobile' ? ' vp-mobile' : ''}" sandbox="allow-scripts allow-same-origin allow-forms allow-modals" title="Live HTML & Server Preview (${escapeHtml(displayTarget)})"></iframe>
       </div>
     `;
-    const iframe = wrap.querySelector('iframe');
-    iframe.srcdoc = htmlFile && !htmlFile.lazy
-      ? htmlFile.content
-      : '<p style="padding:16px;font-family:sans-serif;color:#555">No HTML artifact loaded yet.</p>';
+
+    const iframe = wrap.querySelector('#livePreviewIframe');
+    if (safeOverrideUrl) {
+      iframe.src = safeOverrideUrl;
+    } else if (htmlFile && canServeHttpPreview) {
+      iframe.src = buildHttpPreviewPath(htmlFile.path);
+    } else if (htmlFile) {
+      if (htmlFile.lazy) {
+        ensureFileContentLoaded(htmlFile.path).then(() => renderDrawer());
+      } else {
+        // Offline srcdoc fallback for pure non-HTTP webviews: inline relative sibling CSS/JS if loaded
+        let bundled = htmlFile.content || '';
+        const dirPrefix = htmlFile.path.includes('/') ? `${htmlFile.path.slice(0, htmlFile.path.lastIndexOf('/') + 1)}` : '';
+        bundled = bundled.replace(/<link[^>]+href=["']([^"']+\.css)["'][^>]*>/gi, (m, href) => {
+          const clean = href.replace(/^\.\//, '');
+          const cssFile = state.files.find((f) => f.path === clean || f.path === `${dirPrefix}${clean}`);
+          return cssFile && cssFile.content ? `<style>\n${cssFile.content}\n</style>` : m;
+        });
+        bundled = bundled.replace(/<script[^>]+src=["']([^"']+\.js)["'][^>]*><\/script>/gi, (m, src) => {
+          const clean = src.replace(/^\.\//, '');
+          const jsFile = state.files.find((f) => f.path === clean || f.path === `${dirPrefix}${clean}`);
+          return jsFile && jsFile.content ? `<script>\n${jsFile.content}\n</script>` : m;
+        });
+        iframe.srcdoc = bundled;
+      }
+    } else {
+      iframe.srcdoc =
+        '<div style="padding:20px;font-family:system-ui,sans-serif;color:#555"><h3>No HTML or Server Preview Active</h3><p>Ask the agent to build a website or start a dev server in the Shell tab and enter its <code>http://127.0.0.1:&lt;port&gt;</code> URL above.</p></div>';
+    }
+
+    const htmlSelect = wrap.querySelector('#previewHtmlSelect');
+    if (htmlSelect) {
+      htmlSelect.addEventListener('change', () => {
+        state.activePreviewPath = htmlSelect.value;
+        state.previewUrlOverride = '';
+        state.previewRevision += 1;
+        renderDrawer();
+      });
+    }
+
+    wrap.querySelector('#previewUrlForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const raw = wrap.querySelector('#previewUrlInput').value.trim();
+      const validated = sanitizePreviewOverride(raw);
+      if (!validated) {
+        showToast('Enter a /preview/... file path or http://127.0.0.1:<port> / http://localhost:<port> URL.');
+        return;
+      }
+      if (validated.startsWith('/preview/')) {
+        state.previewUrlOverride = '';
+        state.activePreviewPath = decodeURIComponent(validated.slice('/preview/'.length).split('?')[0]);
+      } else {
+        state.previewUrlOverride = validated;
+      }
+      state.previewRevision += 1;
+      renderDrawer();
+    });
+
+    const resetBtn = wrap.querySelector('#btnPreviewResetFile');
+    if (resetBtn) {
+      resetBtn.addEventListener('click', () => {
+        state.previewUrlOverride = '';
+        state.previewRevision += 1;
+        renderDrawer();
+      });
+    }
+
     wrap.querySelectorAll('[data-vp]').forEach((b) => {
       if (b.dataset.vp === state.previewViewport) b.style.background = 'var(--active-bg)';
       b.addEventListener('click', () => {
@@ -2455,17 +2710,42 @@ function renderDrawer() {
         renderDrawer();
       });
     });
+
     wrap.querySelector('#btnReloadPreview').addEventListener('click', async () => {
-      if (!htmlFile) return;
-      await ensureFileContentLoaded(htmlFile.path, true);
-      iframe.srcdoc = htmlFile.content;
-      showToast(`Reloaded ${htmlFile.path}.`);
+      state.previewRevision += 1;
+      if (htmlFile && !canServeHttpPreview) {
+        await ensureFileContentLoaded(htmlFile.path, true);
+      }
+      renderDrawer();
+      showToast(`Reloaded ${displayTarget}.`);
     });
     body.appendChild(wrap);
     return;
   }
 
   if (state.drawerTab === 'shell') {
+    const metaBar = document.createElement('div');
+    metaBar.className = 'shell-meta-bar';
+    const recentUrl = state.detectedPreviewUrls[0] || '';
+    metaBar.innerHTML = `
+      <span id="shellCwdLabel" title="Active working directory">cwd: ${escapeHtml(state.shellCwd || 'workspace root')}</span>
+      ${
+        recentUrl
+          ? `<button id="btnPreviewDetectedUrl" class="code-copy-btn" type="button">Preview ${escapeHtml(recentUrl)} -&gt;</button>`
+          : ''
+      }
+    `;
+    const prevUrlBtn = metaBar.querySelector('#btnPreviewDetectedUrl');
+    if (prevUrlBtn) {
+      prevUrlBtn.addEventListener('click', () => {
+        state.previewUrlOverride = recentUrl;
+        state.drawerTab = 'preview';
+        state.previewRevision += 1;
+        renderDrawer();
+      });
+    }
+    body.appendChild(metaBar);
+
     const out = document.createElement('div');
     out.id = 'liveShellBox';
     out.className = 'shell-box';
@@ -2473,10 +2753,37 @@ function renderDrawer() {
     body.appendChild(out);
     out.scrollTop = out.scrollHeight;
 
+    if (state.pendingShellApproval) {
+      const ap = state.pendingShellApproval;
+      const banner = document.createElement('div');
+      banner.id = 'pendingShellApproval';
+      banner.className = 'shell-approval-banner';
+      banner.innerHTML = `
+        <div style="flex:1;min-width:180px">
+          <div><strong>Guard Approval Required:</strong> <code class="cf-inline-code">${escapeHtml(ap.command)}</code></div>
+          <div style="font-size:11.5px;color:var(--ink-muted)">${escapeHtml(ap.reason || '')}</div>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button id="btnApproveShell" class="btn-accept" type="button">Approve &amp; Run</button>
+          <button id="btnDismissShellApproval" class="secondary-btn sm-btn" type="button">Dismiss</button>
+        </div>
+      `;
+      banner.querySelector('#btnApproveShell').addEventListener('click', async () => {
+        const cmdToApprove = ap.command;
+        state.pendingShellApproval = null;
+        await runStreamingShellCommand(cmdToApprove, true);
+      });
+      banner.querySelector('#btnDismissShellApproval').addEventListener('click', () => {
+        state.pendingShellApproval = null;
+        renderDrawer();
+      });
+      body.appendChild(banner);
+    }
+
     const form = document.createElement('form');
     form.className = 'shell-input-row';
     form.innerHTML = `
-      <input class="shell-input" type="text" placeholder="Run command (npm test, git status, ls)..." aria-label="Shell command" />
+      <input class="shell-input" type="text" placeholder="Run command (ls, pwd, cd dir, npm test, cargo check)..." aria-label="Shell command" />
       ${state.shellRunning ? `<button id="btnKillShell" class="btn-reject" type="button">Stop Process</button>` : ''}
       <button class="primary-btn" type="submit">${state.shellRunning ? 'Running…' : 'Run'}</button>
     `;
@@ -2486,6 +2793,7 @@ function renderDrawer() {
         const res = await bridgeShellKill(state.activeShellId);
         state.shellRunning = false;
         state.activeShellId = null;
+        state.shellLines.push('[STOPPED] Sent termination signal to active process.');
         showToast(res?.message || 'Sent SIGKILL to active shell process group.');
         renderDrawer();
       });
@@ -2511,6 +2819,7 @@ function renderDrawer() {
       state.shellHistoryIdx = -1;
       if (cmd === 'clear') {
         state.shellLines = ['Cleared terminal buffer.'];
+        state.pendingShellApproval = null;
         renderDrawer();
         return;
       }
@@ -2520,7 +2829,7 @@ function renderDrawer() {
         renderDrawer();
         return;
       }
-      await runStreamingShellCommand(cmd);
+      await runStreamingShellCommand(cmd, false);
     });
     body.appendChild(form);
     return;
@@ -2619,12 +2928,26 @@ async function refreshGitDiffsIntoState() {
   }
 }
 
-async function runStreamingShellCommand(cmd) {
+function extractLocalUrls(text) {
+  const matches = String(text || '').match(/https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0):\d{2,5}(?:\/[^\s"'<>)]*)?/gi);
+  if (!matches) return;
+  for (const raw of matches) {
+    const clean = raw.replace('0.0.0.0', '127.0.0.1');
+    if (!state.detectedPreviewUrls.includes(clean)) {
+      state.detectedPreviewUrls.unshift(clean);
+      if (state.detectedPreviewUrls.length > 5) state.detectedPreviewUrls.pop();
+    }
+  }
+}
+
+async function runStreamingShellCommand(cmd, approvedOverride = false) {
+  state.pendingShellApproval = null;
   state.shellLines.push(`$ ${cmd}`);
   state.shellRunning = true;
   renderDrawer();
   let streamedAnyChunk = false;
   let partialLine = '';
+  let donePayload = null;
 
   const flushShellBox = () => {
     const box = $('liveShellBox');
@@ -2638,10 +2961,12 @@ async function runStreamingShellCommand(cmd) {
     const res = await bridgeShellStream(cmd, {
       onStart: (ev) => {
         state.activeShellId = ev.shellId || null;
+        if (ev.cwd) state.shellCwd = ev.cwd;
         renderDrawer();
       },
       onOutput: (ev) => {
         streamedAnyChunk = true;
+        extractLocalUrls(ev.text || '');
         const combined = `${partialLine}${ev.text || ''}`;
         const parts = combined.split('\n');
         partialLine = parts.pop() || '';
@@ -2651,17 +2976,31 @@ async function runStreamingShellCommand(cmd) {
         flushShellBox();
       },
       onDone: (done) => {
+        donePayload = done;
         if (partialLine) {
           state.shellLines.push(partialLine);
           partialLine = '';
         }
-        if (!streamedAnyChunk && done && typeof done.output === 'string') {
+        if (done && done.cwd) state.shellCwd = done.cwd;
+        if (!streamedAnyChunk && done && typeof done.output === 'string' && done.output.trim()) {
+          extractLocalUrls(done.output);
           state.shellLines.push(...done.output.split('\n').slice(0, 120));
         }
+        if (done && done.requiresApproval) {
+          state.pendingShellApproval = {
+            command: cmd,
+            reason: done.output || 'Command requires confirmation.',
+          };
+        } else if (done && done.ok === false && !done.cancelled) {
+          state.shellLines.push(`[exit ${done.exitCode ?? 1}] Command failed.`);
+        }
       },
-    });
+    }, approvedOverride);
     if (!streamedAnyChunk && !res) {
       state.shellLines.push('[ERROR] Shell execution endpoint unreachable.');
+    }
+    if (donePayload && donePayload.ok) {
+      syncDesktopEngineState({ preserveShell: true }).catch(() => {});
     }
   } catch (err) {
     state.shellLines.push(`[ERROR] ${err?.message || 'Shell stream failed.'}`);
@@ -2806,6 +3145,14 @@ async function submitComposer() {
         }
       }
       await refreshGitDiffsIntoState();
+      const firstEditedHtml = finalRes.editedFiles.find((p) => p.toLowerCase().endsWith('.html'));
+      if (firstEditedHtml) {
+        state.activePreviewPath = firstEditedHtml;
+        state.previewUrlOverride = '';
+        state.drawerOpen = true;
+        state.drawerTab = 'preview';
+      }
+      state.previewRevision += 1;
     }
     const [tasksRes, telRes] = await Promise.all([bridgeFetchTasks(), bridgeFetchTelemetry()]);
     if (tasksRes && Array.isArray(tasksRes.tasks)) state.tasks = tasksRes.tasks;
@@ -3227,7 +3574,15 @@ function wireEvents() {
 
   // Global shortcuts
   window.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      state.drawerOpen = true;
+      state.drawerTab = 'files';
+      state.inlineEditOpen = true;
+      renderDrawer();
+      const inp = $('drawerBody')?.querySelector('#inlineEditInput');
+      if (inp) inp.focus();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       openSearchModal();
     } else if (e.key === 'Escape') {
@@ -3258,12 +3613,13 @@ async function ensureFileContentLoaded(relPath, force = false) {
   return f;
 }
 
-async function syncDesktopEngineState() {
+async function syncDesktopEngineState({ preserveShell = false } = {}) {
   const ds = await bridgeDesktopState();
   if (ds && ds.ok && ds.native_desktop) {
     state.nativeDesktop = true;
     state.isGitRepo = Boolean(ds.is_git_repo);
     state.workspaceTrusted = typeof ds.trusted === 'boolean' ? ds.trusted : true;
+    if (ds.cwd) state.shellCwd = ds.cwd;
     if (ds.workspace_name && REPO_GROUPS[0]) {
       REPO_GROUPS[0].name = ds.workspace_name;
     }
@@ -3285,6 +3641,15 @@ async function syncDesktopEngineState() {
       }));
       if (state.files.length > 0 && !state.files.some((f) => f.path === state.activeFileView)) {
         state.activeFileView = state.files[0].path;
+      }
+      if (!state.activePreviewPath || !state.files.some((f) => f.path === state.activePreviewPath)) {
+        const htmls = state.files.filter((f) => f.path.toLowerCase().endsWith('.html'));
+        const preferred =
+          htmls.find((f) => f.path === 'index.html') ||
+          htmls.find((f) => f.path === 'public/index.html') ||
+          htmls.find((f) => !f.path.startsWith('web-preview/')) ||
+          htmls[0];
+        if (preferred) state.activePreviewPath = preferred.path;
       }
       const firstChanged = state.files.find((f) => f.hunks.length > 0);
       if (firstChanged) state.activeDiffFile = firstChanged.path;
@@ -3321,11 +3686,13 @@ async function syncDesktopEngineState() {
         cloud: false,
       }));
     }
-    state.shellLines = [
-      `Castforge Live Shell · Workspace: ${ds.workspace_name || 'workspace'} (${ds.branch || 'main'})`,
-      `Indexed ${ds.indexed_file_count || state.files.length} real workspace files in ${ds.index_duration_ms || 0}ms.`,
-      'Run real commands (e.g. npm run lint, npm test, ls, bench, clear).',
-    ];
+    if (!preserveShell) {
+      state.shellLines = [
+        `Castforge Live Shell · Workspace: ${ds.workspace_name || 'workspace'} (${ds.branch || 'main'})`,
+        `Indexed ${ds.indexed_file_count || state.files.length} real workspace files in ${ds.index_duration_ms || 0}ms.`,
+        'Run real commands (e.g. npm run lint, npm test, ls, cd dir, bench, clear).',
+      ];
+    }
     renderAll();
     if (!window.__castforgeHeartbeatStarted) {
       window.__castforgeHeartbeatStarted = true;

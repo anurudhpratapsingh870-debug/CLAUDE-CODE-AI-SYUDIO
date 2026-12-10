@@ -1386,9 +1386,16 @@ fn is_hidden_control_char(c: char) -> bool {
 
 /// Redacts common API keys / personal access tokens from tool output or trace previews.
 pub fn redact_detected_secrets(input: &str) -> String {
+    let is_delim = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | '=' | ':' | '?' | '&' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
+    };
     let mut out = String::with_capacity(input.len());
-    for token in input.split_inclusive(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';')) {
-        let core = token.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'));
+    for token in input.split_inclusive(is_delim) {
+        let core = token.trim_end_matches(is_delim);
         let suffix = &token[core.len()..];
         let is_secret = (core.starts_with("sk-") && core.len() >= 20)
             || (core.starts_with("nvapi-") && core.len() >= 20)

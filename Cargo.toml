@@ -6,17 +6,22 @@ description = "Castforge v3 — 100% Pure Native Rust Autonomous Coding Agent En
 authors = ["Castforge Engineering"]
 license = "Apache-2.0"
 
+[features]
+default = ["desktop-gui"]
+desktop-gui = ["dep:eframe", "dep:egui", "dep:rfd"]
+
 [[bin]]
 name = "castforge-native"
 path = "src/main.rs"
+required-features = ["desktop-gui"]
 
 [[bin]]
 name = "castforge"
 path = "src/bin/castforge_cli.rs"
 
 [dependencies]
-eframe = { version = "0.31", features = ["glow", "wgpu", "default_fonts", "persistence"] }
-egui = "0.31"
+eframe = { version = "0.31", features = ["glow", "wgpu", "default_fonts", "persistence"], optional = true }
+egui = { version = "0.31", optional = true }
 tokio = { version = "1.44", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -24,18 +29,19 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 portable-pty = "0.8"
 vt100 = "0.15"
 ignore = "0.4"
-rfd = "0.15"
+rfd = { version = "0.15", optional = true }
 walkdir = "2.5"
-keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync-secret-service"] }
-tray-icon = "0.20"
+keyring = { version = "3.6", features = ["windows-native", "apple-native", "linux-native", "async-secret-service", "async-io", "crypto-rust"] }
 url = "2.5"
 uuid = { version = "1.15", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1.0"
-thiserror = "2.0"
 ring = "0.17"
 base64 = "0.22"
 zeroize = "1.8"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = "0.20"
 
 [profile.release]
 opt-level = 3

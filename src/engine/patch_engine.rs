@@ -142,7 +142,20 @@ fn apply_exact_or_trimmed_replace(
     replace_all: bool,
     path: &str,
 ) -> Result<String> {
-    let matches: Vec<(usize, &str)> = original.match_indices(old_str).collect();
+    let uses_crlf = original.contains("\r\n");
+    let norm_orig = original.replace("\r\n", "\n");
+    let norm_old = old_str.replace("\r\n", "\n");
+    let norm_new = new_str.replace("\r\n", "\n");
+    let restore_eol = |s: String| -> String {
+        if uses_crlf {
+            s.replace('\n', "\r\n")
+        } else {
+            s
+        }
+    };
+
+    // Stage 1: Exact substring match (normalized EOL)
+    let matches: Vec<(usize, &str)> = norm_orig.match_indices(&norm_old).collect();
     if !matches.is_empty() {
         if matches.len() > 1 && !replace_all {
             bail!(
@@ -152,60 +165,119 @@ fn apply_exact_or_trimmed_replace(
             );
         }
         if replace_all {
-            return Ok(original.replace(old_str, new_str));
+            return Ok(restore_eol(norm_orig.replace(&norm_old, &norm_new)));
         }
         let (pos, _) = matches[0];
-        let mut out = String::with_capacity(original.len() + new_str.len());
-        out.push_str(&original[..pos]);
-        out.push_str(new_str);
-        out.push_str(&original[pos + old_str.len()..]);
-        return Ok(out);
+        let mut out = String::with_capacity(norm_orig.len() + norm_new.len());
+        out.push_str(&norm_orig[..pos]);
+        out.push_str(&norm_new);
+        out.push_str(&norm_orig[pos + norm_old.len()..]);
+        return Ok(restore_eol(out));
     }
 
-    // Fallback: line-trimmed matching when indentation differs slightly by trailing spaces
-    let orig_lines: Vec<&str> = original.split('\n').collect();
-    let needle_lines: Vec<&str> = old_str.split('\n').map(|l| l.trim_end()).collect();
-    if needle_lines.is_empty() || needle_lines.len() > orig_lines.len() {
+    let orig_lines: Vec<&str> = norm_orig.split('\n').collect();
+    let needle_raw_lines: Vec<&str> = norm_old.split('\n').collect();
+    if needle_raw_lines.is_empty() || needle_raw_lines.len() > orig_lines.len() {
         bail!("old_str not found in {}. Read the exact lines first.", path);
     }
 
+    // Stage 2: Trailing-whitespace-tolerant line match
+    let needle_rtrim: Vec<&str> = needle_raw_lines.iter().map(|l| l.trim_end()).collect();
     let mut found_starts = Vec::new();
-    for start in 0..=(orig_lines.len() - needle_lines.len()) {
-        let mut ok = true;
-        for (k, nl) in needle_lines.iter().enumerate() {
-            if orig_lines[start + k].trim_end() != *nl {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
+    for start in 0..=(orig_lines.len() - needle_rtrim.len()) {
+        if needle_rtrim
+            .iter()
+            .enumerate()
+            .all(|(k, nl)| orig_lines[start + k].trim_end() == *nl)
+        {
             found_starts.push(start);
         }
     }
 
-    if found_starts.is_empty() {
+    if !found_starts.is_empty() {
+        if found_starts.len() > 1 && !replace_all {
+            bail!(
+                "Ambiguous trimmed edit in {}: matched {} locations.",
+                path,
+                found_starts.len()
+            );
+        }
+        let start = found_starts[0];
+        let mut out: Vec<String> = Vec::with_capacity(orig_lines.len());
+        out.extend(orig_lines[..start].iter().map(|l| (*l).to_string()));
+        out.extend(norm_new.split('\n').map(|l| l.to_string()));
+        out.extend(
+            orig_lines[start + needle_rtrim.len()..]
+                .iter()
+                .map(|l| (*l).to_string()),
+        );
+        return Ok(restore_eol(out.join("\n")));
+    }
+
+    // Stage 3: Small-model leading-indentation-tolerant unique block match (preserves file indent)
+    let needle_trim: Vec<&str> = needle_raw_lines.iter().map(|l| l.trim()).collect();
+    if needle_trim.iter().all(|l| l.is_empty()) {
         bail!("old_str not found in {}. Read the exact lines first.", path);
     }
-    if found_starts.len() > 1 && !replace_all {
+    let mut fuzzy_starts = Vec::new();
+    for start in 0..=(orig_lines.len() - needle_trim.len()) {
+        if needle_trim
+            .iter()
+            .enumerate()
+            .all(|(k, nl)| orig_lines[start + k].trim() == *nl)
+        {
+            fuzzy_starts.push(start);
+        }
+    }
+
+    if fuzzy_starts.is_empty() {
+        bail!("old_str not found in {}. Read the exact lines first.", path);
+    }
+    if fuzzy_starts.len() > 1 && !replace_all {
         bail!(
-            "Ambiguous trimmed edit in {}: matched {} locations.",
+            "Ambiguous indentation-tolerant edit in {}: matched {} locations. Include more context lines.",
             path,
-            found_starts.len()
+            fuzzy_starts.len()
         );
     }
 
-    let start = found_starts[0];
+    let start = fuzzy_starts[0];
+    let first_non_empty_offset = needle_raw_lines
+        .iter()
+        .position(|l| !l.trim().is_empty())
+        .unwrap_or(0);
+    let orig_indent = leading_whitespace(orig_lines[start + first_non_empty_offset]);
+    let old_indent = leading_whitespace(needle_raw_lines[first_non_empty_offset]);
+
+    let reindented_new: Vec<String> = norm_new
+        .split('\n')
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else if let Some(stripped) = line.strip_prefix(old_indent) {
+                format!("{}{}", orig_indent, stripped)
+            } else {
+                format!("{}{}", orig_indent, line.trim_start())
+            }
+        })
+        .collect();
+
     let mut out: Vec<String> = Vec::with_capacity(orig_lines.len());
-    for l in &orig_lines[..start] {
-        out.push((*l).to_string());
-    }
-    for l in new_str.split('\n') {
-        out.push(l.to_string());
-    }
-    for l in &orig_lines[start + needle_lines.len()..] {
-        out.push((*l).to_string());
-    }
-    Ok(out.join("\n"))
+    out.extend(orig_lines[..start].iter().map(|l| (*l).to_string()));
+    out.extend(reindented_new);
+    out.extend(
+        orig_lines[start + needle_trim.len()..]
+            .iter()
+            .map(|l| (*l).to_string()),
+    );
+    Ok(restore_eol(out.join("\n")))
+}
+
+fn leading_whitespace(line: &str) -> &str {
+    let idx = line
+        .find(|c: char| !c.is_whitespace())
+        .unwrap_or(line.len());
+    &line[..idx]
 }
 
 fn build_patch_outcome(path: &str, original: String, updated: String) -> PatchOutcome {
@@ -295,6 +367,33 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cf-patch-sec-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         assert!(read_file_line_slice(&dir, ".env", 1, 20).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn applies_crlf_and_fuzzy_indentation_patch_for_small_models() {
+        let dir = std::env::temp_dir().join(format!("cf-patch-sm-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        write_confined_file(
+            &dir,
+            "app.js",
+            "function main() {\r\n    const count = 1;\r\n    return count;\r\n}\r\n",
+        )
+        .unwrap();
+
+        // Small model sends LF and 2-space indent instead of CRLF and 4-space indent
+        let res = apply_surgical_edit(
+            &dir,
+            &SurgicalPatchRequest {
+                path: "app.js".into(),
+                old_str: "  const count = 1;\n  return count;".into(),
+                new_str: "  const count = 99;\n  return count * 2;".into(),
+                replace_all: false,
+            },
+        )
+        .unwrap();
+
+        assert!(res.updated_content.contains("\r\n    const count = 99;\r\n    return count * 2;\r\n"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

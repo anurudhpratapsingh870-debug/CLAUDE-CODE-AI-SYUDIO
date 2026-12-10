@@ -285,20 +285,33 @@ fn file_save(
 }
 
 #[tauri::command]
-fn shell_exec(state: State<'_, DesktopState>, command: String) -> serde_json::Value {
-    use castforge_native::engine::sandbox::{execute_workspace_command, ShellBackend};
+fn shell_exec(
+    state: State<'_, DesktopState>,
+    command: String,
+    approved_override: Option<bool>,
+) -> serde_json::Value {
+    use castforge_native::engine::sandbox::{execute_workspace_command, PolicyVerdict, ShellBackend};
     let root = state
         .workspace_root
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| PathBuf::from("."));
-    let res = execute_workspace_command(&root, &command, ShellBackend::PowerShell, false);
+    let res = execute_workspace_command(
+        &root,
+        &command,
+        ShellBackend::PowerShell,
+        approved_override.unwrap_or(false),
+    );
+    let requires_approval = matches!(res.verdict, PolicyVerdict::RequireApproval { .. })
+        && !approved_override.unwrap_or(false);
     let mut lines = vec![format!("$ {}", command)];
     lines.extend(res.stdout.iter().cloned());
     lines.extend(res.stderr.iter().cloned());
     serde_json::json!({
         "ok": res.ok,
         "exitCode": res.exit_code,
+        "requiresApproval": requires_approval,
+        "blocked": !res.ok && (requires_approval || matches!(res.verdict, PolicyVerdict::Deny { .. })),
         "output": lines.iter().skip(1).cloned().collect::<Vec<_>>().join("\n"),
         "lines": lines,
     })
@@ -330,11 +343,13 @@ async fn agent_chat(
     model: Option<String>,
     mode: Option<String>,
     effort: Option<String>,
+    history: Option<Vec<serde_json::Value>>,
 ) -> Result<serde_json::Value, String> {
     use castforge_native::engine::autonomous_agent::{
         run_autonomous_v3_mission_with_control, AgentExecutionControl, AgentTraceStep,
     };
-    use castforge_native::engine::llm_router::default_model_routes;
+    use castforge_native::engine::credentials::{resolve_secret_for_http, ProviderId};
+    use castforge_native::engine::llm_router::{default_model_routes, discover_local_models};
     use castforge_native::engine::repo_index::LargeRepoIndex;
     use castforge_native::engine::sessions::{PermissionMode, ReasoningEffort};
 
@@ -343,16 +358,30 @@ async fn agent_chat(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| PathBuf::from("."));
-    let routes = default_model_routes();
+    let mut routes = default_model_routes();
+    let has_cred = |p: ProviderId| {
+        p == ProviderId::OllamaUrl
+            || resolve_secret_for_http(p)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+    };
+    if !routes.iter().any(|r| r.provider != ProviderId::OllamaUrl && has_cred(r.provider)) {
+        routes.extend(discover_local_models().await);
+    }
     let route = model
         .as_deref()
         .and_then(|id| {
             let low = id.to_lowercase();
             routes
                 .iter()
-                .find(|r| r.id.to_lowercase() == low || r.model_slug.to_lowercase() == low)
+                .find(|r| {
+                    (r.id.to_lowercase() == low || r.model_slug.to_lowercase() == low)
+                        && has_cred(r.provider)
+                })
                 .cloned()
         })
+        .or_else(|| routes.iter().find(|r| r.provider != ProviderId::OllamaUrl && has_cred(r.provider)).cloned())
+        .or_else(|| routes.iter().find(|r| r.provider == ProviderId::OllamaUrl).cloned())
         .unwrap_or_else(|| routes[0].clone());
     let eff = effort
         .as_deref()
@@ -367,6 +396,16 @@ async fn agent_chat(
     } else {
         PermissionMode::Auto
     };
+    if let Some(hist) = history {
+        control.prior_history = hist
+            .into_iter()
+            .filter_map(|item| {
+                let role = item.get("role")?.as_str()?.to_string();
+                let text = item.get("text")?.as_str()?.to_string();
+                Some((role, text))
+            })
+            .collect();
+    }
     let index = LargeRepoIndex::build(&root, None);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentTraceStep>();
     let outcome = run_autonomous_v3_mission_with_control(

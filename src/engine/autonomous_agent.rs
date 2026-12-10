@@ -79,6 +79,7 @@ pub struct AgentExecutionControl {
     pub stream_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
     pub context_tokens_tx: Option<mpsc::UnboundedSender<u64>>,
     pub image_attachments: Vec<ImageAttachment>,
+    pub prior_history: Vec<(String, String)>,
     pub mission_budget_usd: f64,
     pub subagent_depth: u8,
     pub pre_shell_snapshot_taken: Arc<AtomicBool>,
@@ -97,6 +98,7 @@ impl Default for AgentExecutionControl {
             stream_tx: None,
             context_tokens_tx: None,
             image_attachments: Vec::new(),
+            prior_history: Vec::new(),
             mission_budget_usd: DEFAULT_MISSION_BUDGET_USD,
             subagent_depth: 0,
             pre_shell_snapshot_taken: Arc::new(AtomicBool::new(false)),
@@ -589,7 +591,8 @@ pub async fn run_autonomous_v3_mission_with_control(
             None,
             None,
         );
-        if let Ok(res) = run_cancellable(&control.cancel, search_live_web(brief, None)).await? {
+        let res = run_cancellable(&control.cancel, search_live_web(brief, None)).await?;
+        if !res.summary.is_empty() || !res.citations.is_empty() {
             web_citations_count = res.citations.len();
             web_context = format!(
                 "\nLive Web Grounding:\n{}\nReferences:\n{}",
@@ -999,9 +1002,32 @@ async fn run_parallel_worktree_swarm(
     results
 }
 
+pub fn normalize_tool_name(name: &str) -> &str {
+    match name.trim() {
+        "write_file" | "file_write" | "new_file" | "save_file" => "create_file",
+        "str_replace" | "search_replace" | "patch_file" | "replace_in_file" => "edit_file",
+        "view_file" | "read_file" | "open_file" => "read_file_lines",
+        "list_directory" | "ls" | "readdir" => "list_dir",
+        "bash" | "shell" | "exec" | "execute_command" | "run_shell" => "run_command",
+        "grep" | "ripgrep" | "rg" => "grep_files",
+        "glob" | "find_files" => "glob_files",
+        "search" | "search_code" => "search_repo",
+        other => other,
+    }
+}
+
+fn arg_str_any<'a>(args: &'a serde_json::Value, keys: &[&str]) -> &'a str {
+    for k in keys {
+        if let Some(s) = args.get(*k).and_then(|v| v.as_str()) {
+            return s;
+        }
+    }
+    ""
+}
+
 fn is_pure_readonly_tool(name: &str) -> bool {
     matches!(
-        name,
+        normalize_tool_name(name),
         "read_file_lines" | "list_dir" | "web_search" | "web_fetch"
     )
 }
@@ -1129,15 +1155,31 @@ WORKFLOW:\n\
     };
 
     let initial_prompt = format!("TASK:\n{}\n\n{}", brief, repo_map);
-    let mut conversation: Vec<ConversationTurn> =
-        if allow_subagent && !control.image_attachments.is_empty() {
-            vec![ConversationTurn::UserWithImages {
-                text: initial_prompt,
-                images: control.image_attachments.clone(),
-            }]
-        } else {
-            vec![ConversationTurn::UserText(initial_prompt)]
-        };
+    let mut conversation: Vec<ConversationTurn> = Vec::new();
+    if allow_subagent && !control.prior_history.is_empty() {
+        for (role, text) in control.prior_history.iter().rev().take(8).collect::<Vec<_>>().into_iter().rev() {
+            let clean = text.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("model") {
+                conversation.push(ConversationTurn::AssistantTurn {
+                    text: clean.chars().take(2_500).collect(),
+                    tool_calls: Vec::new(),
+                });
+            } else {
+                conversation.push(ConversationTurn::UserText(clean.chars().take(2_500).collect()));
+            }
+        }
+    }
+    if allow_subagent && !control.image_attachments.is_empty() {
+        conversation.push(ConversationTurn::UserWithImages {
+            text: initial_prompt,
+            images: control.image_attachments.clone(),
+        });
+    } else {
+        conversation.push(ConversationTurn::UserText(initial_prompt));
+    }
 
     let mut total_usage = TokenUsage::default();
     let mut edited_files: Vec<AutonomousFileEdit> = Vec::new();
@@ -1149,6 +1191,9 @@ WORKFLOW:\n\
     };
     let mut last_model_used = route.model_slug.clone();
     let mut reasoning_acc = String::new();
+    let live_branch = worktree_branch
+        .clone()
+        .unwrap_or_else(|| crate::engine::git_worktree::current_branch(workspace_root));
 
     let mut loop_guard = ToolLoopGuard::new(control.mission_budget_usd);
     let mut empty_retry_used = false;
@@ -1175,7 +1220,8 @@ WORKFLOW:\n\
         }
 
         if conversation.len() >= COMPACT_TRIGGER_TURNS {
-            compact_conversation_turns(&mut conversation);
+            let modified_paths: Vec<String> = edited_files.iter().map(|e| e.path.clone()).collect();
+            compact_conversation_turns_with_context(&mut conversation, Some(&live_branch), &modified_paths);
             emit_trace(
                 trace_tx,
                 agent_name,
@@ -1183,7 +1229,7 @@ WORKFLOW:\n\
                 turn,
                 "context_compact",
                 "done",
-                "Compacted earlier tool observations cleanly on turn boundary".to_string(),
+                format!("Compacted earlier tool observations (branch '{}' + {} edited file(s) anchored)", live_branch, modified_paths.len()),
                 None,
                 None,
             );
@@ -1713,12 +1759,15 @@ async fn dispatch_tool_calls_turn(
             let call = tc.clone();
             let tx = trace_tx.clone();
             set.spawn(async move {
+                let canonical_name = normalize_tool_name(&call.name).to_string();
                 let target = call.arguments["path"]
                     .as_str()
+                    .or_else(|| call.arguments["file_path"].as_str())
+                    .or_else(|| call.arguments["target_file"].as_str())
                     .or_else(|| call.arguments["query"].as_str())
                     .or_else(|| call.arguments["url"].as_str())
                     .unwrap_or("");
-                for hook_res in evaluate_pre_tool_hooks(&root, &call.name, target) {
+                for hook_res in evaluate_pre_tool_hooks(&root, &canonical_name, target) {
                     if hook_res.blocked {
                         let out = format!(
                             "BLOCKED BY PRE_TOOL_USE HOOK ({}): {}",
@@ -1734,9 +1783,9 @@ async fn dispatch_tool_calls_turn(
                         );
                     }
                 }
-                let output = match call.name.as_str() {
+                let output = match canonical_name.as_str() {
                     "read_file_lines" => {
-                        let path = call.arguments["path"].as_str().unwrap_or("");
+                        let path = arg_str_any(&call.arguments, &["path", "file_path", "target_file", "filename"]);
                         let start = call.arguments["start_line"].as_u64().unwrap_or(1) as usize;
                         let max_lines = call.arguments["max_lines"].as_u64().unwrap_or(160) as usize;
                         match read_file_line_slice(&root, path, start, max_lines) {
@@ -1758,7 +1807,10 @@ async fn dispatch_tool_calls_turn(
                         }
                     }
                     "list_dir" => {
-                        let rel_dir = call.arguments["path"].as_str().unwrap_or(".").trim();
+                        let rel_dir = {
+                            let s = arg_str_any(&call.arguments, &["path", "dir", "directory"]).trim();
+                            if s.is_empty() { "." } else { s }
+                        };
                         let target_dir = if rel_dir.is_empty() || rel_dir == "." {
                             Ok(root.clone())
                         } else {
@@ -1942,9 +1994,10 @@ async fn dispatch_native_tool(
     total_usage: &mut TokenUsage,
     trace_tx: &mpsc::UnboundedSender<AgentTraceStep>,
 ) -> String {
+    let canonical_tool = normalize_tool_name(tool_name);
     if read_only_plan
         && matches!(
-            tool_name,
+            canonical_tool,
             "edit_file" | "edit_lines" | "create_file" | "delete_file" | "run_command" | "mcp_call"
         )
     {
@@ -1970,12 +2023,15 @@ async fn dispatch_native_tool(
     // Deterministic PreToolUse lifecycle hook gate
     let hook_target = args["path"]
         .as_str()
+        .or_else(|| args["file_path"].as_str())
+        .or_else(|| args["target_file"].as_str())
         .or_else(|| args["command"].as_str())
+        .or_else(|| args["cmd"].as_str())
         .or_else(|| args["query"].as_str())
         .or_else(|| args["pattern"].as_str())
         .or_else(|| args["url"].as_str())
         .unwrap_or("");
-    for hook_res in evaluate_pre_tool_hooks(workspace_root, tool_name, hook_target) {
+    for hook_res in evaluate_pre_tool_hooks(workspace_root, canonical_tool, hook_target) {
         if hook_res.blocked {
             record_event(
                 workspace_root,
@@ -1995,7 +2051,7 @@ async fn dispatch_native_tool(
                 "error",
                 format!(
                     "Blocked {} on '{}' by hook '{}'",
-                    tool_name, hook_target, hook_res.rule_name
+                    canonical_tool, hook_target, hook_res.rule_name
                 ),
                 if hook_target.is_empty() {
                     None
@@ -2011,7 +2067,7 @@ async fn dispatch_native_tool(
         }
     }
 
-    let tool_output = match tool_name {
+    let tool_output = match canonical_tool {
         "search_repo" => {
             let q = args["query"].as_str().unwrap_or("");
             let hits = repo_index.query_bm25(q, 12);
@@ -2111,7 +2167,10 @@ async fn dispatch_native_tool(
             }
         }
         "list_dir" => {
-            let rel_dir = args["path"].as_str().unwrap_or(".").trim();
+            let rel_dir = {
+                let s = arg_str_any(args, &["path", "dir", "directory"]).trim();
+                if s.is_empty() { "." } else { s }
+            };
             let target_dir = if rel_dir.is_empty() || rel_dir == "." {
                 Ok(workspace_root.to_path_buf())
             } else {
@@ -2151,7 +2210,7 @@ async fn dispatch_native_tool(
             }
         }
         "read_file_lines" => {
-            let path = args["path"].as_str().unwrap_or("");
+            let path = arg_str_any(args, &["path", "file_path", "target_file", "filename"]);
             let start = args["start_line"].as_u64().unwrap_or(1) as usize;
             let max_lines = args["max_lines"].as_u64().unwrap_or(160) as usize;
             match read_file_line_slice(workspace_root, path, start, max_lines) {
@@ -2186,12 +2245,12 @@ async fn dispatch_native_tool(
             }
         }
         "edit_file" => {
-            let path = args["path"].as_str().unwrap_or("");
+            let path = arg_str_any(args, &["path", "file_path", "target_file", "filename"]);
             if let Err(lock_err) = check_scope(path) {
                 return format!("ERROR: {}", lock_err);
             }
-            let old_str = args["old_str"].as_str().unwrap_or("").to_string();
-            let new_str = args["new_str"].as_str().unwrap_or("").to_string();
+            let old_str = arg_str_any(args, &["old_str", "old_string", "search"]).to_string();
+            let new_str = arg_str_any(args, &["new_str", "new_string", "replace"]).to_string();
             if control.permission_mode == PermissionMode::Ask {
                 let preview = format!(
                     "- {}\n+ {}",
@@ -2281,7 +2340,7 @@ async fn dispatch_native_tool(
             }
         }
         "edit_lines" => {
-            let path = args["path"].as_str().unwrap_or("");
+            let path = arg_str_any(args, &["path", "file_path", "target_file", "filename"]);
             if let Err(lock_err) = check_scope(path) {
                 return format!("ERROR: {}", lock_err);
             }
@@ -2348,11 +2407,11 @@ async fn dispatch_native_tool(
             }
         }
         "create_file" => {
-            let path = args["path"].as_str().unwrap_or("");
+            let path = arg_str_any(args, &["path", "file_path", "target_file", "filename"]);
             if let Err(lock_err) = check_scope(path) {
                 return format!("ERROR: {}", lock_err);
             }
-            let content = args["content"].as_str().unwrap_or("");
+            let content = arg_str_any(args, &["content", "code", "text"]);
             let note = args["change_note"].as_str().unwrap_or("Created file");
             if control.permission_mode == PermissionMode::Ask {
                 let preview = format!(
@@ -2415,7 +2474,7 @@ async fn dispatch_native_tool(
             }
         }
         "delete_file" => {
-            let path = args["path"].as_str().unwrap_or("");
+            let path = arg_str_any(args, &["path", "file_path", "target_file", "filename"]);
             if let Err(lock_err) = check_scope(path) {
                 return format!("ERROR: {}", lock_err);
             }
@@ -2491,7 +2550,7 @@ async fn dispatch_native_tool(
             format_diagnostics_for_prompt(&report)
         }
         "run_command" => {
-            let cmd = args["command"].as_str().unwrap_or("");
+            let cmd = arg_str_any(args, &["command", "cmd"]);
             let verdict = evaluate_command_policy(cmd);
             let mut approved_override = false;
             match &verdict {
@@ -2906,11 +2965,11 @@ async fn dispatch_native_tool(
 
     // Run deterministic PostToolUse hooks on mutations and command execution
     if matches!(
-        tool_name,
+        canonical_tool,
         "edit_file" | "edit_lines" | "create_file" | "delete_file" | "run_command"
     ) {
         let mut post_notes = Vec::new();
-        for post_res in run_post_tool_hooks(workspace_root, tool_name, hook_target) {
+        for post_res in run_post_tool_hooks(workspace_root, canonical_tool, hook_target) {
             emit_trace(
                 trace_tx,
                 agent_name,
@@ -2948,6 +3007,16 @@ async fn dispatch_native_tool(
 /// Turn-boundary-safe context compaction: preserves `conversation[0]` and guarantees no
 /// `ConversationTurn::ToolResults` is ever orphaned from its preceding `AssistantTurn`.
 pub fn compact_conversation_turns(conversation: &mut Vec<ConversationTurn>) {
+    compact_conversation_turns_with_context(conversation, None, &[]);
+}
+
+/// Turn-boundary-safe context compaction: preserves `conversation[0]`, anchors active git branch
+/// and modified files (Claude Code changelog improvement), and never orphans `ToolResults`.
+pub fn compact_conversation_turns_with_context(
+    conversation: &mut Vec<ConversationTurn>,
+    branch_hint: Option<&str>,
+    edited_files: &[String],
+) {
     if conversation.len() <= 5 {
         return;
     }
@@ -2992,11 +3061,20 @@ pub fn compact_conversation_turns(conversation: &mut Vec<ConversationTurn>) {
         .collect::<Vec<_>>()
         .join("\n");
 
+    let mut anchor = String::new();
+    if let Some(br) = branch_hint.filter(|b| !b.trim().is_empty()) {
+        anchor.push_str(&format!("Active Git Branch: {}\n", br));
+    }
+    if !edited_files.is_empty() {
+        let unique: Vec<String> = edited_files.iter().take(20).cloned().collect();
+        anchor.push_str(&format!("Files Edited So Far: {}\n", unique.join(", ")));
+    }
+
     conversation.clear();
     conversation.push(first);
     conversation.push(ConversationTurn::UserText(format!(
-        "COMPACTED EARLIER TOOL MEMORY:\n{}",
-        dropped_summary
+        "COMPACTED EARLIER TOOL MEMORY:\n{}{}",
+        anchor, dropped_summary
     )));
     conversation.extend(keep_tail);
 }
@@ -3091,5 +3169,32 @@ mod tests {
         assert!(!ro_names.contains(&"run_command"));
         assert!(ro_names.contains(&"read_file_lines"));
         assert!(ro_names.contains(&"search_repo"));
+    }
+
+    #[test]
+    fn normalizes_llm_tool_aliases_and_preserves_git_branch_on_compaction() {
+        assert_eq!(normalize_tool_name("write_file"), "create_file");
+        assert_eq!(normalize_tool_name("str_replace"), "edit_file");
+        assert_eq!(normalize_tool_name("view_file"), "read_file_lines");
+        assert_eq!(normalize_tool_name("bash"), "run_command");
+
+        let mut conv: Vec<ConversationTurn> = vec![ConversationTurn::UserText("Start".into())];
+        for i in 1..=5 {
+            conv.push(ConversationTurn::AssistantTurn {
+                text: format!("Step {}", i),
+                tool_calls: vec![],
+            });
+            conv.push(ConversationTurn::UserText(format!("Next {}", i)));
+        }
+        compact_conversation_turns_with_context(
+            &mut conv,
+            Some("feat/website-preview"),
+            &["index.html".into(), "styles.css".into()],
+        );
+        assert!(matches!(
+            &conv[1],
+            ConversationTurn::UserText(t)
+                if t.contains("feat/website-preview") && t.contains("index.html")
+        ));
     }
 }

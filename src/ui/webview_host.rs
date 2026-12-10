@@ -1,38 +1,48 @@
 use crate::engine::audit::TokenUsage;
 use crate::engine::autonomous_agent::{
     run_autonomous_v3_mission_with_control, AgentExecutionControl, AgentTraceStep,
+    ApprovalDecision, PendingAgentApproval,
 };
 use crate::engine::checkpoints::{
     create_checkpoint, load_checkpoints, restore_checkpoint, CheckpointTrigger,
 };
 use crate::engine::credentials::{
-    inspect_encrypted_vault_summary, resolve_secret_for_http, save_secrets_to_encrypted_git_vault,
-    unlock_encrypted_git_vault_with_pin, ProviderId,
+    inspect_encrypted_vault_summary, lock_session_memory_secrets, resolve_secret_for_http,
+    save_secrets_to_encrypted_git_vault, unlock_encrypted_git_vault_with_pin, ProviderId,
 };
+use crate::engine::diagnostics::run_workspace_diagnostics_async;
 use crate::engine::git_worktree::{
     create_agent_worktree, current_branch, list_worktrees, merge_agent_worktree,
 };
-use crate::engine::llm_router::{default_model_routes, discover_local_models};
+use crate::engine::llm_router::{default_model_routes, discover_local_models, StreamDelta};
+use crate::engine::mcp_client::{McpServerConfig, McpStdioClient};
 use crate::engine::reliability_guard::{
     export_redacted_diagnostic_bundle, inspect_command_deep, is_workspace_trusted,
     revoke_workspace_trust, run_prelaunch_reliability_suite, trust_workspace, DeepCommandVerdict,
 };
 use crate::engine::repo_index::LargeRepoIndex;
-use crate::engine::sandbox::{execute_workspace_command_async, ShellBackend};
+use crate::engine::sandbox::{
+    evaluate_command_policy, execute_workspace_command_async, spawn_streaming_workspace_command,
+    split_shell_args, CommandExecResult, PolicyVerdict, RunningProcessHandle, ShellBackend,
+    TerminalStreamEvent,
+};
 use crate::engine::sessions::{PermissionMode, ReasoningEffort};
 use crate::engine::workspace::{
-    load_app_preferences, load_workspace_from_disk, pick_local_folder, push_recent_workspace,
-    resolve_confined_path, save_app_preferences, write_confined_file,
+    is_protected_workspace_path, load_app_preferences, load_workspace_from_disk,
+    pick_local_folder, push_recent_workspace, resolve_confined_path, save_app_preferences,
+    write_confined_file,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 
 // Embed all web-preview studio assets directly into the Rust binary so `cargo run --release`
 // works as a standalone single-file executable from any directory while also hot-reading
@@ -51,10 +61,18 @@ pub struct CachedRepoSnapshot {
     pub built_at: Instant,
 }
 
+pub struct ActiveAgentRun {
+    pub cancel: Arc<AtomicBool>,
+    pub pending_approvals: HashMap<String, oneshot::Sender<ApprovalDecision>>,
+}
+
 pub struct EmbeddedDesktopState {
     pub workspace_root: Mutex<Option<PathBuf>>,
+    pub shell_cwd: Mutex<Option<PathBuf>>,
     pub failed_pin_attempts: Mutex<u32>,
     pub cached_repo: Mutex<Option<CachedRepoSnapshot>>,
+    pub active_shells: Mutex<HashMap<String, RunningProcessHandle>>,
+    pub active_runs: Mutex<HashMap<String, ActiveAgentRun>>,
     pub tokio_handle: Handle,
     pub last_activity_ms: Arc<AtomicU64>,
 }
@@ -72,10 +90,46 @@ pub struct DesktopFileDto {
     pub size: usize,
     pub lines: usize,
     pub lazy: bool,
+    pub hash: String,
+    pub sha256: String,
     pub content: String,
     #[serde(rename = "originalContent")]
     pub original_content: String,
     pub hunks: Vec<Value>,
+}
+
+fn compute_file_hash_hex(content: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, content.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for b in digest.as_ref().iter().take(8) {
+        hex.push_str(&format!("{:02x}", b));
+    }
+    hex
+}
+
+fn decode_url_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 #[derive(Deserialize)]
@@ -90,12 +144,16 @@ struct VaultRequest {
 #[derive(Deserialize)]
 struct ShellExecRequest {
     command: String,
+    #[serde(rename = "approvedOverride", default)]
+    approved_override: bool,
 }
 
 #[derive(Deserialize)]
 struct FileSaveRequest {
     path: String,
     content: String,
+    #[serde(rename = "expectedHash", alias = "expectedSha256")]
+    expected_hash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +161,12 @@ struct WorktreeRequest {
     branch: String,
     role: Option<String>,
     action: Option<String>,
+}
+
+#[derive(Deserialize, Clone)]
+struct AgentHistoryEntry {
+    role: String,
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -113,6 +177,10 @@ struct AgentChatRequest {
     branch: Option<String>,
     mode: Option<String>,
     effort: Option<String>,
+    #[serde(default)]
+    attachments: Vec<String>,
+    #[serde(default)]
+    history: Vec<AgentHistoryEntry>,
 }
 
 pub fn clean_display_path(p: &Path) -> String {
@@ -129,15 +197,23 @@ pub fn spawn_embedded_engine_server(
     initial_workspace: Option<PathBuf>,
     tokio_handle: Handle,
 ) -> anyhow::Result<(String, Arc<AtomicU64>)> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let bind_port = std::env::var("CASTFORGE_HTTP_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    let listener = TcpListener::bind(("127.0.0.1", bind_port))
+        .or_else(|_| TcpListener::bind("127.0.0.1:0"))?;
     let local_addr = listener.local_addr()?;
     let base_url = format!("http://127.0.0.1:{}", local_addr.port());
     let last_activity_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
 
     let state = Arc::new(EmbeddedDesktopState {
         workspace_root: Mutex::new(initial_workspace),
+        shell_cwd: Mutex::new(None),
         failed_pin_attempts: Mutex::new(0),
         cached_repo: Mutex::new(None),
+        active_shells: Mutex::new(HashMap::new()),
+        active_runs: Mutex::new(HashMap::new()),
         tokio_handle,
         last_activity_ms: Arc::clone(&last_activity_ms),
     });
@@ -191,6 +267,10 @@ fn handle_http_connection(
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
     let url_path = raw_path.split('?').next().unwrap_or("/");
+
+    if std::env::var("CASTFORGE_HTTP_LOG").as_deref() == Ok("1") && url_path != "/api/heartbeat" {
+        eprintln!("[RUST-HTTP] --> {} {}", method, raw_path);
+    }
 
     let content_length = header_str
         .lines()
@@ -255,11 +335,42 @@ fn handle_http_connection(
     // ---------------------------------------------------------
     // Native Rust Engine RPC Endpoints (`/api/*`)
     // ---------------------------------------------------------
-    if url_path == "/api/heartbeat" {
-        return write_json(&mut stream, 200, &json!({ "ok": true }));
+    if url_path == "/api/heartbeat" || url_path == "/api/health" {
+        let root = active_workspace_or_cwd(&state);
+        return write_json(
+            &mut stream,
+            200,
+            &json!({
+                "ok": true,
+                "workspace": clean_display_path(&root),
+                "branch": current_branch(&root)
+            }),
+        );
     }
 
-    if url_path == "/api/desktop-state" && method == "GET" {
+    if url_path == "/api/diagnostics" && method == "GET" {
+        let root = active_workspace_or_cwd(&state);
+        let report = state
+            .tokio_handle
+            .block_on(run_workspace_diagnostics_async(&root, None));
+        return write_json(
+            &mut stream,
+            200,
+            &json!({
+                "ok": true,
+                "report": {
+                    "tool_used": report.tool_used,
+                    "success": report.error_count == 0,
+                    "error_count": report.error_count,
+                    "warning_count": report.warning_count,
+                    "diagnostics": report.diagnostics,
+                    "raw_summary": report.raw_summary,
+                }
+            }),
+        );
+    }
+
+    if (url_path == "/api/desktop-state" || url_path == "/api/state") && method == "GET" {
         let payload = build_desktop_state_json(&state, false);
         return write_json(&mut stream, 200, &payload);
     }
@@ -272,6 +383,9 @@ fn handle_http_connection(
             let _ = save_app_preferences(&prefs);
             if let Ok(mut guard) = state.workspace_root.lock() {
                 *guard = Some(dir);
+            }
+            if let Ok(mut cwd_guard) = state.shell_cwd.lock() {
+                *cwd_guard = None;
             }
             if let Ok(mut cache) = state.cached_repo.lock() {
                 *cache = None;
@@ -399,10 +513,105 @@ fn handle_http_connection(
         }
     }
 
-    if url_path == "/api/shell-exec" && method == "POST" {
+    if url_path == "/api/vault-lock" && method == "POST" {
+        lock_session_memory_secrets();
+        if let Ok(mut attempts) = state.failed_pin_attempts.lock() {
+            *attempts = 0;
+        }
+        return write_json(
+            &mut stream,
+            200,
+            &json!({ "ok": true, "message": "Locked session vault secrets in RAM." }),
+        );
+    }
+
+    if url_path == "/api/inline-edit" && method == "POST" {
+        let parsed = serde_json::from_str::<Value>(&body_str).unwrap_or_else(|_| json!({}));
+        let rel_path = parsed
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let instruction = parsed
+            .get("instruction")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if rel_path.is_empty() || instruction.is_empty() {
+            return write_json(
+                &mut stream,
+                400,
+                &json!({ "ok": false, "error": "Both path and instruction are required." }),
+            );
+        }
+        let root = active_workspace_or_cwd(&state);
+        if is_protected_workspace_path(&rel_path) {
+            return write_json(
+                &mut stream,
+                403,
+                &json!({ "ok": false, "error": format!("Security policy forbids modifying '{}'.", rel_path) }),
+            );
+        }
+        let target = match resolve_confined_path(&root, &rel_path) {
+            Ok(p) => p,
+            Err(e) => {
+                return write_json(&mut stream, 400, &json!({ "ok": false, "error": e.to_string() }));
+            }
+        };
+        let existing = match std::fs::read_to_string(&target) {
+            Ok(c) => c,
+            Err(e) => {
+                return write_json(&mut stream, 404, &json!({ "ok": false, "error": e.to_string() }));
+            }
+        };
+        if let Ok(files) = load_workspace_from_disk(&root) {
+            let _ = create_checkpoint(
+                &root,
+                &format!("Ctrl+K: {}", rel_path),
+                CheckpointTrigger::Manual,
+                &files,
+            );
+        }
+        if let Some((next_content, summary)) =
+            apply_deterministic_inline_transform(&existing, &instruction, &rel_path)
+        {
+            if let Err(e) = write_confined_file(&root, &rel_path, &next_content) {
+                return write_json(&mut stream, 400, &json!({ "ok": false, "error": e.to_string() }));
+            }
+            if let Ok(mut cache) = state.cached_repo.lock() {
+                *cache = None;
+            }
+            let sha = compute_file_hash_hex(&next_content);
+            return write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "path": rel_path,
+                    "sha256": sha,
+                    "content": next_content,
+                    "message": summary
+                }),
+            );
+        }
+        return write_json(
+            &mut stream,
+            200,
+            &json!({
+                "ok": false,
+                "path": rel_path,
+                "error": "No live LLM key unlocked for open-ended inline edit. Unlock a key in Customize -> Vault, or use direct commands like: replace \"old\" with \"new\", set title to \"...\", add comment ..., or append ...."
+            }),
+        );
+    }
+
+    if (url_path == "/api/shell-exec" || url_path == "/api/shell") && method == "POST" {
         let req: ShellExecRequest =
             serde_json::from_str(&body_str).unwrap_or(ShellExecRequest {
                 command: String::new(),
+                approved_override: false,
             });
         let cmd_str = req.command.trim();
         if cmd_str.is_empty() {
@@ -413,6 +622,49 @@ fn handle_http_connection(
             );
         }
         let root = active_workspace_or_cwd(&state);
+        if !is_workspace_trusted(&root) {
+            let msg = "Workspace is in Safe Mode (untrusted). Trust this workspace first.";
+            return write_json(
+                &mut stream,
+                403,
+                &json!({
+                    "ok": false,
+                    "blocked": true,
+                    "exitCode": 126,
+                    "error": msg,
+                    "output": msg,
+                    "lines": [format!("$ {}", cmd_str), msg.to_string()],
+                }),
+            );
+        }
+
+        let mut effective_cmd = cmd_str.to_string();
+        if let Some(cd_step) = process_leading_cd_command(&state, &root, cmd_str) {
+            match cd_step {
+                LeadingCdOutcome::Done {
+                    ok,
+                    exit_code,
+                    cwd_display,
+                    lines,
+                } => {
+                    return write_json(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "ok": ok,
+                            "exitCode": exit_code,
+                            "cwd": cwd_display,
+                            "output": lines.last().cloned().unwrap_or_default(),
+                            "lines": lines
+                        }),
+                    );
+                }
+                LeadingCdOutcome::Continue { next_cmd, .. } => {
+                    effective_cmd = next_cmd;
+                }
+            }
+        }
+        let cmd_str = effective_cmd.as_str();
 
         // Enforce 100-item reliability & security command guard before executing
         match inspect_command_deep(cmd_str) {
@@ -424,6 +676,8 @@ fn handle_http_connection(
                     &json!({
                         "ok": false,
                         "blocked": true,
+                        "hardDeny": true,
+                        "exitCode": 126,
                         "output": msg,
                         "lines": [format!("$ {}", cmd_str), msg],
                     }),
@@ -433,7 +687,7 @@ fn handle_http_connection(
                 rule_id,
                 operation,
                 reason,
-            } => {
+            } if !req.approved_override => {
                 let msg = format!(
                     "[GUARD {}] '{}' requires explicit confirmation: {}",
                     rule_id, operation, reason
@@ -444,42 +698,117 @@ fn handle_http_connection(
                     &json!({
                         "ok": false,
                         "blocked": true,
+                        "requiresApproval": true,
+                        "exitCode": 126,
                         "output": msg,
                         "lines": [format!("$ {}", cmd_str), msg],
                     }),
                 );
             }
-            DeepCommandVerdict::Pass => {}
+            _ => {}
         }
 
-        let output = execute_workspace_shell_command(&state.tokio_handle, &root, cmd_str);
+        match evaluate_command_policy(cmd_str) {
+            PolicyVerdict::Deny { reason } => {
+                let msg = format!("[BLOCKED POLICY] {}", reason);
+                return write_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "ok": false,
+                        "blocked": true,
+                        "hardDeny": true,
+                        "exitCode": 126,
+                        "output": msg,
+                        "lines": [format!("$ {}", cmd_str), msg],
+                    }),
+                );
+            }
+            PolicyVerdict::RequireApproval { operation, reason } if !req.approved_override => {
+                let msg = format!(
+                    "[GUARD] '{}' requires explicit confirmation: {}",
+                    operation, reason
+                );
+                return write_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "ok": false,
+                        "blocked": true,
+                        "requiresApproval": true,
+                        "exitCode": 126,
+                        "output": msg,
+                        "lines": [format!("$ {}", cmd_str), msg],
+                    }),
+                );
+            }
+            _ => {}
+        }
+
+        let exec_cwd = resolve_effective_shell_cwd(&state, &root);
+        let res = execute_workspace_shell_result(
+            &state.tokio_handle,
+            &exec_cwd,
+            cmd_str,
+            req.approved_override,
+        );
+        if res.ok {
+            if let Ok(mut cache) = state.cached_repo.lock() {
+                *cache = None;
+            }
+        }
+        let output = format_command_result_output(cmd_str, &res);
         let mut lines = vec![format!("$ {}", cmd_str)];
         lines.extend(output.lines().map(|l| l.to_string()));
         return write_json(
             &mut stream,
             200,
-            &json!({ "ok": true, "output": output, "lines": lines }),
+            &json!({
+                "ok": res.ok,
+                "exitCode": res.exit_code,
+                "cwd": clean_display_path(&exec_cwd),
+                "output": output,
+                "lines": lines
+            }),
         );
     }
 
     if url_path == "/api/file-read" && method == "GET" {
-        let query_path = raw_path
+        let raw_query = raw_path
             .split("path=")
             .nth(1)
             .unwrap_or("")
             .split('&')
             .next()
-            .unwrap_or("")
-            .replace("%2F", "/")
-            .replace("%2f", "/");
+            .unwrap_or("");
+        let query_path = decode_url_component(raw_query);
+        if is_protected_workspace_path(&query_path) {
+            return write_json(
+                &mut stream,
+                403,
+                &json!({
+                    "ok": false,
+                    "error": format!("Security policy forbids reading protected secret or config file '{}'.", query_path)
+                }),
+            );
+        }
         let root = active_workspace_or_cwd(&state);
         match resolve_confined_path(&root, &query_path) {
             Ok(abs) => match std::fs::read_to_string(&abs) {
                 Ok(content) => {
+                    let hash = compute_file_hash_hex(&content);
+                    let lines = content.lines().count();
                     return write_json(
                         &mut stream,
                         200,
-                        &json!({ "ok": true, "path": query_path, "content": content }),
+                        &json!({
+                            "ok": true,
+                            "path": query_path,
+                            "hash": hash,
+                            "sha256": hash,
+                            "lines": lines,
+                            "content": content
+                        }),
                     );
                 }
                 Err(e) => {
@@ -519,7 +848,7 @@ fn handle_http_connection(
         );
     }
 
-    if url_path == "/api/checkpoints" && method == "POST" {
+    if (url_path == "/api/checkpoints" || url_path == "/api/checkpoint-save") && method == "POST" {
         let root = active_workspace_or_cwd(&state);
         let label = serde_json::from_str::<Value>(&body_str)
             .ok()
@@ -582,18 +911,57 @@ fn handle_http_connection(
         return write_json(&mut stream, 404, &json!({ "ok": false, "error": "Checkpoint not found." }));
     }
 
-    if url_path == "/api/file-save" && method == "POST" {
+    if (url_path == "/api/file-save" || url_path == "/api/file-write") && method == "POST" {
         if let Ok(req) = serde_json::from_str::<FileSaveRequest>(&body_str) {
+            if is_protected_workspace_path(&req.path) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    &json!({
+                        "ok": false,
+                        "error": format!("Security policy forbids modifying protected secret, Git hook, vault, or agent config file '{}'.", req.path)
+                    }),
+                );
+            }
             let root = active_workspace_or_cwd(&state);
+            if let Some(ref exp_hash) = req.expected_hash {
+                if !exp_hash.trim().is_empty() {
+                    if let Ok(abs) = resolve_confined_path(&root, &req.path) {
+                        if let Ok(existing) = std::fs::read_to_string(&abs) {
+                            let current_hash = compute_file_hash_hex(&existing);
+                            if current_hash != exp_hash.trim() {
+                                return write_json(
+                                    &mut stream,
+                                    409,
+                                    &json!({
+                                        "ok": false,
+                                        "conflict": true,
+                                        "currentHash": current_hash,
+                                        "currentSha256": current_hash,
+                                        "currentContent": existing,
+                                        "error": "Disk conflict detected: file was modified externally."
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             match write_confined_file(&root, &req.path, &req.content) {
                 Ok(_) => {
                     if let Ok(mut cache) = state.cached_repo.lock() {
                         *cache = None;
                     }
+                    let new_hash = compute_file_hash_hex(&req.content);
                     return write_json(
                         &mut stream,
                         200,
-                        &json!({ "ok": true, "message": format!("Saved {} atomically.", req.path) }),
+                        &json!({
+                            "ok": true,
+                            "hash": new_hash,
+                            "sha256": new_hash,
+                            "message": format!("Saved {} atomically.", req.path)
+                        }),
                     );
                 }
                 Err(e) => {
@@ -701,6 +1069,16 @@ fn handle_http_connection(
             .ok()
             .and_then(|v| v.get("path").and_then(|s| s.as_str()).map(|s| s.to_string()))
             .unwrap_or_default();
+        if is_protected_workspace_path(&target_path) {
+            return write_json(
+                &mut stream,
+                403,
+                &json!({
+                    "ok": false,
+                    "error": format!("Security policy forbids deleting protected secret or config file '{}'.", target_path)
+                }),
+            );
+        }
         let root = active_workspace_or_cwd(&state);
         match resolve_confined_path(&root, &target_path) {
             Ok(abs) => match std::fs::remove_file(&abs) {
@@ -726,8 +1104,26 @@ fn handle_http_connection(
 
     if url_path == "/api/file-rename" && method == "POST" {
         let parsed = serde_json::from_str::<Value>(&body_str).unwrap_or_else(|_| json!({}));
-        let from = parsed.get("from").and_then(|s| s.as_str()).unwrap_or("");
-        let to = parsed.get("to").and_then(|s| s.as_str()).unwrap_or("");
+        let from = parsed
+            .get("from")
+            .or_else(|| parsed.get("oldPath"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        let to = parsed
+            .get("to")
+            .or_else(|| parsed.get("newPath"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        if is_protected_workspace_path(from) || is_protected_workspace_path(to) {
+            return write_json(
+                &mut stream,
+                403,
+                &json!({
+                    "ok": false,
+                    "error": "Security policy forbids renaming protected secret or config files."
+                }),
+            );
+        }
         let root = active_workspace_or_cwd(&state);
         match (resolve_confined_path(&root, from), resolve_confined_path(&root, to)) {
             (Ok(src), Ok(dst)) => {
@@ -800,58 +1196,299 @@ fn handle_http_connection(
     if url_path == "/api/shell-stream" && method == "POST" {
         let req: ShellExecRequest = serde_json::from_str(&body_str).unwrap_or(ShellExecRequest {
             command: String::new(),
+            approved_override: false,
         });
         let cmd_str = req.command.trim();
         let root = active_workspace_or_cwd(&state);
-        let output = execute_workspace_shell_command(&state.tokio_handle, &root, cmd_str);
         let shell_id = format!("sh-{}", now_epoch_ms());
-        let sse_body = format!(
-            "event: start\ndata: {}\n\nevent: output\ndata: {}\n\nevent: done\ndata: {}\n\n",
-            json!({ "shellId": shell_id, "command": cmd_str }),
-            json!({ "shellId": shell_id, "stream": "stdout", "text": format!("{}\n", output) }),
-            json!({ "shellId": shell_id, "ok": true, "exitCode": 0, "output": output }),
+
+        if !is_workspace_trusted(&root) {
+            let msg = "Workspace is in Safe Mode (untrusted). Trust this workspace first.";
+            let sse_body = format!(
+                "event: start\ndata: {}\n\nevent: output\ndata: {}\n\nevent: done\ndata: {}\n\n",
+                json!({ "type": "start", "shellId": shell_id, "command": cmd_str }),
+                json!({ "type": "output", "shellId": shell_id, "stream": "stderr", "text": format!("{}\n", msg) }),
+                json!({ "type": "done", "shellId": shell_id, "ok": false, "blocked": true, "exitCode": 126, "error": msg, "output": msg }),
+            );
+            return write_response(
+                &mut stream,
+                200,
+                "text/event-stream; charset=utf-8",
+                sse_body.as_bytes(),
+            );
+        }
+
+        let mut effective_cmd = cmd_str.to_string();
+        if let Some(cd_step) = process_leading_cd_command(&state, &root, cmd_str) {
+            match cd_step {
+                LeadingCdOutcome::Done {
+                    ok,
+                    exit_code,
+                    cwd_display,
+                    lines,
+                } => {
+                    let msg = lines.last().cloned().unwrap_or_default();
+                    let sse_body = format!(
+                        "event: start\ndata: {}\n\nevent: output\ndata: {}\n\nevent: done\ndata: {}\n\n",
+                        json!({ "type": "start", "shellId": shell_id, "command": cmd_str, "cwd": cwd_display }),
+                        json!({ "type": "output", "shellId": shell_id, "stream": if ok { "stdout" } else { "stderr" }, "text": format!("{}\n", msg) }),
+                        json!({ "type": "done", "shellId": shell_id, "ok": ok, "exitCode": exit_code, "cwd": cwd_display, "output": msg }),
+                    );
+                    return write_response(
+                        &mut stream,
+                        200,
+                        "text/event-stream; charset=utf-8",
+                        sse_body.as_bytes(),
+                    );
+                }
+                LeadingCdOutcome::Continue { next_cmd, .. } => {
+                    effective_cmd = next_cmd;
+                }
+            }
+        }
+        let cmd_str = effective_cmd.as_str();
+
+        match inspect_command_deep(cmd_str) {
+            DeepCommandVerdict::HardDeny { rule_id, reason } => {
+                let msg = format!("[BLOCKED {}] {}", rule_id, reason);
+                let sse_body = format!(
+                    "event: start\ndata: {}\n\nevent: output\ndata: {}\n\nevent: done\ndata: {}\n\n",
+                    json!({ "type": "start", "shellId": shell_id, "command": cmd_str }),
+                    json!({ "type": "output", "shellId": shell_id, "stream": "stderr", "text": format!("{}\n", msg) }),
+                    json!({ "type": "done", "shellId": shell_id, "ok": false, "blocked": true, "hardDeny": true, "exitCode": 126, "output": msg }),
+                );
+                return write_response(
+                    &mut stream,
+                    200,
+                    "text/event-stream; charset=utf-8",
+                    sse_body.as_bytes(),
+                );
+            }
+            DeepCommandVerdict::RequireApproval {
+                rule_id,
+                operation,
+                reason,
+            } if !req.approved_override => {
+                let msg = format!(
+                    "[GUARD {}] '{}' requires explicit confirmation: {}",
+                    rule_id, operation, reason
+                );
+                let sse_body = format!(
+                    "event: start\ndata: {}\n\nevent: output\ndata: {}\n\nevent: done\ndata: {}\n\n",
+                    json!({ "type": "start", "shellId": shell_id, "command": cmd_str }),
+                    json!({ "type": "output", "shellId": shell_id, "stream": "stderr", "text": format!("{}\n", msg) }),
+                    json!({ "type": "done", "shellId": shell_id, "ok": false, "blocked": true, "requiresApproval": true, "exitCode": 126, "output": msg }),
+                );
+                return write_response(
+                    &mut stream,
+                    200,
+                    "text/event-stream; charset=utf-8",
+                    sse_body.as_bytes(),
+                );
+            }
+            _ => {}
+        }
+
+        match evaluate_command_policy(cmd_str) {
+            PolicyVerdict::Deny { reason } => {
+                let msg = format!("[BLOCKED POLICY] {}", reason);
+                let sse_body = format!(
+                    "event: start\ndata: {}\n\nevent: output\ndata: {}\n\nevent: done\ndata: {}\n\n",
+                    json!({ "type": "start", "shellId": shell_id, "command": cmd_str }),
+                    json!({ "type": "output", "shellId": shell_id, "stream": "stderr", "text": format!("{}\n", msg) }),
+                    json!({ "type": "done", "shellId": shell_id, "ok": false, "blocked": true, "hardDeny": true, "exitCode": 126, "output": msg }),
+                );
+                return write_response(
+                    &mut stream,
+                    200,
+                    "text/event-stream; charset=utf-8",
+                    sse_body.as_bytes(),
+                );
+            }
+            PolicyVerdict::RequireApproval { operation, reason } if !req.approved_override => {
+                let msg = format!(
+                    "[GUARD] '{}' requires explicit confirmation: {}",
+                    operation, reason
+                );
+                let sse_body = format!(
+                    "event: start\ndata: {}\n\nevent: output\ndata: {}\n\nevent: done\ndata: {}\n\n",
+                    json!({ "type": "start", "shellId": shell_id, "command": cmd_str }),
+                    json!({ "type": "output", "shellId": shell_id, "stream": "stderr", "text": format!("{}\n", msg) }),
+                    json!({ "type": "done", "shellId": shell_id, "ok": false, "blocked": true, "requiresApproval": true, "exitCode": 126, "output": msg }),
+                );
+                return write_response(
+                    &mut stream,
+                    200,
+                    "text/event-stream; charset=utf-8",
+                    sse_body.as_bytes(),
+                );
+            }
+            _ => {}
+        }
+
+        let exec_cwd = resolve_effective_shell_cwd(&state, &root);
+        let cwd_display = clean_display_path(&exec_cwd);
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<TerminalStreamEvent>();
+        let proc_handle = spawn_streaming_workspace_command(
+            &state.tokio_handle,
+            exec_cwd,
+            cmd_str.to_string(),
+            ShellBackend::PowerShell,
+            ev_tx,
         );
-        return write_response(
+        if let Ok(mut guard) = state.active_shells.lock() {
+            guard.insert(shell_id.clone(), proc_handle);
+        }
+
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        stream.write_all(header.as_bytes())?;
+        write_sse_event(
             &mut stream,
-            200,
-            "text/event-stream; charset=utf-8",
-            sse_body.as_bytes(),
-        );
+            "start",
+            &json!({ "type": "start", "shellId": shell_id, "command": cmd_str, "cwd": cwd_display }),
+        )?;
+
+        let mut collected = Vec::new();
+        let mut final_code = 0i32;
+        while let Some(ev) = state.tokio_handle.block_on(ev_rx.recv()) {
+            match ev {
+                TerminalStreamEvent::Line { is_stderr, text } => {
+                    if collected.len() < 300 {
+                        collected.push(text.clone());
+                    }
+                    let _ = write_sse_event(
+                        &mut stream,
+                        "output",
+                        &json!({
+                            "type": "output",
+                            "shellId": shell_id,
+                            "stream": if is_stderr { "stderr" } else { "stdout" },
+                            "text": format!("{}\n", text),
+                        }),
+                    );
+                }
+                TerminalStreamEvent::Exit { exit_code, killed } => {
+                    final_code = exit_code;
+                    let combined = collected.join("\n");
+                    let _ = write_sse_event(
+                        &mut stream,
+                        "done",
+                        &json!({
+                            "type": "done",
+                            "shellId": shell_id,
+                            "ok": exit_code == 0 && !killed,
+                            "killed": killed,
+                            "exitCode": exit_code,
+                            "cwd": cwd_display,
+                            "output": combined,
+                        }),
+                    );
+                    break;
+                }
+            }
+        }
+        if let Ok(mut guard) = state.active_shells.lock() {
+            guard.remove(&shell_id);
+        }
+        if final_code == 0 {
+            if let Ok(mut cache) = state.cached_repo.lock() {
+                *cache = None;
+            }
+        }
+        stream.flush()?;
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        return Ok(());
     }
 
     if url_path == "/api/shell-kill" && method == "POST" {
+        let target_id = serde_json::from_str::<Value>(&body_str)
+            .ok()
+            .and_then(|v| v.get("shellId").and_then(|s| s.as_str()).map(|s| s.to_string()));
+        let mut killed_ids = Vec::new();
+        if let Ok(mut guard) = state.active_shells.lock() {
+            if let Some(id) = target_id.filter(|s| !s.trim().is_empty()) {
+                if let Some(mut handle) = guard.remove(&id) {
+                    handle.stop();
+                    killed_ids.push(id);
+                }
+            } else {
+                for (id, mut handle) in guard.drain() {
+                    handle.stop();
+                    killed_ids.push(id);
+                }
+            }
+        }
         return write_json(
             &mut stream,
             200,
-            &json!({ "ok": true, "killed": [], "message": "Terminated active shell process group." }),
+            &json!({
+                "ok": true,
+                "killed": killed_ids,
+                "message": if killed_ids.is_empty() {
+                    "No running shell process matched."
+                } else {
+                    "Terminated active shell process group."
+                }
+            }),
         );
     }
 
     if url_path == "/api/agent-stream" && method == "POST" {
         if let Ok(req) = serde_json::from_str::<AgentChatRequest>(&body_str) {
-            let reply = run_live_or_local_agent_turn(&state, &req);
-            let run_id = format!("run-{}", now_epoch_ms());
-            let mut sse = format!("event: start\ndata: {}\n\n", json!({ "runId": run_id }));
-            if let Some(traces) = reply.get("traces").and_then(|v| v.as_array()) {
-                for tr in traces {
-                    sse.push_str(&format!("event: trace\ndata: {}\n\n", tr));
-                }
-            }
-            if let Some(prose) = reply.get("prose").and_then(|v| v.as_str()) {
-                sse.push_str(&format!("event: token\ndata: {}\n\n", json!({ "delta": prose })));
-            }
-            sse.push_str(&format!("event: done\ndata: {}\n\n", reply));
-            return write_response(
-                &mut stream,
-                200,
-                "text/event-stream; charset=utf-8",
-                sse.as_bytes(),
-            );
+            return stream_agent_sse_turn(&mut stream, &state, &req);
         }
     }
 
-    if (url_path == "/api/agent-approve" || url_path == "/api/agent-cancel") && method == "POST" {
-        return write_json(&mut stream, 200, &json!({ "ok": true }));
+    if url_path == "/api/agent-approve" && method == "POST" {
+        let parsed = serde_json::from_str::<Value>(&body_str).unwrap_or_else(|_| json!({}));
+        let run_id = parsed.get("runId").and_then(|v| v.as_str()).unwrap_or("");
+        let approval_id = parsed.get("approvalId").and_then(|v| v.as_str()).unwrap_or("");
+        let decision_str = parsed
+            .get("decision")
+            .and_then(|v| v.as_str())
+            .unwrap_or("allow_once")
+            .to_lowercase();
+        let decision = match decision_str.as_str() {
+            "allow_always" | "always" => ApprovalDecision::AllowAlways,
+            "deny" | "reject" => ApprovalDecision::Deny,
+            _ => ApprovalDecision::AllowOnce,
+        };
+        let mut resolved = false;
+        if let Ok(mut guard) = state.active_runs.lock() {
+            if let Some(run) = guard.get_mut(run_id) {
+                if let Some(tx) = run.pending_approvals.remove(approval_id) {
+                    let _ = tx.send(decision);
+                    resolved = true;
+                }
+            }
+        }
+        return write_json(&mut stream, 200, &json!({ "ok": resolved, "resolved": resolved }));
+    }
+
+    if url_path == "/api/agent-cancel" && method == "POST" {
+        let parsed = serde_json::from_str::<Value>(&body_str).unwrap_or_else(|_| json!({}));
+        let run_id = parsed.get("runId").and_then(|v| v.as_str()).unwrap_or("");
+        let mut cancelled = 0usize;
+        if let Ok(mut guard) = state.active_runs.lock() {
+            if !run_id.is_empty() {
+                if let Some(run) = guard.get_mut(run_id) {
+                    run.cancel.store(true, Ordering::Relaxed);
+                    for (_, tx) in run.pending_approvals.drain() {
+                        let _ = tx.send(ApprovalDecision::Deny);
+                    }
+                    cancelled = 1;
+                }
+            } else {
+                for (_, run) in guard.iter_mut() {
+                    run.cancel.store(true, Ordering::Relaxed);
+                    for (_, tx) in run.pending_approvals.drain() {
+                        let _ = tx.send(ApprovalDecision::Deny);
+                    }
+                    cancelled += 1;
+                }
+            }
+        }
+        return write_json(&mut stream, 200, &json!({ "ok": true, "cancelled": cancelled }));
     }
 
     if url_path == "/api/sessions" {
@@ -907,10 +1544,80 @@ fn handle_http_connection(
                 &json!({ "ok": false, "blocked": true, "error": "Workspace is in Safe Mode (untrusted)." }),
             );
         }
-        return write_json(&mut stream, 200, &json!({ "ok": true }));
+        let target_id = serde_json::from_str::<Value>(&body_str)
+            .ok()
+            .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(|s| s.to_string()))
+            .unwrap_or_default();
+        let mut workflows = read_castforge_json(&root, "workflows.json", json!([]))
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let idx = workflows
+            .iter()
+            .position(|w| w.get("id").and_then(|s| s.as_str()) == Some(target_id.as_str()))
+            .or_else(|| if workflows.is_empty() { None } else { Some(0) });
+
+        if let Some(i) = idx {
+            let cmd = workflows[i]
+                .get("command")
+                .and_then(|s| s.as_str())
+                .unwrap_or("echo workflow_ok")
+                .to_string();
+            if let DeepCommandVerdict::HardDeny { rule_id, reason } = inspect_command_deep(&cmd) {
+                return write_json(
+                    &mut stream,
+                    403,
+                    &json!({ "ok": false, "blocked": true, "error": format!("[BLOCKED {}] {}", rule_id, reason) }),
+                );
+            }
+            let res = state.tokio_handle.block_on(execute_workspace_command_async(
+                &root,
+                &cmd,
+                ShellBackend::PowerShell,
+                false,
+                30,
+                None,
+            ));
+            let output = res
+                .stdout
+                .iter()
+                .chain(res.stderr.iter())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let status_str = if res.exit_code == 0 { "Passed" } else { "Failed" };
+            let node_state = if res.exit_code == 0 { "passed" } else { "failed" };
+            if let Some(obj) = workflows[i].as_object_mut() {
+                obj.insert("status".to_string(), json!(status_str));
+                obj.insert("lastRun".to_string(), json!("Just now"));
+                obj.insert("lastOutput".to_string(), json!(output));
+                obj.insert("lastRunLog".to_string(), json!(output));
+                if let Some(nodes) = obj.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+                    for n in nodes.iter_mut() {
+                        if let Some(n_obj) = n.as_object_mut() {
+                            n_obj.insert("state".to_string(), json!(node_state));
+                        }
+                    }
+                }
+            }
+            let wf_val = workflows[i].clone();
+            write_castforge_json(&root, "workflows.json", &json!(workflows).to_string());
+            return write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "ok": res.exit_code == 0,
+                    "exitCode": res.exit_code,
+                    "output": output,
+                    "workflow": wf_val,
+                    "workflows": workflows
+                }),
+            );
+        }
+        return write_json(&mut stream, 200, &json!({ "ok": true, "workflows": workflows }));
     }
 
-    if url_path == "/api/mcp" {
+    if url_path == "/api/mcp" || url_path == "/api/mcp-status" {
         let root = active_workspace_or_cwd(&state);
         if method == "POST" {
             if let Ok(v) = serde_json::from_str::<Value>(&body_str) {
@@ -932,7 +1639,137 @@ fn handle_http_connection(
                 &json!({ "ok": false, "blocked": true, "error": "Workspace is in Safe Mode (untrusted)." }),
             );
         }
-        let servers = read_castforge_json(&root, "mcp.json", json!([]));
+        let parsed = serde_json::from_str::<Value>(&body_str).unwrap_or_else(|_| json!({}));
+        let target_id = parsed
+            .get("id")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let tool_name = parsed
+            .get("tool")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let tool_args = parsed.get("args").cloned().unwrap_or_else(|| json!({}));
+
+        let mut servers = read_castforge_json(&root, "mcp.json", json!([]))
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let idx = servers
+            .iter()
+            .position(|s| {
+                s.get("id").and_then(|v| v.as_str()) == Some(target_id.as_str())
+                    || s.get("name").and_then(|v| v.as_str()) == Some(target_id.as_str())
+            })
+            .or_else(|| if servers.is_empty() { None } else { Some(0) });
+
+        if let Some(i) = idx {
+            let cmd_line = servers[i]
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let srv_label = servers[i]
+                .get("name")
+                .or_else(|| servers[i].get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("mcp-server")
+                .to_string();
+            let parts: Vec<String> = cmd_line
+                .split_whitespace()
+                .map(|s| s.trim_matches(|c| c == '"' || c == '\'').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some((prog, rest)) = parts.split_first() {
+                let cfg = McpServerConfig {
+                    command: prog.clone(),
+                    args: rest.to_vec(),
+                    env: HashMap::new(),
+                    enabled: true,
+                };
+                if url_path == "/api/mcp/probe" {
+                    let probe_res = state.tokio_handle.block_on(async {
+                        let mut client = McpStdioClient::connect(&srv_label, &cfg, &root).await?;
+                        let tools = client.list_tools().await?;
+                        client.shutdown().await;
+                        Ok::<_, anyhow::Error>(tools)
+                    });
+                    match probe_res {
+                        Ok(tools) => {
+                            let tool_vals: Vec<Value> = tools
+                                .iter()
+                                .map(|t| {
+                                    json!({
+                                        "name": t.name,
+                                        "description": t.description,
+                                        "inputSchema": t.input_schema
+                                    })
+                                })
+                                .collect();
+                            if let Some(obj) = servers[i].as_object_mut() {
+                                obj.insert("status".to_string(), json!("Ready"));
+                                obj.insert("tools".to_string(), json!(tool_vals));
+                            }
+                            let srv_val = servers[i].clone();
+                            write_castforge_json(&root, "mcp.json", &json!(servers).to_string());
+                            return write_json(
+                                &mut stream,
+                                200,
+                                &json!({
+                                    "ok": true,
+                                    "status": "Ready",
+                                    "tools": tool_vals,
+                                    "server": srv_val,
+                                    "servers": servers
+                                }),
+                            );
+                        }
+                        Err(e) => {
+                            if let Some(obj) = servers[i].as_object_mut() {
+                                obj.insert("status".to_string(), json!("Error"));
+                                obj.insert("lastError".to_string(), json!(e.to_string()));
+                            }
+                            write_castforge_json(&root, "mcp.json", &json!(servers).to_string());
+                            return write_json(
+                                &mut stream,
+                                200,
+                                &json!({
+                                    "ok": false,
+                                    "status": "Error",
+                                    "error": e.to_string(),
+                                    "servers": servers
+                                }),
+                            );
+                        }
+                    }
+                } else {
+                    let call_res = state.tokio_handle.block_on(async {
+                        let mut client = McpStdioClient::connect(&srv_label, &cfg, &root).await?;
+                        let out = client.call_tool(&tool_name, tool_args).await?;
+                        client.shutdown().await;
+                        Ok::<_, anyhow::Error>(out)
+                    });
+                    match call_res {
+                        Ok(out) => {
+                            return write_json(
+                                &mut stream,
+                                200,
+                                &json!({ "ok": true, "tool": tool_name, "output": out, "result": out }),
+                            );
+                        }
+                        Err(e) => {
+                            return write_json(
+                                &mut stream,
+                                400,
+                                &json!({ "ok": false, "tool": tool_name, "error": e.to_string() }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         return write_json(&mut stream, 200, &json!({ "ok": true, "status": "Ready", "tools": [], "servers": servers }));
     }
 
@@ -947,7 +1784,23 @@ fn handle_http_connection(
         } else {
             let _ = revoke_workspace_trust(&root);
         }
-        return write_json(&mut stream, 200, &json!({ "ok": true, "trusted": desired_trust }));
+        return write_json(
+            &mut stream,
+            200,
+            &json!({
+                "ok": true,
+                "trusted": desired_trust,
+                "trust": { "trusted": desired_trust }
+            }),
+        );
+    }
+
+    // ---------------------------------------------------------
+    // Confined Live Workspace Website Preview Server (`/preview/...`)
+    // ---------------------------------------------------------
+    if url_path == "/preview" || url_path.starts_with("/preview/") {
+        let root = active_workspace_or_cwd(&state);
+        return serve_confined_workspace_preview(&mut stream, &root, url_path);
     }
 
     // ---------------------------------------------------------
@@ -1138,21 +1991,32 @@ fn get_or_build_cached_repo(
         .ok()
         .and_then(|g| g.as_ref().filter(|s| s.root == root).map(|s| Arc::clone(&s.index)));
 
-    let files_raw = load_workspace_from_disk(root).unwrap_or_default();
+    let mut files_raw = load_workspace_from_disk(root).unwrap_or_default();
+    // Prioritize shallow/website/manifest files so new index.html/styles.css/app.js never drop out on large repos
+    files_raw.sort_by_key(|f| {
+        let norm = f.relative_path.replace('\\', "/");
+        let depth = norm.matches('/').count();
+        let is_web = norm.ends_with(".html") || norm.ends_with(".css") || norm.ends_with(".js");
+        (!is_web, depth, norm)
+    });
+
     let files_dto: Vec<DesktopFileDto> = files_raw
         .into_iter()
-        .take(300)
+        .take(400)
         .map(|f| {
             let size = f.content.len();
             let lines = f.content.lines().count();
-            let lazy = size > 48 * 1024;
+            let lazy = size > 16 * 1024;
+            let hash = compute_file_hash_hex(&f.content);
             DesktopFileDto {
                 path: f.relative_path.replace('\\', "/"),
                 size,
                 lines,
                 lazy,
+                sha256: hash.clone(),
+                hash,
                 content: if lazy { String::new() } else { f.content },
-                original_content: if lazy { String::new() } else { f.original_content },
+                original_content: String::new(),
                 hunks: Vec::new(),
             }
         })
@@ -1179,6 +2043,7 @@ fn build_desktop_state_json(state: &EmbeddedDesktopState, picked: bool) -> Value
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "workspace".to_string());
     let branch = current_branch(&root);
+    let is_git_repo = root.join(".git").exists();
     let trusted = is_workspace_trusted(&root);
     let (index, files_dto) = get_or_build_cached_repo(state, &root, picked);
     let worktrees = build_worktrees_dto(&root);
@@ -1194,21 +2059,72 @@ fn build_desktop_state_json(state: &EmbeddedDesktopState, picked: bool) -> Value
         })
         .collect();
 
+    let mut routes_dto = Vec::new();
+    let mut models_dto = Vec::new();
+    for r in default_model_routes() {
+        let ready = if r.provider == ProviderId::OllamaUrl {
+            true
+        } else {
+            resolve_secret_for_http(r.provider)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        };
+        routes_dto.push(json!({
+            "id": r.id,
+            "displayName": r.display_name,
+            "modelSlug": r.model_slug,
+            "provider": r.provider.display_name(),
+            "ready": ready,
+        }));
+        models_dto.push(json!({
+            "id": r.model_slug,
+            "routeId": r.id,
+            "label": r.display_name,
+            "displayName": r.display_name,
+            "modelSlug": r.model_slug,
+            "provider": r.provider.display_name(),
+            "ready": ready,
+            "ctx": if r.model_slug.contains("gemini") { "1M" } else if r.model_slug.contains("claude") { "200k" } else { "128k" },
+        }));
+    }
+
+    let workflows = read_castforge_json(&root, "workflows.json", json!([]));
+    let mcp_servers = read_castforge_json(&root, "mcp.json", json!([]));
+    let tasks = read_castforge_json(&root, "tasks.json", json!([]));
+    let telemetry = read_castforge_json(
+        &root,
+        "telemetry.json",
+        json!({ "totalRuns": 0, "completedRuns": 0, "failedRuns": 0, "totalInputTokens": 0, "totalOutputTokens": 0, "totalCostUsd": 0.0, "toolCalls": 0 }),
+    );
+    let settings = read_castforge_json(&root, "settings.json", json!({ "missionBudgetUsd": 2.5 }));
+    let sessions = read_castforge_json(&root, "sessions.json", json!({ "activeThreadId": "new-chat", "threads": {} }));
+    let cwd = resolve_effective_shell_cwd(state, &root);
+
     let file_count = files_dto.len();
     json!({
         "ok": true,
         "picked": picked,
         "native_desktop": true,
+        "is_git_repo": is_git_repo,
         "workspace_root": clean_display_path(&root),
         "workspace_name": ws_name,
+        "cwd": clean_display_path(&cwd),
         "branch": branch,
         "trusted": trusted,
         "file_count": file_count,
         "indexed_file_count": index.files.len(),
         "index_duration_ms": index.index_duration_ms,
         "files": files_dto,
+        "routes": routes_dto,
+        "models": models_dto,
         "worktrees": worktrees,
         "checkpoints": checkpoints,
+        "workflows": workflows,
+        "mcpServers": mcp_servers,
+        "tasks": tasks,
+        "telemetry": telemetry,
+        "settings": settings,
+        "sessions": sessions,
     })
 }
 
@@ -1223,15 +2139,295 @@ fn map_provider_id(raw: &str) -> ProviderId {
     }
 }
 
-fn execute_workspace_shell_command(handle: &Handle, root: &Path, command_str: &str) -> String {
-    let res = handle.block_on(execute_workspace_command_async(
-        root,
+fn resolve_effective_shell_cwd(state: &EmbeddedDesktopState, root: &Path) -> PathBuf {
+    if let Ok(guard) = state.shell_cwd.lock() {
+        if let Some(ref p) = *guard {
+            if p.starts_with(root) && p.is_dir() {
+                return p.clone();
+            }
+        }
+    }
+    root.to_path_buf()
+}
+
+enum LeadingCdOutcome {
+    Done {
+        ok: bool,
+        exit_code: i32,
+        cwd_display: String,
+        lines: Vec<String>,
+    },
+    Continue {
+        next_cmd: String,
+    },
+}
+
+fn apply_confined_cd_target(
+    state: &EmbeddedDesktopState,
+    root: &Path,
+    target_arg: &str,
+) -> Result<String, String> {
+    let current = resolve_effective_shell_cwd(state, root);
+    let clean_target = target_arg.trim().trim_matches(|c| c == '"' || c == '\'');
+    let next_candidate = if clean_target.is_empty() || clean_target == "~" || clean_target == "/" {
+        Ok(root.to_path_buf())
+    } else {
+        let joined = current.join(clean_target);
+        match joined.canonicalize() {
+            Ok(canon) => {
+                let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                if canon.starts_with(&root_canon) && canon.is_dir() {
+                    Ok(canon)
+                } else if !canon.is_dir() {
+                    Err(format!("cd: not a directory: {}", clean_target))
+                } else {
+                    Err("cd: cannot navigate outside workspace root.".to_string())
+                }
+            }
+            Err(_) => Err(format!("cd: no such directory: {}", clean_target)),
+        }
+    };
+    match next_candidate {
+        Ok(next_dir) => {
+            if let Ok(mut guard) = state.shell_cwd.lock() {
+                *guard = Some(next_dir.clone());
+            }
+            Ok(clean_display_path(&next_dir))
+        }
+        Err(msg) => Err(msg),
+    }
+}
+
+fn process_leading_cd_command(
+    state: &EmbeddedDesktopState,
+    root: &Path,
+    cmd_str: &str,
+) -> Option<LeadingCdOutcome> {
+    let trim = cmd_str.trim();
+    let lower = trim.to_ascii_lowercase();
+    let is_cd_prefix = lower.starts_with("cd ")
+        || lower == "cd"
+        || lower.starts_with("set-location ")
+        || lower == "set-location";
+    if !is_cd_prefix {
+        return None;
+    }
+
+    if let Some((head, tail)) = trim
+        .split_once("&&")
+        .or_else(|| trim.split_once(';'))
+    {
+        let head_tokens = split_shell_args(head.trim());
+        let first = head_tokens.first()?.to_ascii_lowercase();
+        if (first == "cd" || first == "set-location") && !tail.trim().is_empty() {
+            let target_arg = head_tokens.get(1).map(|s| s.as_str()).unwrap_or("~");
+            return match apply_confined_cd_target(state, root, target_arg) {
+                Ok(_) => Some(LeadingCdOutcome::Continue {
+                    next_cmd: tail.trim().to_string(),
+                }),
+                Err(msg) => {
+                    let cur = clean_display_path(&resolve_effective_shell_cwd(state, root));
+                    Some(LeadingCdOutcome::Done {
+                        ok: false,
+                        exit_code: 1,
+                        cwd_display: cur,
+                        lines: vec![format!("$ {}", trim), msg],
+                    })
+                }
+            };
+        }
+    }
+
+    if trim.contains("&&") || trim.contains("||") || trim.contains(';') || trim.contains('|') {
+        return None;
+    }
+    let tokens = split_shell_args(trim);
+    let target_arg = tokens.get(1).map(|s| s.as_str()).unwrap_or("~");
+    match apply_confined_cd_target(state, root, target_arg) {
+        Ok(disp) => Some(LeadingCdOutcome::Done {
+            ok: true,
+            exit_code: 0,
+            cwd_display: disp.clone(),
+            lines: vec![format!("$ {}", trim), format!("cwd -> {}", disp)],
+        }),
+        Err(msg) => {
+            let cur = clean_display_path(&resolve_effective_shell_cwd(state, root));
+            Some(LeadingCdOutcome::Done {
+                ok: false,
+                exit_code: 1,
+                cwd_display: cur,
+                lines: vec![format!("$ {}", trim), msg],
+            })
+        }
+    }
+}
+
+fn apply_deterministic_inline_transform(
+    src: &str,
+    instruction: &str,
+    file_path: &str,
+) -> Option<(String, String)> {
+    let trimmed = instruction.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("replace ")
+        .or_else(|| lower.strip_prefix("change "))
+    {
+        let orig_rest = &trimmed[trimmed.len() - rest.len()..];
+        let sep_pos = rest.find(" with ").map(|p| (p, 6usize)).or_else(|| rest.find(" to ").map(|p| (p, 4usize)));
+        if let Some((pos, sep_len)) = sep_pos {
+            let from_raw = orig_rest[..pos].trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+            let to_raw = orig_rest[pos + sep_len..].trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+            if !from_raw.is_empty() && src.contains(from_raw) {
+                return Some((
+                    src.replace(from_raw, to_raw),
+                    format!("Replaced \"{}\" with \"{}\".", from_raw, to_raw),
+                ));
+            }
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("append ") {
+        let addition = trimmed[trimmed.len() - rest.len()..].trim();
+        return Some((
+            format!("{}\n{}\n", src.trim_end(), addition),
+            format!("Appended snippet to {}.", file_path),
+        ));
+    }
+    if let Some(rest) = lower.strip_prefix("prepend ") {
+        let addition = trimmed[trimmed.len() - rest.len()..].trim();
+        return Some((
+            format!("{}\n{}", addition, src),
+            format!("Prepended snippet to {}.", file_path),
+        ));
+    }
+    if let Some(rest) = lower.strip_prefix("add comment ") {
+        let note = trimmed[trimmed.len() - rest.len()..].trim();
+        let line = if file_path.ends_with(".html") || file_path.ends_with(".htm") {
+            format!("<!-- {} -->", note)
+        } else if file_path.ends_with(".css") {
+            format!("/* {} */", note)
+        } else if file_path.ends_with(".py") {
+            format!("# {}", note)
+        } else {
+            format!("// {}", note)
+        };
+        return Some((format!("{}\n{}", line, src), format!("Added header comment to {}.", file_path)));
+    }
+    None
+}
+
+fn mime_for_preview_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn serve_confined_workspace_preview(
+    stream: &mut std::net::TcpStream,
+    root: &Path,
+    url_path: &str,
+) -> anyhow::Result<()> {
+    let raw_rel = url_path
+        .strip_prefix("/preview")
+        .unwrap_or("")
+        .trim_start_matches('/');
+    let decoded = decode_url_component(raw_rel);
+    let clean_rel = if decoded.is_empty() {
+        "index.html".to_string()
+    } else {
+        decoded
+    };
+
+    if clean_rel.contains("..")
+        || clean_rel == ".git"
+        || clean_rel.starts_with(".git/")
+        || is_protected_workspace_path(&clean_rel)
+    {
+        return write_response(
+            stream,
+            403,
+            "text/plain; charset=utf-8",
+            b"Forbidden: protected workspace path.",
+        );
+    }
+
+    let resolved = match resolve_confined_path(root, &clean_rel) {
+        Ok(p) => {
+            if p.is_dir() {
+                p.join("index.html")
+            } else {
+                p
+            }
+        }
+        Err(e) => {
+            return write_response(
+                stream,
+                400,
+                "text/plain; charset=utf-8",
+                e.to_string().as_bytes(),
+            );
+        }
+    };
+
+    match std::fs::read(&resolved) {
+        Ok(bytes) => write_response(stream, 200, mime_for_preview_path(&resolved), &bytes),
+        Err(_) => write_response(
+            stream,
+            404,
+            "text/html; charset=utf-8",
+            b"<html><body style=\"font-family:sans-serif;padding:24px;color:#555\"><h3>Preview File Not Found</h3><p>Create <code>index.html</code> or select an HTML artifact to preview.</p></body></html>",
+        ),
+    }
+}
+
+fn write_sse_event(
+    stream: &mut std::net::TcpStream,
+    event_name: &str,
+    payload: &Value,
+) -> anyhow::Result<()> {
+    let frame = format!("event: {}\ndata: {}\n\n", event_name, payload);
+    stream.write_all(frame.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn execute_workspace_shell_result(
+    handle: &Handle,
+    cwd: &Path,
+    command_str: &str,
+    approved_override: bool,
+) -> CommandExecResult {
+    handle.block_on(execute_workspace_command_async(
+        cwd,
         command_str,
         ShellBackend::PowerShell,
-        false,
-        30,
+        approved_override,
+        45,
         None,
-    ));
+    ))
+}
+
+fn format_command_result_output(command_str: &str, res: &CommandExecResult) -> String {
     let mut combined = String::new();
     if !res.stdout.is_empty() {
         combined.push_str(&res.stdout.join("\n"));
@@ -1249,6 +2445,419 @@ fn execute_workspace_shell_command(handle: &Handle, root: &Path, command_str: &s
     }
 }
 
+fn route_has_ready_credentials(route: &crate::engine::llm_router::ModelRoute) -> bool {
+    if route.provider == ProviderId::OllamaUrl {
+        return true;
+    }
+    resolve_secret_for_http(route.provider)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn select_best_model_route(
+    state: &EmbeddedDesktopState,
+    requested_model_id: Option<&str>,
+) -> Option<crate::engine::llm_router::ModelRoute> {
+    let mut routes = default_model_routes();
+    let requested_local = requested_model_id
+        .map(|m| {
+            let low = m.to_lowercase();
+            low.contains("ollama")
+                || low.contains("local")
+                || low.contains("lmstudio")
+                || low.contains("qwen2.5-coder")
+        })
+        .unwrap_or(false);
+
+    let any_cloud_key = routes.iter().any(|r| {
+        r.provider != ProviderId::OllamaUrl && route_has_ready_credentials(r)
+    });
+    if requested_local || !any_cloud_key {
+        let local_routes = state.tokio_handle.block_on(discover_local_models());
+        routes.extend(local_routes);
+    }
+
+    if requested_local {
+        if let Some(r) = routes.iter().find(|r| r.provider == ProviderId::OllamaUrl) {
+            return Some(r.clone());
+        }
+    }
+
+    // 1. Exact requested route IF it actually has credentials
+    if let Some(id) = requested_model_id {
+        let low = id.to_lowercase();
+        if let Some(matched) = routes.iter().find(|r| {
+            r.model_slug.to_lowercase() == low
+                || r.id.to_lowercase() == low
+                || low.contains(&r.id.to_lowercase())
+        }) {
+            if route_has_ready_credentials(matched) {
+                return Some(matched.clone());
+            }
+        }
+    }
+
+    // 2. Otherwise automatically fall back to ANY configured cloud provider key before offline stub!
+    if let Some(configured) = routes
+        .iter()
+        .find(|r| r.provider != ProviderId::OllamaUrl && route_has_ready_credentials(r))
+    {
+        return Some(configured.clone());
+    }
+
+    // 3. Otherwise use discovered live Ollama / local route
+    routes
+        .into_iter()
+        .find(|r| r.provider == ProviderId::OllamaUrl)
+}
+
+fn build_prompt_with_attachments(req: &AgentChatRequest) -> String {
+    if req.attachments.is_empty() {
+        return req.prompt.clone();
+    }
+    let att_line = req
+        .attachments
+        .iter()
+        .map(|a| {
+            let clean = a.trim();
+            if clean.starts_with('@') {
+                clean.to_string()
+            } else {
+                format!("@{}", clean)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{}\n\nAttached references: {}", req.prompt, att_line)
+}
+
+fn record_task_and_telemetry(
+    root: &Path,
+    prompt: &str,
+    model_used: &str,
+    ok: bool,
+    edited_files: &[String],
+    usage: &TokenUsage,
+    tool_calls: usize,
+) {
+    let mut tasks = read_castforge_json(root, "tasks.json", json!([]))
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    tasks.insert(
+        0,
+        json!({
+            "id": format!("task-{}", now_epoch_ms()),
+            "prompt": prompt.chars().take(120).collect::<String>(),
+            "status": if ok { "Completed" } else { "Failed" },
+            "model": model_used,
+            "editedFiles": edited_files,
+            "costUsd": usage.estimated_cost_usd,
+        }),
+    );
+    tasks.truncate(30);
+    write_castforge_json(root, "tasks.json", &json!(tasks).to_string());
+
+    let mut tel = read_castforge_json(
+        root,
+        "telemetry.json",
+        json!({
+            "totalRuns": 0,
+            "completedRuns": 0,
+            "failedRuns": 0,
+            "totalInputTokens": 0,
+            "totalOutputTokens": 0,
+            "totalCostUsd": 0.0,
+            "toolCalls": 0
+        }),
+    );
+    if let Some(obj) = tel.as_object_mut() {
+        let bump_u64 = |obj: &mut serde_json::Map<String, Value>, key: &str, delta: u64| {
+            let cur = obj.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+            obj.insert(key.to_string(), json!(cur.saturating_add(delta)));
+        };
+        bump_u64(obj, "totalRuns", 1);
+        if ok {
+            bump_u64(obj, "completedRuns", 1);
+        } else {
+            bump_u64(obj, "failedRuns", 1);
+        }
+        bump_u64(obj, "totalInputTokens", usage.input_tokens);
+        bump_u64(obj, "totalOutputTokens", usage.output_tokens);
+        bump_u64(obj, "toolCalls", tool_calls as u64);
+        let cur_cost = obj
+            .get("totalCostUsd")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        obj.insert(
+            "totalCostUsd".to_string(),
+            json!(cur_cost + usage.estimated_cost_usd),
+        );
+    }
+    write_castforge_json(root, "telemetry.json", &tel.to_string());
+}
+
+fn stream_agent_sse_turn(
+    stream: &mut std::net::TcpStream,
+    state: &Arc<EmbeddedDesktopState>,
+    req: &AgentChatRequest,
+) -> anyhow::Result<()> {
+    let run_id = format!("run-{}", now_epoch_ms());
+    let root = active_workspace_or_cwd(state);
+    let chosen_route = select_best_model_route(state, req.model_id.as_deref());
+
+    if chosen_route.is_none() {
+        let reply = run_live_or_local_agent_turn(state, req);
+        let mut sse = format!("event: start\ndata: {}\n\n", json!({ "runId": run_id }));
+        if let Some(traces) = reply.get("traces").and_then(|v| v.as_array()) {
+            for tr in traces {
+                sse.push_str(&format!("event: trace\ndata: {}\n\n", tr));
+            }
+        }
+        if let Some(prose) = reply.get("prose").and_then(|v| v.as_str()) {
+            sse.push_str(&format!("event: token\ndata: {}\n\n", json!({ "delta": prose })));
+        }
+        sse.push_str(&format!("event: done\ndata: {}\n\n", reply));
+        return write_response(stream, 200, "text/event-stream; charset=utf-8", sse.as_bytes());
+    }
+
+    let route = chosen_route.unwrap();
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    stream.write_all(header.as_bytes())?;
+    write_sse_event(stream, "start", &json!({ "runId": run_id }))?;
+
+    let (cached_index, _) = get_or_build_cached_repo(state, &root, false);
+    let effort = req
+        .effort
+        .as_deref()
+        .and_then(ReasoningEffort::parse_loose)
+        .unwrap_or(ReasoningEffort::Medium);
+    let mode_raw = req.mode.as_deref().unwrap_or("Local").to_lowercase();
+    let plan_only = mode_raw.contains("plan");
+    let ask_mode = mode_raw.contains("ask");
+    let parallel_swarm = mode_raw.contains("swarm") || mode_raw.contains("auto");
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.active_runs.lock() {
+        guard.insert(
+            run_id.clone(),
+            ActiveAgentRun {
+                cancel: Arc::clone(&cancel_flag),
+                pending_approvals: HashMap::new(),
+            },
+        );
+    }
+
+    let mut control = AgentExecutionControl::default();
+    control.cancel = Arc::clone(&cancel_flag);
+    control.permission_mode = if plan_only {
+        PermissionMode::Plan
+    } else if ask_mode {
+        PermissionMode::Ask
+    } else {
+        PermissionMode::Auto
+    };
+    control.prior_history = req
+        .history
+        .iter()
+        .map(|h| (h.role.clone(), h.text.clone()))
+        .collect();
+    let settings = read_castforge_json(&root, "settings.json", json!({ "missionBudgetUsd": 2.5 }));
+    if let Some(cap) = settings.get("missionBudgetUsd").and_then(|v| v.as_f64()) {
+        control.mission_budget_usd = cap;
+    }
+
+    enum SseForward {
+        Trace(Value),
+        Token(String),
+        Approval(Value),
+        Finished(anyhow::Result<crate::engine::autonomous_agent::AutonomousMissionOutcome>),
+    }
+
+    let (fwd_tx, mut fwd_rx) = tokio::sync::mpsc::unbounded_channel::<SseForward>();
+    let (trace_tx, mut trace_rx) = tokio::sync::mpsc::unbounded_channel::<AgentTraceStep>();
+    let (tok_tx, mut tok_rx) = tokio::sync::mpsc::unbounded_channel::<StreamDelta>();
+    let (apr_tx, mut apr_rx) = tokio::sync::mpsc::unbounded_channel::<PendingAgentApproval>();
+    control.stream_tx = Some(tok_tx);
+    if ask_mode {
+        control.approval_tx = Some(apr_tx);
+    }
+
+    let fwd_for_trace = fwd_tx.clone();
+    state.tokio_handle.spawn(async move {
+        while let Some(step) = trace_rx.recv().await {
+            if step.status == "running" {
+                continue;
+            }
+            let _ = fwd_for_trace.send(SseForward::Trace(json!({
+                "verb": step.tool.to_uppercase(),
+                "arg": step.file_path.unwrap_or_else(|| step.summary.clone()),
+                "detail": step.summary,
+            })));
+        }
+    });
+
+    let fwd_for_tok = fwd_tx.clone();
+    state.tokio_handle.spawn(async move {
+        while let Some(delta) = tok_rx.recv().await {
+            match delta {
+                StreamDelta::Text(t) if !t.is_empty() => {
+                    let _ = fwd_for_tok.send(SseForward::Token(t));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let st_for_apr = Arc::clone(state);
+    let run_id_for_apr = run_id.clone();
+    let fwd_for_apr = fwd_tx.clone();
+    state.tokio_handle.spawn(async move {
+        while let Some(mut req_apr) = apr_rx.recv().await {
+            let aid = req_apr.id.clone();
+            if let Some(responder) = req_apr.responder.take() {
+                if let Ok(mut guard) = st_for_apr.active_runs.lock() {
+                    if let Some(run) = guard.get_mut(&run_id_for_apr) {
+                        run.pending_approvals.insert(aid.clone(), responder);
+                    }
+                }
+            }
+            let _ = fwd_for_apr.send(SseForward::Approval(json!({
+                "runId": run_id_for_apr,
+                "approvalId": aid,
+                "agent": req_apr.agent_name,
+                "tool": req_apr.tool_name,
+                "target": req_apr.target,
+                "detail": req_apr.detail,
+            })));
+        }
+    });
+
+    let prompt_full = build_prompt_with_attachments(req);
+    let root_bg = root.clone();
+    let idx_bg = Arc::clone(&cached_index);
+    let route_bg = route.clone();
+    let fwd_for_done = fwd_tx.clone();
+    state.tokio_handle.spawn(async move {
+        let res = run_autonomous_v3_mission_with_control(
+            &root_bg,
+            &idx_bg,
+            &prompt_full,
+            &route_bg,
+            effort,
+            false,
+            plan_only,
+            parallel_swarm,
+            trace_tx,
+            control,
+        )
+        .await;
+        let _ = fwd_for_done.send(SseForward::Finished(res));
+    });
+    drop(fwd_tx);
+
+    let mut captured_traces: Vec<Value> = Vec::new();
+    while let Some(msg) = state.tokio_handle.block_on(fwd_rx.recv()) {
+        match msg {
+            SseForward::Trace(tr) => {
+                captured_traces.push(tr.clone());
+                let _ = write_sse_event(stream, "trace", &tr);
+            }
+            SseForward::Token(delta) => {
+                let _ = write_sse_event(stream, "token", &json!({ "delta": delta }));
+            }
+            SseForward::Approval(ap) => {
+                let _ = write_sse_event(stream, "approval", &ap);
+            }
+            SseForward::Finished(res) => {
+                match res {
+                    Ok(outcome) => {
+                        let edited: Vec<String> =
+                            outcome.edited_files.iter().map(|e| e.path.clone()).collect();
+                        if !edited.is_empty() {
+                            if let Ok(mut cache) = state.cached_repo.lock() {
+                                *cache = None;
+                            }
+                        }
+                        if captured_traces.is_empty() {
+                            captured_traces.push(json!({
+                                "verb": "Completed",
+                                "arg": outcome.model_used,
+                                "detail": format!("Completed via {}", route.provider.display_name()),
+                            }));
+                        }
+                        record_task_and_telemetry(
+                            &root,
+                            &req.prompt,
+                            &outcome.model_used,
+                            true,
+                            &edited,
+                            &outcome.total_usage,
+                            captured_traces.len(),
+                        );
+                        let done_payload = json!({
+                            "ok": true,
+                            "live": true,
+                            "prose": outcome.architecture_summary,
+                            "model": outcome.model_used,
+                            "editedFiles": edited,
+                            "branch": current_branch(&root),
+                            "meta": format!(
+                                "{} / {} tok · ${:.4} · {} edit(s)",
+                                outcome.total_usage.input_tokens,
+                                outcome.total_usage.output_tokens,
+                                outcome.total_usage.estimated_cost_usd,
+                                outcome.edited_files.len()
+                            ),
+                            "traces": captured_traces,
+                        });
+                        let _ = write_sse_event(stream, "done", &done_payload);
+                    }
+                    Err(err) => {
+                        if captured_traces.is_empty() {
+                            let err_trace = json!({
+                                "verb": "Fallback",
+                                "arg": route.provider.display_name(),
+                                "detail": format!("Provider error ({})", err),
+                            });
+                            captured_traces.push(err_trace.clone());
+                            let _ = write_sse_event(stream, "trace", &err_trace);
+                        }
+                        let err_msg = format!("Agent stopped: {}", err);
+                        let _ = write_sse_event(stream, "token", &json!({ "delta": err_msg }));
+                        record_task_and_telemetry(
+                            &root,
+                            &req.prompt,
+                            &route.model_slug,
+                            false,
+                            &[],
+                            &TokenUsage::default(),
+                            captured_traces.len(),
+                        );
+                        let done_payload = json!({
+                            "ok": false,
+                            "live": true,
+                            "prose": err_msg,
+                            "model": route.model_slug,
+                            "meta": format!("Stopped via {}", route.provider.display_name()),
+                            "traces": captured_traces,
+                        });
+                        let _ = write_sse_event(stream, "done", &done_payload);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if let Ok(mut guard) = state.active_runs.lock() {
+        guard.remove(&run_id);
+    }
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
 fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatRequest) -> Value {
     let root = active_workspace_or_cwd(state);
     let branch = req
@@ -1256,61 +2865,11 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
         .clone()
         .filter(|b| !b.trim().is_empty())
         .unwrap_or_else(|| current_branch(&root));
-    let mut routes = default_model_routes();
-
-    let requested_local = req
-        .model_id
-        .as_deref()
-        .map(|m| {
-            let low = m.to_lowercase();
-            low.contains("ollama") || low.contains("local") || low.contains("lmstudio")
-        })
-        .unwrap_or(false);
-
-    // Avoid blocking 2.5s on local port discovery unless a local route is explicitly requested or no cloud key exists
-    let any_cloud_key = routes.iter().any(|r| {
-        r.provider != ProviderId::OllamaUrl
-            && resolve_secret_for_http(r.provider)
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-    });
-    if requested_local || !any_cloud_key {
-        let local_routes = state.tokio_handle.block_on(discover_local_models());
-        routes.extend(local_routes);
-    }
-
-    let chosen_route = req
-        .model_id
-        .as_ref()
-        .and_then(|id| {
-            let low = id.to_lowercase();
-            routes
-                .iter()
-                .find(|r| {
-                    r.model_slug.to_lowercase() == low
-                        || r.id.to_lowercase() == low
-                        || low.contains(&r.id.to_lowercase())
-                })
-                .cloned()
-        })
-        .or_else(|| {
-            routes.iter().find(|r| {
-                r.provider != ProviderId::OllamaUrl
-                    && resolve_secret_for_http(r.provider)
-                        .map(|s| !s.trim().is_empty())
-                        .unwrap_or(false)
-            }).cloned()
-        })
-        .or_else(|| routes.into_iter().next());
-
+    let chosen_route = select_best_model_route(state, req.model_id.as_deref());
     let (cached_index, _) = get_or_build_cached_repo(state, &root, false);
 
     if let Some(route) = chosen_route {
-        let has_cred = route.provider == ProviderId::OllamaUrl
-            || resolve_secret_for_http(route.provider)
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-        if has_cred {
+        if route_has_ready_credentials(&route) {
             let effort = req
                 .effort
                 .as_deref()
@@ -1325,11 +2884,17 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
             } else {
                 PermissionMode::Auto
             };
+            control.prior_history = req
+                .history
+                .iter()
+                .map(|h| (h.role.clone(), h.text.clone()))
+                .collect();
+            let prompt_full = build_prompt_with_attachments(req);
             let (trace_tx, mut trace_rx) = tokio::sync::mpsc::unbounded_channel::<AgentTraceStep>();
             let res = state.tokio_handle.block_on(run_autonomous_v3_mission_with_control(
                 &root,
                 &cached_index,
-                &req.prompt,
+                &prompt_full,
                 &route,
                 effort,
                 false,
@@ -1353,7 +2918,9 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
 
             match res {
                 Ok(outcome) => {
-                    if !outcome.edited_files.is_empty() {
+                    let edited: Vec<String> =
+                        outcome.edited_files.iter().map(|e| e.path.clone()).collect();
+                    if !edited.is_empty() {
                         if let Ok(mut cache) = state.cached_repo.lock() {
                             *cache = None;
                         }
@@ -1365,12 +2932,22 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
                             "detail": format!("Completed via {}", route.provider.display_name()),
                         }));
                     }
+                    record_task_and_telemetry(
+                        &root,
+                        &req.prompt,
+                        &outcome.model_used,
+                        true,
+                        &edited,
+                        &outcome.total_usage,
+                        captured_traces.len(),
+                    );
                     return json!({
                         "ok": true,
                         "live": true,
                         "prose": outcome.architecture_summary,
                         "model": outcome.model_used,
-                        "editedFiles": outcome.edited_files.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
+                        "editedFiles": edited,
+                        "branch": current_branch(&root),
                         "meta": format!(
                             "{} / {} tok · ${:.4} · {} edit(s)",
                             outcome.total_usage.input_tokens,
@@ -1382,6 +2959,13 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
                     });
                 }
                 Err(err) => {
+                    if captured_traces.is_empty() {
+                        captured_traces.push(json!({
+                            "verb": "Fallback",
+                            "arg": route.provider.display_name(),
+                            "detail": format!("Provider error ({})", err),
+                        }));
+                    }
                     return json!({
                         "ok": true,
                         "live": true,
@@ -1424,6 +3008,11 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn write_json(stream: &mut std::net::TcpStream, status: u16, value: &Value) -> anyhow::Result<()> {
+    if status >= 400 || std::env::var("CASTFORGE_HTTP_LOG").as_deref() == Ok("1") {
+        if let Some(err_msg) = value.get("error").and_then(|v| v.as_str()) {
+            eprintln!("[RUST-HTTP] <-- HTTP {} error=\"{}\"", status, err_msg);
+        }
+    }
     let body = serde_json::to_vec(value)?;
     write_response(stream, status, "application/json; charset=utf-8", &body)
 }
@@ -1439,6 +3028,7 @@ fn write_response(
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         429 => "Too Many Requests",
         _ => "Internal Server Error",
     };
@@ -1452,5 +3042,6 @@ fn write_response(
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
     Ok(())
 }
