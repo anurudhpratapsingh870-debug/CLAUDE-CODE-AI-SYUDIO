@@ -7,6 +7,8 @@ pub mod layout;
 #[cfg(feature = "desktop-gui")]
 pub mod theme;
 pub mod webview_host;
+#[cfg(feature = "desktop-gui")]
+pub mod blitz_engine;
 
 #[cfg(feature = "desktop-gui")]
 mod customize_view;

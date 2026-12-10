@@ -8,7 +8,7 @@ license = "Apache-2.0"
 
 [features]
 default = ["desktop-gui"]
-desktop-gui = ["dep:eframe", "dep:egui", "dep:rfd"]
+desktop-gui = ["dep:eframe", "dep:egui", "dep:rfd", "dep:blitz"]
 
 [[bin]]
 name = "castforge-native"
@@ -39,6 +39,7 @@ anyhow = "1.0"
 ring = "0.17"
 base64 = "0.22"
 zeroize = "1.8"
+blitz = { version = "0.1", optional = true }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tray-icon = "0.20"
