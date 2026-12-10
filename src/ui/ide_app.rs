@@ -233,12 +233,20 @@ pub struct CastforgeNativeApp {
     pub(super) branch: String,
     pub(super) files: Vec<WorkspaceFile>,
     pub(super) file_filter_query: String,
+    pub(super) repo_filter_open: bool,
+    pub(super) repo_filter_query: String,
+    pub(super) new_file_path_input: String,
     pub(super) worktrees: Vec<GitWorktreeInfo>,
     pub(super) active_diff_file_idx: Option<usize>,
     pub(super) active_preview_file_idx: Option<usize>,
     pub(super) preview_highlight_line: Option<usize>,
     pub(super) scroll_preview_to_highlight: bool,
     pub(super) editing_preview_file: bool,
+    pub(super) preview_find_query: String,
+    pub(super) preview_ctrl_k_open: bool,
+    pub(super) preview_ctrl_k_prompt: String,
+    pub(super) preview_renaming: bool,
+    pub(super) preview_rename_input: String,
 
     // Persisted Sessions, Make/Integromat DAG Workflows & Automations
     pub(super) sessions: Vec<SessionThread>,
@@ -401,6 +409,13 @@ impl CastforgeNativeApp {
                     routes.iter().position(|r| r.id == id)
                 }
             })
+            .filter(|&idx| route_has_credentials(&routes[idx]))
+            .or_else(|| {
+                routes
+                    .iter()
+                    .position(|r| r.provider != ProviderId::OllamaUrl && route_has_credentials(r))
+            })
+            .or_else(|| routes.iter().position(|r| r.id == "castforge-local"))
             .unwrap_or(0);
 
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
@@ -446,12 +461,20 @@ impl CastforgeNativeApp {
             branch: "-".to_string(),
             files: Vec::new(),
             file_filter_query: String::new(),
+            repo_filter_open: false,
+            repo_filter_query: String::new(),
+            new_file_path_input: String::new(),
             worktrees: Vec::new(),
             active_diff_file_idx: None,
             active_preview_file_idx: None,
             preview_highlight_line: None,
             scroll_preview_to_highlight: false,
             editing_preview_file: false,
+            preview_find_query: String::new(),
+            preview_ctrl_k_open: false,
+            preview_ctrl_k_prompt: String::new(),
+            preview_renaming: false,
+            preview_rename_input: String::new(),
             sessions: Vec::new(),
             automations: Vec::new(),
             workflows: default_workflow_pipelines(),
@@ -2026,6 +2049,9 @@ impl CastforgeNativeApp {
                         self.is_loading_workspace = false;
                         self.branch = boot.branch;
                         self.files = boot.files;
+                        if self.active_preview_file_idx.is_none() && !self.files.is_empty() {
+                            self.active_preview_file_idx = Some(0);
+                        }
                         self.worktrees = boot.worktrees;
                         self.checkpoints = boot.checkpoints;
                         self.audit_events = boot.audit_events;
@@ -2075,6 +2101,20 @@ impl CastforgeNativeApp {
                 }
                 BgEvent::VaultStatusesLoaded(statuses) => {
                     self.vault_statuses = statuses;
+                    if !self.has_any_configured_key() {
+                        let current_ok = self
+                            .routes
+                            .get(self.selected_route_idx)
+                            .map(|r| r.id == "castforge-local" || route_has_credentials(r))
+                            .unwrap_or(false);
+                        if !current_ok {
+                            if let Some(pos) =
+                                self.routes.iter().position(|r| r.id == "castforge-local")
+                            {
+                                self.selected_route_idx = pos;
+                            }
+                        }
+                    }
                 }
                 BgEvent::LocalModelsDiscovered(discovered) => {
                     self.is_scanning_local = false;
@@ -2644,10 +2684,11 @@ impl CastforgeNativeApp {
         let mut open_diff_clicked = false;
         let mut open_pin_clicked = false;
         let mut open_vault_clicked = false;
+        let mut open_projects_clicked = false;
         let mut nav_back_clicked = false;
         let mut nav_fwd_clicked = false;
 
-        let ws_meta = if self.workspace_root.is_some() {
+        let _ws_meta = if self.workspace_root.is_some() {
             Some(format!("{} · {}", self.workspace_name(), self.branch))
         } else {
             None
@@ -2722,16 +2763,6 @@ impl CastforgeNativeApp {
                                 );
                             });
 
-                        if !layout.compact_chrome {
-                            if let Some(meta) = &ws_meta {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(meta).small().color(p.ink_muted),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                        }
                         if self.is_loading_workspace {
                             ui.spinner();
                         }
@@ -2752,25 +2783,39 @@ impl CastforgeNativeApp {
                             toggle_drawer_clicked = true;
                         }
 
-                        let theme_btn = match self.theme_mode {
-                            ThemeMode::Light => "Dark",
-                            ThemeMode::Dark => "Light",
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(theme_btn).small().color(p.ink_muted),
-                                )
-                                .fill(egui::Color32::TRANSPARENT)
-                                .stroke(egui::Stroke::new(0.75_f32, p.border))
-                                .min_size(egui::vec2(0.0, btn_h))
-                                .corner_radius(egui::CornerRadius::same(7)),
-                            )
-                            .on_hover_text("Toggle Swiss Light / Obsidian Dark")
-                            .clicked()
-                        {
-                            toggle_theme = true;
-                        }
+                        ui.scope(|ui| {
+                            ui.visuals_mut().widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+                            ui.visuals_mut().widgets.inactive.weak_bg_fill =
+                                egui::Color32::TRANSPARENT;
+                            ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                            ui.menu_button(
+                                egui::RichText::new("•••").size(12.5).strong().color(p.ink_muted),
+                                |ui| {
+                                    ui.set_min_width(210.0);
+                                    let next_mode_label = match self.theme_mode {
+                                        ThemeMode::Light => "Switch to Dark Mode",
+                                        ThemeMode::Dark => "Switch to Light Mode",
+                                    };
+                                    if ui.button(next_mode_label).clicked() {
+                                        toggle_theme = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Fonts, Colors & Layout").clicked() {
+                                        open_vault_clicked = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Projects & Coordinator Map").clicked() {
+                                        open_projects_clicked = true;
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Open Folder...").clicked() {
+                                        open_folder_clicked = true;
+                                        ui.close_menu();
+                                    }
+                                },
+                            );
+                        });
 
                         if tot_add > 0 || tot_rem > 0 || mod_count > 0 {
                             let diff_btn = egui::Button::new(
@@ -2803,32 +2848,7 @@ impl CastforgeNativeApp {
                                 open_pin_clicked = true;
                             }
                         } else if needs_key_cta {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Add API Key").small().color(p.ink),
-                                    )
-                                    .min_size(egui::vec2(0.0, btn_h)),
-                                )
-                                .clicked()
-                            {
-                                open_vault_clicked = true;
-                            }
-                        }
-
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Open Folder").small().color(p.ink_muted),
-                                )
-                                .fill(egui::Color32::TRANSPARENT)
-                                .stroke(egui::Stroke::new(0.75_f32, p.border))
-                                .min_size(egui::vec2(0.0, btn_h))
-                                .corner_radius(egui::CornerRadius::same(7)),
-                            )
-                            .clicked()
-                        {
-                            open_folder_clicked = true;
+                            let _ = open_vault_clicked;
                         }
                     },
                 );
@@ -2868,6 +2888,9 @@ impl CastforgeNativeApp {
         if open_vault_clicked {
             self.navigate_to(PrimaryView::Customize);
             self.customize_tab = CustomizeTab::ModelsVault;
+        }
+        if open_projects_clicked {
+            self.navigate_to(PrimaryView::Projects);
         }
         if open_folder_clicked {
             if let Some(dir) = pick_local_folder() {
@@ -3062,46 +3085,15 @@ impl CastforgeNativeApp {
                                 } else {
                                     "Castforge Studio".to_string()
                                 };
-                                let status_line = if self
-                                    .workspace_root
-                                    .as_deref()
-                                    .map(workspace_needs_pin_unlock)
-                                    .unwrap_or(false)
-                                {
-                                    "Vault Locked · Click ⚙".to_string()
-                                } else if self.session_usage.estimated_cost_usd > 0.0 {
-                                    format!(
-                                        "{} files · ${:.3}",
-                                        self.repo_index.files.len(),
-                                        self.session_usage.estimated_cost_usd
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(ws_title)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(p.ink),
                                     )
-                                } else if self.has_any_configured_key() {
-                                    format!("Ready · {} files", self.repo_index.files.len())
-                                } else if self.local_routes_count > 0 {
-                                    format!("Local AI · {} routes", self.local_routes_count)
-                                } else {
-                                    "Configure API key".to_string()
-                                };
-
-                                ui.vertical(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(ws_title)
-                                                .size(12.5)
-                                                .strong()
-                                                .color(p.ink),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(status_line)
-                                                .size(11.0)
-                                                .color(p.ink_muted),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
+                                    .truncate(),
+                                );
                             });
                         });
                     });
@@ -3114,43 +3106,24 @@ impl CastforgeNativeApp {
                     .id_salt("cf_recent_threads")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // Workspaces & Projects (real active/recent workspaces only — no fake mockup rows)
+                        // Projects & Workspaces (matches web-preview Projects section + live coordinator)
                         ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new("  Workspaces")
+                            egui::RichText::new("  Projects")
                                 .size(11.5)
                                 .color(p.ink_muted),
                         );
                         ui.add_space(3.0);
 
-                        if let Some(active_ws) = &current_ws {
-                            let active_name = active_ws
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| crate::ui::webview_host::clean_display_path(active_ws));
-                            if rail_project_row(
-                                ui,
-                                StudioIcon::CubeEmerald,
-                                &active_name,
-                                "active",
-                                self.primary_view == PrimaryView::Projects,
-                                p,
-                            ) {
-                                nav_target = Some(PrimaryView::Projects);
-                            }
-                        } else if recent_workspaces.is_empty() {
-                            if rail_project_row(
-                                ui,
-                                StudioIcon::Folder,
-                                "Open folder...",
-                                "",
-                                false,
-                                p,
-                            ) {
-                                if let Some(dir) = pick_local_folder() {
-                                    switch_ws = Some(dir);
-                                }
-                            }
+                        if rail_project_row(
+                            ui,
+                            StudioIcon::CubeEmerald,
+                            "Workspace Coordinator",
+                            "live",
+                            self.primary_view == PrimaryView::Projects,
+                            p,
+                        ) {
+                            nav_target = Some(PrimaryView::Projects);
                         }
 
                         for (idx, recent) in recent_workspaces.iter().take(5).enumerate() {
@@ -3178,13 +3151,70 @@ impl CastforgeNativeApp {
                             }
                         }
 
-                        // Repositories & Threads grouped under painted folder icon
+                        // Repositories & Threads grouped under painted folder icon with Filter & Folder+ icon buttons
                         ui.add_space(12.0);
-                        ui.label(
-                            egui::RichText::new("  Repositories")
-                                .size(11.5)
-                                .color(p.ink_muted),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("  Repositories")
+                                    .size(11.5)
+                                    .color(p.ink_muted),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (f_rect, f_resp) = ui.allocate_exact_size(
+                                    egui::vec2(16.0, 16.0),
+                                    egui::Sense::click(),
+                                );
+                                paint_icon(
+                                    ui.painter(),
+                                    f_rect.center(),
+                                    11.5,
+                                    StudioIcon::Folder,
+                                    p.ink_muted,
+                                    p.is_dark,
+                                );
+                                if f_resp.on_hover_text("Open workspace folder").clicked() {
+                                    if let Some(dir) = pick_local_folder() {
+                                        switch_ws = Some(dir);
+                                    }
+                                }
+
+                                let (flt_rect, flt_resp) = ui.allocate_exact_size(
+                                    egui::vec2(16.0, 16.0),
+                                    egui::Sense::click(),
+                                );
+                                let flt_col = if self.repo_filter_open {
+                                    p.accent
+                                } else {
+                                    p.ink_muted
+                                };
+                                let c = flt_rect.center();
+                                let st = egui::Stroke::new(1.25_f32, flt_col);
+                                ui.painter().line_segment(
+                                    [egui::pos2(c.x - 4.5, c.y - 3.0), egui::pos2(c.x + 4.5, c.y - 3.0)],
+                                    st,
+                                );
+                                ui.painter().line_segment(
+                                    [egui::pos2(c.x - 2.8, c.y), egui::pos2(c.x + 2.8, c.y)],
+                                    st,
+                                );
+                                ui.painter().line_segment(
+                                    [egui::pos2(c.x - 1.2, c.y + 3.0), egui::pos2(c.x + 1.2, c.y + 3.0)],
+                                    st,
+                                );
+                                if flt_resp.on_hover_text("Filter threads").clicked() {
+                                    self.repo_filter_open = !self.repo_filter_open;
+                                }
+                            });
+                        });
+                        if self.repo_filter_open {
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.repo_filter_query)
+                                    .hint_text("Filter threads...")
+                                    .desired_width(f32::INFINITY),
+                            );
+                        }
                         ui.add_space(3.0);
 
                         if self.workspace_root.is_some() {
@@ -3192,7 +3222,7 @@ impl CastforgeNativeApp {
                                 ui,
                                 StudioIcon::Folder,
                                 &self.workspace_name(),
-                                self.drawer_open && self.drawer_tab == DrawerTab::FilesChecks,
+                                false,
                                 p,
                             ) {
                                 self.drawer_open = true;
@@ -3203,8 +3233,17 @@ impl CastforgeNativeApp {
                             }
                         }
 
-                        let pinned_sessions: Vec<SessionThread> =
-                            self.sessions.iter().filter(|s| s.pinned).cloned().collect();
+                        let thread_q = self.repo_filter_query.trim().to_ascii_lowercase();
+                        let pinned_sessions: Vec<SessionThread> = self
+                            .sessions
+                            .iter()
+                            .filter(|s| {
+                                s.pinned
+                                    && (thread_q.is_empty()
+                                        || s.title.to_ascii_lowercase().contains(&thread_q))
+                            })
+                            .cloned()
+                            .collect();
                         for sess in &pinned_sessions {
                             let is_selected = active_id.as_deref() == Some(sess.id.as_str());
                             let (clicked, pinned_click, del_click) = rail_thread_row(
@@ -3227,8 +3266,16 @@ impl CastforgeNativeApp {
                             }
                         }
 
-                        let recents: Vec<SessionThread> =
-                            self.sessions.iter().filter(|s| !s.pinned).cloned().collect();
+                        let recents: Vec<SessionThread> = self
+                            .sessions
+                            .iter()
+                            .filter(|s| {
+                                !s.pinned
+                                    && (thread_q.is_empty()
+                                        || s.title.to_ascii_lowercase().contains(&thread_q))
+                            })
+                            .cloned()
+                            .collect();
                         if recents.is_empty() && pinned_sessions.is_empty() {
                             let (c_new, _, _) = rail_thread_row(
                                 ui,
@@ -3242,12 +3289,6 @@ impl CastforgeNativeApp {
                             if c_new {
                                 nav_target = Some(PrimaryView::Home);
                             }
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new("  No saved threads yet")
-                                    .size(11.0)
-                                    .color(p.ink_muted),
-                            );
                         } else {
                             for sess in &recents {
                                 let is_selected = active_id.as_deref() == Some(sess.id.as_str());
@@ -3747,45 +3788,48 @@ impl CastforgeNativeApp {
                 }
 
                 let mut open_search_now = false;
-                let fixed_controls_w = if self.is_running_mission { 268.0 } else { 226.0 };
+                let fixed_controls_w = if self.is_running_mission { 295.0 } else { 255.0 };
                 let row_mode =
-                    ResponsiveLayout::resolve_flex_row(ui.available_width(), fixed_controls_w, 160.0, 16.0);
+                    ResponsiveLayout::resolve_flex_row(ui.available_width(), fixed_controls_w, 150.0, 16.0);
 
                 match row_mode {
                     FlexRowMode::Inline { flex_width } => {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
-                            // Circular '+' attach / search button
-                            let (plus_rect, plus_resp) =
-                                ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
-                            let plus_bg = if plus_resp.hovered() {
-                                p.active_row
-                            } else {
-                                p.surface_subtle
-                            };
-                            ui.painter().circle_filled(plus_rect.center(), 14.0, plus_bg);
-                            paint_icon(
-                                ui.painter(),
-                                plus_rect.center(),
-                                13.0,
-                                StudioIcon::Plus,
-                                p.ink_muted,
-                                p.is_dark,
-                            );
-                            if plus_resp
-                                .on_hover_text("Attach @file or search workspace (Ctrl+K)")
-                                .clicked()
-                            {
-                                open_search_now = true;
-                            }
+                            // Circular '+' attach menu (exact web-preview-linux.png parity)
+                            ui.menu_button(
+                                egui::RichText::new("+").size(15.0).strong().color(p.ink_muted),
+                                |ui| {
+                                    ui.set_min_width(195.0);
+                                    if ui.button("Attach Image / Screenshot...").clicked() {
+                                        attach_image_now = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Attach Code / Text File...").clicked() {
+                                        attach_file_now = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Paste from Clipboard (Ctrl+V)").clicked() {
+                                        paste_clipboard_now = true;
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Search @file (Ctrl+K)").clicked() {
+                                        open_search_now = true;
+                                        ui.close_menu();
+                                    }
+                                },
+                            )
+                            .response
+                            .on_hover_text("Attach screenshot, file, or @file reference");
 
                             ui.add_sized(
-                                egui::vec2(flex_width, 28.0),
+                                egui::vec2(flex_width.max(120.0), 28.0),
                                 egui::TextEdit::multiline(&mut self.composer_input)
                                     .id(composer_editor_id)
                                     .desired_rows(1)
-                                    .desired_width(flex_width)
+                                    .desired_width(flex_width.max(120.0))
                                     .frame(false)
                                     .hint_text(if placeholder.is_empty() {
                                         "Send follow-up"
@@ -3857,74 +3901,83 @@ impl CastforgeNativeApp {
                                     }
                                 }
 
-                                let combo_w = 138.0_f32.min((ui.available_width() - 8.0).max(92.0));
-                                egui::ComboBox::from_id_salt("cf_model_route")
-                                    .width(combo_w)
-                                    .selected_text(
-                                        egui::RichText::new(&route_label)
+                                // Borderless web-preview model selector pill (no stock ComboBox box or ▲ arrow)
+                                ui.scope(|ui| {
+                                    ui.visuals_mut().widgets.inactive.bg_fill =
+                                        egui::Color32::TRANSPARENT;
+                                    ui.visuals_mut().widgets.inactive.weak_bg_fill =
+                                        egui::Color32::TRANSPARENT;
+                                    ui.visuals_mut().widgets.inactive.bg_stroke =
+                                        egui::Stroke::NONE;
+                                    ui.menu_button(
+                                        egui::RichText::new(format!("{} ▾", route_label))
                                             .size(12.2)
-                                            .color(p.ink_muted),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        let ready_indices: Vec<usize> = self
-                                            .routes
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|(_, r)| route_has_credentials(r))
-                                            .map(|(i, _)| i)
-                                            .collect();
-                                        let missing_indices: Vec<usize> = self
-                                            .routes
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|(_, r)| !route_has_credentials(r))
-                                            .map(|(i, _)| i)
-                                            .collect();
+                                            .color(p.ink),
+                                        |ui| {
+                                            ui.set_min_width(240.0);
+                                            let ready_indices: Vec<usize> = self
+                                                .routes
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(_, r)| route_has_credentials(r))
+                                                .map(|(i, _)| i)
+                                                .collect();
+                                            let missing_indices: Vec<usize> = self
+                                                .routes
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(_, r)| !route_has_credentials(r))
+                                                .map(|(i, _)| i)
+                                                .collect();
 
-                                        if !ready_indices.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new("Ready (Configured / Local)")
-                                                    .small()
-                                                    .strong()
-                                                    .color(p.green_fg),
-                                            );
-                                            for idx in ready_indices {
-                                                let r = &self.routes[idx];
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.selected_route_idx,
-                                                        idx,
-                                                        format!("● {}", r.display_name),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    route_changed = true;
+                                            if !ready_indices.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new("Ready (Local & Configured)")
+                                                        .small()
+                                                        .strong()
+                                                        .color(p.green_fg),
+                                                );
+                                                for idx in ready_indices {
+                                                    let r = &self.routes[idx];
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.selected_route_idx,
+                                                            idx,
+                                                            format!("● {}", r.display_name),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        route_changed = true;
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                                ui.separator();
+                                            }
+                                            if !missing_indices.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new("Cloud Routes (Add Key in Vault)")
+                                                        .small()
+                                                        .strong()
+                                                        .color(p.ink_muted),
+                                                );
+                                                for idx in missing_indices {
+                                                    let r = &self.routes[idx];
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.selected_route_idx,
+                                                            idx,
+                                                            format!("○ {}", r.display_name),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        route_changed = true;
+                                                        ui.close_menu();
+                                                    }
                                                 }
                                             }
-                                            ui.separator();
-                                        }
-                                        if !missing_indices.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new("Needs API Key in Vault")
-                                                    .small()
-                                                    .strong()
-                                                    .color(p.ink_muted),
-                                            );
-                                            for idx in missing_indices {
-                                                let r = &self.routes[idx];
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.selected_route_idx,
-                                                        idx,
-                                                        format!("○ {} [No Key]", r.display_name),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    route_changed = true;
-                                                }
-                                            }
-                                        }
-                                    });
+                                        },
+                                    );
+                                });
                             });
                         });
                     }
@@ -3946,28 +3999,29 @@ impl CastforgeNativeApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
-                            let (plus_rect, plus_resp) =
-                                ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
-                            let plus_bg = if plus_resp.hovered() {
-                                p.active_row
-                            } else {
-                                p.surface_subtle
-                            };
-                            ui.painter().circle_filled(plus_rect.center(), 14.0, plus_bg);
-                            paint_icon(
-                                ui.painter(),
-                                plus_rect.center(),
-                                13.0,
-                                StudioIcon::Plus,
-                                p.ink_muted,
-                                p.is_dark,
+                            ui.menu_button(
+                                egui::RichText::new("+").size(15.0).strong().color(p.ink_muted),
+                                |ui| {
+                                    ui.set_min_width(195.0);
+                                    if ui.button("Attach Image / Screenshot...").clicked() {
+                                        attach_image_now = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Attach Code / Text File...").clicked() {
+                                        attach_file_now = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Paste from Clipboard (Ctrl+V)").clicked() {
+                                        paste_clipboard_now = true;
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Search @file (Ctrl+K)").clicked() {
+                                        open_search_now = true;
+                                        ui.close_menu();
+                                    }
+                                },
                             );
-                            if plus_resp
-                                .on_hover_text("Attach @file or search workspace (Ctrl+K)")
-                                .clicked()
-                            {
-                                open_search_now = true;
-                            }
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -4014,74 +4068,40 @@ impl CastforgeNativeApp {
                                     }
                                 }
 
-                                let combo_w = 132.0_f32.min((ui.available_width() - 8.0).max(88.0));
-                                egui::ComboBox::from_id_salt("cf_model_route_stacked")
-                                    .width(combo_w)
-                                    .selected_text(
-                                        egui::RichText::new(&route_label)
+                                ui.scope(|ui| {
+                                    ui.visuals_mut().widgets.inactive.bg_fill =
+                                        egui::Color32::TRANSPARENT;
+                                    ui.visuals_mut().widgets.inactive.weak_bg_fill =
+                                        egui::Color32::TRANSPARENT;
+                                    ui.visuals_mut().widgets.inactive.bg_stroke =
+                                        egui::Stroke::NONE;
+                                    ui.menu_button(
+                                        egui::RichText::new(format!("{} ▾", route_label))
                                             .size(12.2)
-                                            .color(p.ink_muted),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        let ready_indices: Vec<usize> = self
-                                            .routes
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|(_, r)| route_has_credentials(r))
-                                            .map(|(i, _)| i)
-                                            .collect();
-                                        let missing_indices: Vec<usize> = self
-                                            .routes
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|(_, r)| !route_has_credentials(r))
-                                            .map(|(i, _)| i)
-                                            .collect();
-
-                                        if !ready_indices.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new("Ready (Configured / Local)")
-                                                    .small()
-                                                    .strong()
-                                                    .color(p.green_fg),
-                                            );
-                                            for idx in ready_indices {
-                                                let r = &self.routes[idx];
+                                            .color(p.ink),
+                                        |ui| {
+                                            ui.set_min_width(240.0);
+                                            for (idx, r) in self.routes.iter().enumerate() {
+                                                let prefix = if route_has_credentials(r) {
+                                                    "●"
+                                                } else {
+                                                    "○"
+                                                };
                                                 if ui
                                                     .selectable_value(
                                                         &mut self.selected_route_idx,
                                                         idx,
-                                                        format!("● {}", r.display_name),
+                                                        format!("{} {}", prefix, r.display_name),
                                                     )
                                                     .changed()
                                                 {
                                                     route_changed = true;
+                                                    ui.close_menu();
                                                 }
                                             }
-                                            ui.separator();
-                                        }
-                                        if !missing_indices.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new("Needs API Key in Vault")
-                                                    .small()
-                                                    .strong()
-                                                    .color(p.ink_muted),
-                                            );
-                                            for idx in missing_indices {
-                                                let r = &self.routes[idx];
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.selected_route_idx,
-                                                        idx,
-                                                        format!("○ {} [No Key]", r.display_name),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    route_changed = true;
-                                                }
-                                            }
-                                        }
-                                    });
+                                        },
+                                    );
+                                });
                             });
                         });
                     }
@@ -4094,17 +4114,28 @@ impl CastforgeNativeApp {
                     self.search_modal_query.clear();
                 }
 
-                if !key_ready && !active_route.id.starts_with("local-") {
+                if !key_ready
+                    && active_route.id != "castforge-local"
+                    && !active_route.id.starts_with("local-")
+                {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "Missing API key for {} — configure it in Customize.",
+                                "Missing API key for {} — configure it in Customize or switch to Castforge Local Engine.",
                                 active_route.provider.display_name()
                             ))
                             .small()
                             .color(p.amber_fg),
                         );
+                        if ui.small_button("Use Local Engine").clicked() {
+                            if let Some(pos) =
+                                self.routes.iter().position(|r| r.id == "castforge-local")
+                            {
+                                self.selected_route_idx = pos;
+                                route_changed = true;
+                            }
+                        }
                         if ui.small_button("Add Key Now ->").clicked() {
                             self.navigate_to(PrimaryView::Customize);
                             self.customize_tab = CustomizeTab::ModelsVault;
@@ -4113,14 +4144,15 @@ impl CastforgeNativeApp {
                 }
             });
 
-        // Responsive Flex Sub-Composer Strip: reserves context ring on the right first so it never clips
+        // Exact web-preview Sub-Composer Meta Strip:
+        // Left: branch ▾ | Local | Medium
+        // Right: $0.00 / $2.50 cap · 0%
         ui.add_space(6.0);
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(10, 0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Right side: Painted context-usage ring + % label
                     ui.spacing_mut().item_spacing.x = 5.0;
                     let pct_color = if ctx_pct > 80.0 {
                         p.amber_fg
@@ -4151,207 +4183,180 @@ impl CastforgeNativeApp {
                     );
                     ring_resp.on_hover_text(&tooltip);
 
-                    // Left flex zone: wraps cleanly inside whatever horizontal space remains
+                    let active_cost_usd: f64 = self
+                        .active_thread_id()
+                        .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+                        .map(|s| {
+                            s.messages
+                                .iter()
+                                .filter_map(|m| m.usage.as_ref())
+                                .map(|u| u.estimated_cost_usd)
+                                .sum()
+                        })
+                        .unwrap_or(0.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "${:.2} / ${:.2} cap ·",
+                            active_cost_usd, self.mission_budget_usd
+                        ))
+                        .size(11.8)
+                        .color(p.ink_muted),
+                    )
+                    .on_hover_text("Live session token cost vs mission safety budget cap");
+
                     let left_flex_w = (ui.available_width() - 8.0).max(80.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(left_flex_w, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.set_width(left_flex_w);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(7.0, 4.0);
+                            ui.scope(|ui| {
+                                ui.visuals_mut().widgets.inactive.bg_fill =
+                                    egui::Color32::TRANSPARENT;
+                                ui.visuals_mut().widgets.inactive.weak_bg_fill =
+                                    egui::Color32::TRANSPARENT;
+                                ui.visuals_mut().widgets.inactive.bg_stroke =
+                                    egui::Stroke::NONE;
 
-                                let (br_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(14.0, 16.0),
-                                    egui::Sense::hover(),
-                                );
-                                paint_icon(
-                                    ui.painter(),
-                                    br_rect.center(),
-                                    13.0,
-                                    StudioIcon::Branch,
-                                    p.ink_muted,
-                                    p.is_dark,
-                                );
-                                ui.label(
-                                    egui::RichText::new(&self.branch)
-                                        .size(12.0)
-                                        .color(p.ink_muted),
-                                )
-                                .on_hover_text("Active Git branch");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
 
-                                ui.add_space(2.0);
-
-                                let (lp_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(15.0, 16.0),
-                                    egui::Sense::hover(),
-                                );
-                                paint_icon(
-                                    ui.painter(),
-                                    lp_rect.center(),
-                                    13.5,
-                                    StudioIcon::Laptop,
-                                    p.ink_muted,
-                                    p.is_dark,
-                                );
-                                egui::ComboBox::from_id_salt("cf_mode_select")
-                                    .width(84.0)
-                                    .selected_text(
-                                        egui::RichText::new(match self.permission_mode {
-                                            PermissionMode::Plan => "Plan",
-                                            PermissionMode::Ask => "Local · Ask",
-                                            PermissionMode::Auto => "Local · Auto",
-                                        })
-                                        .size(11.8)
-                                        .color(p.ink_muted),
+                                    let (br_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(14.0, 16.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        br_rect.center(),
+                                        13.0,
+                                        StudioIcon::Branch,
+                                        p.ink_muted,
+                                        p.is_dark,
+                                    );
+                                    let current_branch = self.branch.clone();
+                                    let wt_branches: Vec<String> = self
+                                        .worktrees
+                                        .iter()
+                                        .map(|w| w.branch.clone())
+                                        .collect();
+                                    ui.menu_button(
+                                        egui::RichText::new(format!("{} ▾", current_branch))
+                                            .size(12.0)
+                                            .color(p.ink_muted),
+                                        |ui| {
+                                            ui.set_min_width(140.0);
+                                            for b in ["main", "develop", "feat/agent-workspace"] {
+                                                if ui
+                                                    .selectable_label(current_branch == b, b)
+                                                    .clicked()
+                                                {
+                                                    self.branch = b.to_string();
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                            for wb in wt_branches {
+                                                if ui
+                                                    .selectable_label(
+                                                        current_branch == wb,
+                                                        &wb,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.branch = wb;
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        },
                                     )
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.permission_mode,
-                                            PermissionMode::Plan,
-                                            "Plan (Read-only)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.permission_mode,
-                                            PermissionMode::Ask,
-                                            "Local · Ask edits",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.permission_mode,
-                                            PermissionMode::Auto,
-                                            "Local · Auto (Swarm)",
-                                        );
-                                    })
+                                    .response
+                                    .on_hover_text("Active Git branch");
+
+                                    let (lp_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(15.0, 16.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        lp_rect.center(),
+                                        13.5,
+                                        StudioIcon::Laptop,
+                                        p.ink_muted,
+                                        p.is_dark,
+                                    );
+                                    let mode_text = match self.permission_mode {
+                                        PermissionMode::Ask => "Local",
+                                        PermissionMode::Plan => "Plan (Read-only)",
+                                        PermissionMode::Auto => "Local · Auto",
+                                    };
+                                    ui.menu_button(
+                                        egui::RichText::new(mode_text)
+                                            .size(12.0)
+                                            .color(p.ink_muted),
+                                        |ui| {
+                                            ui.set_min_width(165.0);
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.permission_mode,
+                                                    PermissionMode::Ask,
+                                                    "Local (Ask before edits)",
+                                                )
+                                                .clicked()
+                                            {
+                                                ui.close_menu();
+                                            }
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.permission_mode,
+                                                    PermissionMode::Plan,
+                                                    "Plan (Read-only)",
+                                                )
+                                                .clicked()
+                                            {
+                                                ui.close_menu();
+                                            }
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.permission_mode,
+                                                    PermissionMode::Auto,
+                                                    "Local · Auto (Swarm)",
+                                                )
+                                                .clicked()
+                                            {
+                                                ui.close_menu();
+                                            }
+                                        },
+                                    )
                                     .response
                                     .on_hover_text("Press Shift+Tab anywhere to cycle modes");
 
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Image")
-                                                .size(11.5)
-                                                .color(p.ink_muted),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text(
-                                        "Attach Screenshot / UI Mockup (or drag-and-drop / Ctrl+V)",
-                                    )
-                                    .clicked()
-                                {
-                                    attach_image_now = true;
-                                }
-
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("File")
-                                                .size(11.5)
-                                                .color(p.ink_muted),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text("Attach local file(s) directly to AI context")
-                                    .clicked()
-                                {
-                                    attach_file_now = true;
-                                }
-
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Paste Img")
-                                                .size(11.5)
-                                                .color(p.ink_muted),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text(
-                                        "Paste screenshot or copied files directly from clipboard (Ctrl+V)",
-                                    )
-                                    .clicked()
-                                {
-                                    paste_clipboard_now = true;
-                                }
-
-                                ui.checkbox(&mut self.enable_web_grounding, "Web")
-                                    .on_hover_text(
-                                        "Include live web search grounding (DDG, SO, Wiki, Crates, npm)",
-                                    );
-
-                                egui::ComboBox::from_id_salt("cf_effort_level")
-                                    .width(74.0)
-                                    .selected_text(
+                                    ui.menu_button(
                                         egui::RichText::new(self.effort.label())
-                                            .size(11.5)
+                                            .size(12.0)
                                             .color(p.ink_muted),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.effort,
-                                            ReasoningEffort::Low,
-                                            "Low",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.effort,
-                                            ReasoningEffort::Medium,
-                                            "Medium",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.effort,
-                                            ReasoningEffort::High,
-                                            "High",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.effort,
-                                            ReasoningEffort::ExtraHigh,
-                                            "Extra high",
-                                        );
-                                    });
-
-                                let scanning = self.is_scanning_local || self.is_scanning_cloud;
-                                if ui
-                                    .add_enabled(
-                                        !scanning,
-                                        egui::Button::new(
-                                            egui::RichText::new(if scanning { "..." } else { "↻" })
-                                                .small()
-                                                .color(p.ink_muted),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text(
-                                        "Refresh live Cloud API models & Local Ollama/LM Studio routes",
-                                    )
-                                    .clicked()
-                                {
-                                    self.trigger_cloud_model_discovery();
-                                    self.trigger_local_model_discovery();
-                                }
-
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(if key_ready {
-                                                if active_route.provider == ProviderId::OllamaUrl {
-                                                    "Local"
-                                                } else {
-                                                    "Key OK"
+                                        |ui| {
+                                            ui.set_min_width(120.0);
+                                            for eff in [
+                                                ReasoningEffort::Low,
+                                                ReasoningEffort::Medium,
+                                                ReasoningEffort::High,
+                                                ReasoningEffort::ExtraHigh,
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.effort,
+                                                        eff,
+                                                        eff.label(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ui.close_menu();
                                                 }
-                                            } else {
-                                                "No Key"
-                                            })
-                                            .size(11.5)
-                                            .color(if key_ready { p.teal_fg } else { p.amber_fg }),
-                                        )
-                                        .frame(false),
+                                            }
+                                        },
                                     )
-                                    .on_hover_text("Open Vault, Local AI & API Key Settings")
-                                    .clicked()
-                                {
-                                    self.navigate_to(PrimaryView::Customize);
-                                    self.customize_tab = CustomizeTab::ModelsVault;
-                                }
+                                    .response
+                                    .on_hover_text("Reasoning effort budget");
+                                });
                             });
                         },
                     );
@@ -4466,28 +4471,125 @@ impl CastforgeNativeApp {
                         .size(13.5)
                         .color(p.ink_muted),
                     );
-                    ui.add_space(18.0);
+                    ui.add_space(14.0);
+
+                    // Exact web-preview 2-row Workspace Status & Action Card right above the 3 starter cards
+                    let mut gen_castforge_md = false;
+                    let mut run_verify_gate_now = false;
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let mem_label = if self.agents_doc.exists_on_disk {
+                                "Memory: CASTFORGE.md"
+                            } else {
+                                "Memory: No CASTFORGE.md yet"
+                            };
+                            let has_pkg = self.files.iter().any(|f| f.relative_path == "package.json");
+                            let has_cargo = self.files.iter().any(|f| f.relative_path == "Cargo.toml");
+                            let stack_label = match (has_pkg, has_cargo) {
+                                (true, true) => "JavaScript / Node.js · Rust · egui".to_string(),
+                                (false, true) => "Rust · egui".to_string(),
+                                (true, false) => "JavaScript / Node.js".to_string(),
+                                (false, false) => format!("{} workspace files", self.files.len()),
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}   ·   {}   ·   $0.0001/1k in",
+                                    stack_label, mem_label
+                                ))
+                                .size(12.2)
+                                .color(p.ink_muted),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Generate CASTFORGE.md")
+                                                .size(12.2)
+                                                .color(p.ink),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text(
+                                        "Auto-scan repository manifests and write CASTFORGE.md memory file",
+                                    )
+                                    .clicked()
+                                {
+                                    gen_castforge_md = true;
+                                }
+                                ui.label(
+                                    egui::RichText::new("·").size(12.0).color(p.ink_muted),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Run Verify Gate")
+                                                .size(12.2)
+                                                .color(p.ink),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text(
+                                        "Execute compiler diagnostics and workspace verification checks",
+                                    )
+                                    .clicked()
+                                {
+                                    run_verify_gate_now = true;
+                                }
+                            });
+                        });
+                    if gen_castforge_md {
+                        if let Some(root) = &self.workspace_root {
+                            let content = default_agents_md_template();
+                            match save_agents_md(root, "AGENTS.md", &content) {
+                                Ok(_) => {
+                                    self.agents_doc = load_agents_md(root);
+                                    if let Ok(reloaded) = load_workspace_from_disk(root) {
+                                        self.files = reloaded;
+                                    }
+                                    self.set_notice(
+                                        "Generated and saved CASTFORGE.md project memory.".to_string(),
+                                        false,
+                                    );
+                                }
+                                Err(e) => self.set_notice(e.to_string(), true),
+                            }
+                        }
+                    }
+                    if run_verify_gate_now {
+                        self.drawer_open = true;
+                        self.drawer_tab = DrawerTab::FilesChecks;
+                        self.trigger_diagnostics();
+                    }
+
+                    ui.add_space(12.0);
 
                     let cards: [(StudioIcon, egui::Color32, &str, &str, &str); 3] = [
                         (
                             StudioIcon::Sparkle,
                             egui::Color32::from_rgb(84, 104, 212),
                             "Explore codebase architecture",
-                            "Index workspace files, inspect entry points, and map key modules.",
+                            "Inspect @package.json and @web-preview/server.mjs to map API endpoints and test scripts.",
                             "Inspect the workspace entry points and build configuration to map the architecture.",
                         ),
                         (
                             StudioIcon::ShieldAlert,
                             egui::Color32::from_rgb(22, 148, 134),
                             "Audit diffs & security",
-                            "Inspect modified files for path safety, input validation, and edge cases.",
+                            "Inspect backend handlers for path confinement, command guards, and secret redaction.",
                             "Review modified workspace files for bugs, input validation issues, and edge cases.",
                         ),
                         (
                             StudioIcon::Laptop,
                             egui::Color32::from_rgb(124, 92, 224),
                             "Run tests & self-heal",
-                            "Execute compiler diagnostics and workspace tests, then fix any failures.",
+                            "Execute the workspace test suite and diagnose any failing assertions automatically.",
                             "Run workspace compiler checks and tests, diagnose any failures, and apply minimal surgical fixes.",
                         ),
                     ];
@@ -4505,25 +4607,39 @@ impl CastforgeNativeApp {
                                     .begin(col_ui);
                                 {
                                     let cui = &mut prep.content_ui;
-                                    cui.set_width(cui.available_width());
-                                    cui.set_min_height(118.0);
-                                    let (ic_rect, _) = cui.allocate_exact_size(
-                                        egui::vec2(18.0, 18.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    paint_icon(cui.painter(), ic_rect.center(), 15.0, *icon, *ic_col, p.is_dark);
-                                    cui.add_space(6.0);
-                                    cui.label(
-                                        egui::RichText::new(*title)
-                                            .size(13.2)
-                                            .strong()
-                                            .color(p.ink),
-                                    );
-                                    cui.add_space(4.0);
-                                    cui.label(
-                                        egui::RichText::new(*desc)
-                                            .size(12.0)
-                                            .color(p.ink_muted),
+                                    let card_inner_w = cui.available_width();
+                                    cui.set_width(card_inner_w);
+                                    cui.set_min_height(134.0);
+                                    cui.with_layout(
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |cui| {
+                                            cui.set_width(card_inner_w);
+                                            let (ic_rect, _) = cui.allocate_exact_size(
+                                                egui::vec2(18.0, 18.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            paint_icon(
+                                                cui.painter(),
+                                                ic_rect.center(),
+                                                15.0,
+                                                *icon,
+                                                *ic_col,
+                                                p.is_dark,
+                                            );
+                                            cui.add_space(6.0);
+                                            cui.label(
+                                                egui::RichText::new(*title)
+                                                    .size(13.2)
+                                                    .strong()
+                                                    .color(p.ink),
+                                            );
+                                            cui.add_space(4.0);
+                                            cui.label(
+                                                egui::RichText::new(*desc)
+                                                    .size(12.0)
+                                                    .color(p.ink_muted),
+                                            );
+                                        },
                                     );
                                 }
                                 let sp = prep.allocate_space(col_ui);
@@ -4571,7 +4687,7 @@ impl CastforgeNativeApp {
             });
 
         if let Some(prompt) = starter_prompt_clicked {
-            self.composer_input = prompt;
+            self.handle_composer_submit(Some(prompt));
         }
     }
 
@@ -6774,10 +6890,11 @@ impl CastforgeNativeApp {
             }
         }
 
-        // 3. Aesthetic Safe-Mode Untrusted Workspace Box
+        // 3. Aesthetic Safe-Mode Untrusted Workspace Box (only shown when repo automation/MCP/hook risks exist)
         if self.workspace_root.is_some()
             && !self.workspace_trusted
             && !self.trust_banner_dismissed
+            && !self.workspace_trust_report.findings.is_empty()
         {
             let risk_count = self.workspace_trust_report.findings.len();
             let summary = if risk_count > 0 {
@@ -6797,11 +6914,36 @@ impl CastforgeNativeApp {
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(14, 8))
                     .show(ui, |ui| {
-                        let avail_w = ui.available_width();
-                        ui.allocate_ui(egui::vec2(avail_w, 0.0), |ui| {
-                            flex_space_between(
-                                ui,
-                                560.0,
+                        ui.set_width(ui.available_width());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui.small_button("Stay Safe").clicked() {
+                                self.trust_banner_dismissed = true;
+                            }
+                            if ui.small_button("Inspect Risks").clicked() {
+                                self.customize_tab = CustomizeTab::SafetyGuard;
+                                self.navigate_to(PrimaryView::Customize);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Trust Folder")
+                                            .small()
+                                            .strong()
+                                            .color(palette.canvas),
+                                    )
+                                    .fill(palette.accent)
+                                    .corner_radius(egui::CornerRadius::same(6)),
+                                )
+                                .clicked()
+                            {
+                                self.trust_active_workspace();
+                            }
+
+                            let left_w = (ui.available_width() - 8.0).max(100.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_w, 22.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     let (ic_rect, _) = ui.allocate_exact_size(
@@ -6829,36 +6971,14 @@ impl CastforgeNativeApp {
                                                     .color(palette.amber_fg),
                                             );
                                         });
-                                    ui.label(
-                                        egui::RichText::new(summary)
-                                            .size(12.2)
-                                            .color(palette.ink),
-                                    );
-                                },
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if ui.small_button("Stay Safe").clicked() {
-                                        self.trust_banner_dismissed = true;
-                                    }
-                                    if ui.small_button("Inspect Risks").clicked() {
-                                        self.customize_tab = CustomizeTab::SafetyGuard;
-                                        self.navigate_to(PrimaryView::Customize);
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Trust Folder")
-                                                    .small()
-                                                    .strong()
-                                                    .color(palette.canvas),
-                                            )
-                                            .fill(palette.accent)
-                                            .corner_radius(egui::CornerRadius::same(6)),
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(summary)
+                                                .size(12.2)
+                                                .color(palette.ink),
                                         )
-                                        .clicked()
-                                    {
-                                        self.trust_active_workspace();
-                                    }
+                                        .truncate(),
+                                    );
                                 },
                             );
                         });
@@ -7224,10 +7344,17 @@ fn parse_search_path_and_line(raw: &str) -> (String, Option<usize>) {
 }
 
 fn compact_model_label(display_name: &str, model_slug: &str) -> String {
-    let raw = if !model_slug.trim().is_empty() {
+    let cleaned_display = display_name
+        .split(" (")
+        .next()
+        .unwrap_or(display_name)
+        .trim();
+    let raw = if !cleaned_display.is_empty() {
+        cleaned_display
+    } else if !model_slug.trim().is_empty() {
         model_slug.rsplit('/').next().unwrap_or(model_slug)
     } else {
-        display_name
+        "Castforge Local Engine"
     };
     if raw.len() > 26 {
         format!("{}…", &raw[..25])

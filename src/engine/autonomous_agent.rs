@@ -618,6 +618,127 @@ pub async fn run_autonomous_v3_mission_with_control(
         }
     }
 
+    // 0. Built-in Castforge Local Engine (100% offline zero-key Rust BM25 + File Inspection + Compiler Diagnostics)
+    if route.id == "castforge-local"
+        || route.custom_endpoint.as_deref() == Some("builtin::local")
+        || route.model_slug.eq_ignore_ascii_case("Castforge Local Engine")
+    {
+        emit_trace(
+            &trace_tx,
+            "Castforge Local Engine",
+            None,
+            1,
+            "search_repo",
+            "done",
+            format!(
+                "BM25 scanned {} indexed workspace files ({}ms)",
+                repo_index.files.len(),
+                repo_index.index_duration_ms
+            ),
+            repo_index.files.first().map(|f| f.relative_path.clone()),
+            None,
+        );
+
+        let top_hits = repo_index.query_bm25(brief, 6);
+        let mut hit_lines = Vec::new();
+        for h in &top_hits {
+            emit_trace(
+                &trace_tx,
+                "Castforge Local Engine",
+                None,
+                1,
+                "read_file_lines",
+                "done",
+                format!("Inspected {} ({} lines, BM25 {:.2})", h.relative_path, h.line_count, h.score),
+                Some(h.relative_path.clone()),
+                None,
+            );
+            let syms = if h.matched_symbols.is_empty() {
+                "core module".to_string()
+            } else {
+                h.matched_symbols.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            };
+            hit_lines.push(format!(
+                "- **`{}`** ({} lines · score `{:.2}`) — `{}`",
+                h.relative_path, h.line_count, h.score, syms
+            ));
+        }
+
+        if hit_lines.is_empty() {
+            for f in repo_index.files.iter().take(5) {
+                hit_lines.push(format!(
+                    "- **`{}`** ({} lines · `{}`)",
+                    f.relative_path, f.line_count, f.language
+                ));
+            }
+        }
+
+        let diagnostics =
+            run_workspace_diagnostics_async(workspace_root, Some(&control.cancel)).await;
+        emit_trace(
+            &trace_tx,
+            "Castforge Local Engine",
+            None,
+            2,
+            "run_diagnostics",
+            if diagnostics.error_count == 0 { "done" } else { "error" },
+            format!(
+                "{}: {} error(s), {} warning(s)",
+                diagnostics.tool_used, diagnostics.error_count, diagnostics.warning_count
+            ),
+            None,
+            Some(diagnostics.raw_summary.clone()),
+        );
+
+        let summary = format!(
+            "### Castforge Local Engine — Workspace Analysis\n\n\
+            **Prompt:** `{}`\n\n\
+            #### Top Ranked Modules (BM25 Index · {} files in {}ms)\n{}\n\n\
+            #### Compiler & Verification Gate (`{}`)\n\
+            - **Status:** {} (`{} error(s)`, `{} warning(s)`)\n\
+            - **Summary:** {}\n\n\
+            > *Running on **Castforge Local Engine** (100% offline Rust BM25 + compiler diagnostics). To enable live cloud LLM token streaming and autonomous multi-file synthesis, unlock your API keys in **Customize → Models & Vault** or start a local **Ollama / LM Studio** server.*",
+            brief.lines().next().unwrap_or(brief),
+            repo_index.files.len(),
+            repo_index.index_duration_ms,
+            if hit_lines.is_empty() {
+                "- Workspace root indexed cleanly.".to_string()
+            } else {
+                hit_lines.join("\n")
+            },
+            diagnostics.tool_used,
+            if diagnostics.error_count == 0 { "PASSED" } else { "NEEDS ATTENTION" },
+            diagnostics.error_count,
+            diagnostics.warning_count,
+            diagnostics.raw_summary
+        );
+
+        if let Some(stx) = &control.stream_tx {
+            let _ = stx.send(StreamDelta::Text(summary.clone()));
+        }
+
+        return Ok(AutonomousMissionOutcome {
+            model_used: "Castforge Local Engine".to_string(),
+            architecture_summary: summary,
+            tasks: Vec::new(),
+            edited_files: Vec::new(),
+            swarm_results: Vec::new(),
+            verification_notes: vec![format!(
+                "Local Rust BM25 index ({} files, {}ms) + {} check completed.",
+                repo_index.files.len(),
+                repo_index.index_duration_ms,
+                diagnostics.tool_used
+            )],
+            diagnostics,
+            total_usage,
+            self_heal_attempts: 0,
+            web_citations_count,
+            mcp_tools_available,
+            plan_only,
+            reasoning_trace: None,
+        });
+    }
+
     // 1. REAL Read-Only Plan Mode: uses read-only tools (search/grep/read/diagnostics) to inspect actual files first!
     if plan_only {
         emit_trace(

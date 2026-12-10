@@ -237,25 +237,27 @@ pub fn apply_workbench_theme(ctx: &egui::Context, mode: ThemeMode) {
 
     visuals.widgets.inactive.bg_fill = p.surface;
     visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(0.75_f32, p.border);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.inactive.fg_stroke.color = p.ink;
-    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(7);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
 
     visuals.widgets.hovered.bg_fill = p.surface_subtle;
     visuals.widgets.hovered.weak_bg_fill = p.surface_subtle;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.hovered.fg_stroke.color = p.ink;
-    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(7);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
 
     visuals.widgets.active.bg_fill = p.surface_subtle;
+    visuals.widgets.active.weak_bg_fill = p.surface_subtle;
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.fg_stroke.color = p.ink;
-    visuals.widgets.active.corner_radius = egui::CornerRadius::same(7);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
 
     visuals.widgets.open.bg_fill = p.surface_subtle;
+    visuals.widgets.open.weak_bg_fill = p.surface_subtle;
     visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
     visuals.widgets.open.fg_stroke.color = p.ink;
-    visuals.widgets.open.corner_radius = egui::CornerRadius::same(7);
+    visuals.widgets.open.corner_radius = egui::CornerRadius::same(8);
 
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.noninteractive.fg_stroke.color = p.ink;

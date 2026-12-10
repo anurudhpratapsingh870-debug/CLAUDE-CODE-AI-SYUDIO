@@ -231,6 +231,15 @@ pub fn default_model_routes() -> Vec<ModelRoute> {
             custom_endpoint: None,
         },
         ModelRoute {
+            id: "castforge-local".to_string(),
+            display_name: "Castforge Local Engine".to_string(),
+            provider: ProviderId::OllamaUrl,
+            model_slug: "Castforge Local Engine".to_string(),
+            role_specialty: "Built-In Rust BM25 + Local Analysis & Scaffolding".to_string(),
+            supports_prompt_cache: false,
+            custom_endpoint: Some("builtin::local".to_string()),
+        },
+        ModelRoute {
             id: "ollama-qwen-coder".to_string(),
             display_name: "Local Ollama (Qwen2.5-Coder)".to_string(),
             provider: ProviderId::OllamaUrl,
