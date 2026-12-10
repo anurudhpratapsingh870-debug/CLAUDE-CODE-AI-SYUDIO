@@ -101,7 +101,7 @@ fn parse_cli_options(raw_args: &[String], default_effort: ReasoningEffort) -> Cl
                     continue;
                 }
             }
-            "--dir" | "-C" => {
+            "--dir" | "-C" | "--workspace" => {
                 if let Some(val) = raw_args.get(i + 1) {
                     opts.workspace_override = Some(PathBuf::from(val));
                     i += 2;
@@ -113,7 +113,15 @@ fn parse_cli_options(raw_args: &[String], default_effort: ReasoningEffort) -> Cl
                 i += 1;
                 continue;
             }
-            _ => {}
+            _ => {
+                if let Some(val) = arg.strip_prefix("--workspace=").or_else(|| arg.strip_prefix("--dir=")) {
+                    if !val.trim().is_empty() {
+                        opts.workspace_override = Some(PathBuf::from(val));
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
         }
         opts.positional.push(raw_args[i].clone());
         i += 1;
@@ -126,9 +134,15 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let default_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-    if args.is_empty() || args[0].starts_with("--") && args[0] != "--bench" {
-        let opts = parse_cli_options(&args, ReasoningEffort::Medium);
-        let root = opts.workspace_override.clone().unwrap_or(default_root);
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) || args.first().map(|s| s.as_str()) == Some("help") {
+        print_help();
+        return;
+    }
+
+    let opts = parse_cli_options(&args, ReasoningEffort::Medium);
+    let root = opts.workspace_override.clone().unwrap_or(default_root);
+
+    if opts.positional.is_empty() {
         run_interactive_repl(
             root,
             opts.route_idx,
@@ -140,15 +154,15 @@ async fn main() {
         return;
     }
 
-    match args[0].as_str() {
+    let subcmd = opts.positional[0].as_str();
+    let sub_pos = &opts.positional[1..];
+    match subcmd {
         "run" => {
-            let opts = parse_cli_options(&args[1..], ReasoningEffort::Medium);
-            let brief = opts.positional.join(" ");
+            let brief = sub_pos.join(" ");
             if brief.trim().is_empty() {
                 eprintln!("Usage: castforge run [--model <id>] [--effort <low|medium|high|extra-high>] [--mode <plan|ask|auto>] [--web] \"<mission>\"");
                 std::process::exit(1);
             }
-            let root = opts.workspace_override.unwrap_or(default_root);
             let mode = opts.permission_mode.unwrap_or(PermissionMode::Ask);
             execute_cli_mission(
                 &root,
@@ -163,33 +177,30 @@ async fn main() {
             .await;
         }
         "swarm" => {
-            let opts = parse_cli_options(&args[1..], ReasoningEffort::High);
-            let brief = opts.positional.join(" ");
+            let swarm_opts = parse_cli_options(&args, ReasoningEffort::High);
+            let brief = sub_pos.join(" ");
             if brief.trim().is_empty() {
                 eprintln!("Usage: castforge swarm [--model <id>] [--effort <high|extra-high>] [--web] \"<mission>\"");
                 std::process::exit(1);
             }
-            let root = opts.workspace_override.unwrap_or(default_root);
             execute_cli_mission(
                 &root,
                 None,
                 &brief,
-                opts.route_idx,
-                opts.effort,
-                opts.enable_web_search,
+                swarm_opts.route_idx,
+                swarm_opts.effort,
+                swarm_opts.enable_web_search,
                 PermissionMode::Auto,
                 true,
             )
             .await;
         }
         "plan" => {
-            let opts = parse_cli_options(&args[1..], ReasoningEffort::Medium);
-            let brief = opts.positional.join(" ");
+            let brief = sub_pos.join(" ");
             if brief.trim().is_empty() {
                 eprintln!("Usage: castforge plan [--model <id>] [--effort <low|medium|high|extra-high>] [--web] \"<brief>\"");
                 std::process::exit(1);
             }
-            let root = opts.workspace_override.unwrap_or(default_root);
             execute_cli_mission(
                 &root,
                 None,
@@ -203,13 +214,13 @@ async fn main() {
             .await;
         }
         "bench" | "--bench" => {
-            print_investor_benchmark(&default_root);
+            print_investor_benchmark(&root);
         }
         "workflows" | "workflow" => {
-            handle_cli_workflows(&default_root, &args[1..]).await;
+            handle_cli_workflows(&root, sub_pos).await;
         }
         "index" => {
-            let index = LargeRepoIndex::build(&default_root, None);
+            let index = LargeRepoIndex::build(&root, None);
             println!(
                 "Indexed {} files in {}ms (merkle={:016x}, skipped {} secret files)",
                 index.files.len(),
@@ -217,8 +228,8 @@ async fn main() {
                 index.merkle_root_hash,
                 index.skipped_secret_files
             );
-            if args.len() > 1 {
-                let q = args[1..].join(" ");
+            if !sub_pos.is_empty() {
+                let q = sub_pos.join(" ");
                 for hit in index.query_bm25(&q, 12) {
                     println!(
                         "  {:6.2}  {} ({}L) {:?}",
@@ -228,23 +239,23 @@ async fn main() {
             }
         }
         "mcp" => {
-            print_mcp_status(&default_root).await;
+            print_mcp_status(&root).await;
         }
         "hooks" => {
-            print_hooks(&default_root);
+            print_hooks(&root);
         }
         "memory" => {
-            if args.get(1).map(|s| s.as_str()) == Some("init") {
-                match save_agents_md(&default_root, "AGENTS.md", &default_agents_md_template()) {
+            if sub_pos.first().map(|s| s.as_str()) == Some("init") {
+                match save_agents_md(&root, "AGENTS.md", &default_agents_md_template()) {
                     Ok(p) => println!("Created {}", p.display()),
                     Err(e) => eprintln!("Failed writing AGENTS.md: {}", e),
                 }
             } else {
-                print_memory(&default_root);
+                print_memory(&root);
             }
         }
         "check" => {
-            let report = run_workspace_diagnostics_async(&default_root, None).await;
+            let report = run_workspace_diagnostics_async(&root, None).await;
             println!("[{}] {}", report.tool_used, report.raw_summary);
             for d in report.diagnostics {
                 println!(
@@ -254,10 +265,10 @@ async fn main() {
             }
         }
         "diff" => {
-            print_git_diff(&default_root).await;
+            print_git_diff(&root).await;
         }
         "checkpoints" => {
-            let list = load_checkpoints(&default_root);
+            let list = load_checkpoints(&root);
             if list.is_empty() {
                 println!("No checkpoints saved yet.");
             } else {
@@ -270,13 +281,13 @@ async fn main() {
             }
         }
         "restore" => {
-            let Some(target_id) = args.get(1) else {
+            let Some(target_id) = sub_pos.first() else {
                 eprintln!("Usage: castforge restore <checkpoint-id>");
                 std::process::exit(1);
             };
-            let list = load_checkpoints(&default_root);
+            let list = load_checkpoints(&root);
             if let Some(cp) = list.iter().find(|c| c.id == *target_id) {
-                match restore_checkpoint(&default_root, cp) {
+                match restore_checkpoint(&root, cp) {
                     Ok(files) => println!(
                         "Restored checkpoint '{}' ({} workspace files).",
                         cp.label,
@@ -289,19 +300,15 @@ async fn main() {
             }
         }
         "vault" => {
-            handle_cli_vault(&default_root, &args[1..]);
+            handle_cli_vault(&root, sub_pos);
         }
         "doctor" => {
-            run_doctor(&default_root).await;
+            run_doctor(&root).await;
         }
         "serve" => {
-            let opts = parse_cli_options(&args[1..], ReasoningEffort::Medium);
-            let root = opts.workspace_override.unwrap_or(default_root);
             run_headless_http_server(root).await;
         }
         "audit-backend" | "audit" => {
-            let opts = parse_cli_options(&args[1..], ReasoningEffort::Medium);
-            let root = opts.workspace_override.unwrap_or(default_root);
             run_live_backend_post_build_audit(&root).await;
         }
         _ => {
@@ -2113,5 +2120,28 @@ mod tests {
         assert!(parsed.enable_web_search);
         assert_eq!(parsed.positional.join(" "), "Fix retry loop");
         assert!(parsed.route_idx > 0);
+    }
+
+    #[test]
+    fn parses_workspace_flags_with_subcommands() {
+        let raw = vec![
+            "doctor".into(),
+            "--workspace".into(),
+            "/tmp/audit-ws".into(),
+        ];
+        let parsed = parse_cli_options(&raw, ReasoningEffort::Medium);
+        assert_eq!(parsed.positional, vec!["doctor".to_string()]);
+        assert_eq!(
+            parsed.workspace_override.as_deref(),
+            Some(Path::new("/tmp/audit-ws"))
+        );
+
+        let raw_eq = vec!["--workspace=/tmp/other-ws".into(), "check".into()];
+        let parsed_eq = parse_cli_options(&raw_eq, ReasoningEffort::Medium);
+        assert_eq!(parsed_eq.positional, vec!["check".to_string()]);
+        assert_eq!(
+            parsed_eq.workspace_override.as_deref(),
+            Some(Path::new("/tmp/other-ws"))
+        );
     }
 }

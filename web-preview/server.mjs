@@ -42,6 +42,15 @@ import {
 } from './backend/workspace.mjs';
 import { probeMcpServer, callMcpServerTool } from './backend/mcp.mjs';
 import { createAgentRuntime, MODEL_CATALOG, validateFileSyntax } from './backend/agent.mjs';
+import {
+  loadProjectMemory,
+  saveProjectMemory,
+  generateProjectContextMarkdown,
+  getWorkspaceCodeIntel,
+  runWorkspaceVerificationGate,
+  analyzeWorkspaceHealth,
+} from './backend/intelligence.mjs';
+import { runMultiAgentOrchestration } from './backend/orchestrator.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_WORKSPACE = process.env.CASTFORGE_WORKSPACE
@@ -74,7 +83,9 @@ function readJsonBody(req, maxBytes = 1024 * 1024) {
       size += chunk.length;
       if (size > maxBytes) {
         req.destroy();
-        reject(new Error('Request payload too large.'));
+        const err = new Error('Request payload too large.');
+        err.statusCode = 413;
+        reject(err);
         return;
       }
       raw += chunk.toString('utf8');
@@ -225,8 +236,11 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
           maxContextTokens: m.maxContextTokens,
           supportsTools: m.supportsTools,
           supportsVision: m.supportsVision,
+          costPer1kInput: m.costPer1kInput || 0,
+          costPer1kOutput: m.costPer1kOutput || 0,
           ready: m.protocol === 'ollama' || Boolean(vault.resolveProviderSecret(m.providerKey)),
         }));
+        const projectMemory = loadProjectMemory(workspaceRoot);
         return sendJson(res, 200, {
           ok: true,
           native_desktop: true,
@@ -254,6 +268,13 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
           settings: loadSettings(workspaceRoot),
           tasks: loadTasks(workspaceRoot),
           telemetry: loadTelemetry(workspaceRoot),
+          projectMemory: {
+            hasMemory: projectMemory.hasMemory,
+            activePath: projectMemory.activePath,
+            activeSafe: projectMemory.activeSafe,
+            detected: projectMemory.detected,
+            stack: projectMemory.stack,
+          },
           models,
           vault: vaultSummary,
         });
@@ -531,20 +552,27 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
           Connection: 'keep-alive',
         });
         let activeRunId = null;
+        let finished = false;
         const onDisconnect = () => {
-          if (activeRunId && !res.writableEnded) {
+          if (activeRunId && !finished) {
             agent.cancelRun(activeRunId);
           }
         };
         res.on('close', onDisconnect);
+        req.on('aborted', onDisconnect);
         const writeEvent = (event, payload) => {
           if (event === 'start' && payload.runId) activeRunId = payload.runId;
-          if (res.writableEnded) return;
+          if (event === 'done') finished = true;
+          if (res.writableEnded || res.destroyed) return;
           res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
         };
-        await agent.runAgentMission(body, writeEvent);
-        res.off('close', onDisconnect);
-        if (!res.writableEnded) res.end();
+        try {
+          await agent.runAgentMission(body, writeEvent);
+        } finally {
+          res.off('close', onDisconnect);
+          req.off('aborted', onDisconnect);
+          if (!res.writableEnded) res.end();
+        }
         return;
       }
 
@@ -650,8 +678,16 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
         }
         const body = await readJsonBody(req);
         const workflows = loadWorkflows(workspaceRoot);
-        const wf = workflows.find((w) => w.id === body.id) || workflows[0];
-        if (!wf) return sendJson(res, 404, { ok: false, error: 'Workflow not found.' });
+        const requestedId = body.id ? String(body.id).trim() : '';
+        const wf = requestedId
+          ? workflows.find((w) => w.id === requestedId)
+          : workflows[0];
+        if (!wf) {
+          return sendJson(res, 404, {
+            ok: false,
+            error: requestedId ? `Workflow '${requestedId}' not found.` : 'Workflow not found.',
+          });
+        }
         const nodeResults = [];
         let overallOk = true;
         for (const node of wf.nodes || []) {
@@ -764,13 +800,76 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
         return sendJson(res, 200, { ok: true, message: 'Locked session vault secrets.' });
       }
 
+      /* ---- PROJECT MEMORY, CODE INTELLIGENCE & VERIFICATION GATE ---- */
+      if (method === 'GET' && urlPath === '/api/project-context') {
+        return sendJson(res, 200, loadProjectMemory(workspaceRoot));
+      }
+
+      if (method === 'POST' && urlPath === '/api/project-context') {
+        const body = await readJsonBody(req);
+        const out = saveProjectMemory(workspaceRoot, body.path || 'CASTFORGE.md', body.content || '');
+        return sendJson(res, out.blocked ? 403 : 200, out);
+      }
+
+      if (method === 'POST' && urlPath === '/api/project-context/generate') {
+        const body = await readJsonBody(req);
+        const generated = generateProjectContextMarkdown(workspaceRoot);
+        if (body.save === false) {
+          return sendJson(res, 200, { ok: true, ...generated });
+        }
+        const saved = saveProjectMemory(workspaceRoot, body.path || 'CASTFORGE.md', generated.markdown);
+        return sendJson(res, saved.blocked ? 403 : 200, {
+          ...saved,
+          markdown: generated.markdown,
+          stack: generated.stack,
+        });
+      }
+
+      if (method === 'GET' && urlPath === '/api/code-intel') {
+        const target = parsedUrl.searchParams.get('path') || '';
+        return sendJson(res, 200, getWorkspaceCodeIntel(workspaceRoot, target));
+      }
+
+      if (method === 'POST' && urlPath === '/api/verify-workspace') {
+        const body = await readJsonBody(req);
+        const focusFiles = Array.isArray(body.focusFiles) ? body.focusFiles.map(String) : [];
+        const skipShellTests = body.skipShellTests === true;
+        const gate = await runWorkspaceVerificationGate(workspaceRoot, { focusFiles, skipShellTests });
+        return sendJson(res, 200, gate);
+      }
+
+      if (method === 'GET' && urlPath === '/api/project-health') {
+        const threshold = Number(parsedUrl.searchParams.get('largeFileThreshold') || 450);
+        return sendJson(res, 200, analyzeWorkspaceHealth(workspaceRoot, {
+          largeFileThreshold: Number.isFinite(threshold) && threshold >= 50 ? threshold : 450,
+        }));
+      }
+
+      if (method === 'POST' && urlPath === '/api/orchestrate') {
+        const body = await readJsonBody(req);
+        const result = await runMultiAgentOrchestration(workspaceRoot, vault, agent, {
+          goal: body.goal || body.prompt || '',
+          mode: body.mode || 'plan-verify',
+          effort: body.effort || 'Medium',
+          ownedFiles: Array.isArray(body.ownedFiles) ? body.ownedFiles : [],
+          skipShellTests: body.skipShellTests === true,
+        });
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+
       if (urlPath.startsWith('/api/')) {
         return sendJson(res, 404, { ok: false, error: `Unknown API route: ${method} ${urlPath}` });
       }
 
       /* ---- CONFINED WORKSPACE PREVIEW SERVER (/preview/...) ---- */
       if (urlPath === '/preview' || urlPath.startsWith('/preview/')) {
-        const rawSub = decodeURIComponent(urlPath.slice('/preview'.length).replace(/^\/+/, ''));
+        let rawSub = '';
+        try {
+          rawSub = decodeURIComponent(urlPath.slice('/preview'.length).replace(/^\/+/, ''));
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end('Malformed preview path');
+        }
         const cleanSub = rawSub || 'index.html';
         if (cleanSub === '.git' || cleanSub.startsWith('.git/')) {
           res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -778,9 +877,11 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
         }
         let targetAbs;
         try {
-          targetAbs = resolveConfinedPath(workspaceRoot, cleanSub, { forWrite: false }).absPath;
+          const resolved = resolveConfinedPath(workspaceRoot, cleanSub, { forWrite: false });
+          targetAbs = resolved.absPath;
           if (fs.existsSync(targetAbs) && fs.statSync(targetAbs).isDirectory()) {
-            targetAbs = path.join(targetAbs, 'index.html');
+            const indexRel = `${resolved.relPath.replace(/\/+$/, '')}/index.html`.replace(/^\/+/, '');
+            targetAbs = resolveConfinedPath(workspaceRoot, indexRel, { forWrite: false }).absPath;
           }
         } catch (err) {
           res.writeHead(String(err.message || '').includes('secret') ? 403 : 400, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -811,7 +912,17 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
       res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
       fs.createReadStream(safePath).pipe(res);
     } catch (err) {
-      const code = err.code === 'CONFLICT' ? 409 : 400;
+      if (res.headersSent) {
+        if (!res.writableEnded) {
+          const msg = err?.message || 'Stream interrupted.';
+          try {
+            res.write(`event: done\ndata: ${JSON.stringify({ ok: false, status: 'FAILED', prose: msg, error: msg })}\n\n`);
+          } catch { /* ignore */ }
+          res.end();
+        }
+        return;
+      }
+      const code = err.statusCode || (err.code === 'CONFLICT' ? 409 : 400);
       return sendJson(res, code, { ok: false, error: err.message || 'Server error.' });
     }
   });

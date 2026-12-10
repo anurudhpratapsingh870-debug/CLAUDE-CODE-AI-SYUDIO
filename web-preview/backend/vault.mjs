@@ -57,15 +57,23 @@ export function createVaultManager(workspaceRoot) {
   const unlockedSecrets = new Map();
   let failedPinAttempts = 0;
 
+  function listConfiguredEnvProviders() {
+    return Object.entries(PROVIDER_KEY_TO_ENV)
+      .filter(([, envName]) => {
+        const val = process.env[envName] ? process.env[envName].trim() : '';
+        return Boolean(val) && !/^(?:MY_[A-Z0-9_]*API_KEY|YOUR_[A-Z0-9_]*KEY|REPLACE_ME|CHANGEME)$/i.test(val);
+      })
+      .map(([k]) => k);
+  }
+
   function readSummary() {
     const vp = vaultPath();
+    const envProviders = listConfiguredEnvProviders();
     if (!fs.existsSync(vp)) {
       return {
         exists: false,
         unlocked_providers: Array.from(unlockedSecrets.keys()),
-        env_providers: Object.entries(PROVIDER_KEY_TO_ENV)
-          .filter(([, envName]) => Boolean(process.env[envName] && process.env[envName].trim()))
-          .map(([k]) => k),
+        env_providers: envProviders,
       };
     }
     try {
@@ -79,12 +87,10 @@ export function createVaultManager(workspaceRoot) {
         providers_present: Array.isArray(v.providers_present) ? v.providers_present : [],
         updated_at: v.updated_at || '',
         unlocked_providers: Array.from(unlockedSecrets.keys()),
-        env_providers: Object.entries(PROVIDER_KEY_TO_ENV)
-          .filter(([, envName]) => Boolean(process.env[envName] && process.env[envName].trim()))
-          .map(([k]) => k),
+        env_providers: envProviders,
       };
     } catch {
-      return { exists: false, unlocked_providers: [], env_providers: [] };
+      return { exists: false, unlocked_providers: [], env_providers: envProviders };
     }
   }
 
@@ -101,7 +107,7 @@ export function createVaultManager(workspaceRoot) {
     }
   }
 
-  function encryptSecret({ provider, apiKey, pin, passphrase = '', iterations = DEFAULT_PBKDF2_ITERATIONS }) {
+  function encryptSecret({ provider, apiKey, pin, passphrase = '', iterations = DEFAULT_PBKDF2_ITERATIONS, overwrite = false }) {
     const trimmedPin = String(pin || '').trim();
     const trimmedPass = String(passphrase || '').trim();
     const trimmedKey = String(apiKey || '').trim();
@@ -122,7 +128,13 @@ export function createVaultManager(workspaceRoot) {
         const { map } = decryptVaultPayload(existing, trimmedPin, trimmedPass);
         Object.assign(payloadObj, map, { [prov]: trimmedKey });
       } catch {
-        // New PIN creates fresh vault payload
+        if (!overwrite) {
+          return {
+            status: 403,
+            ok: false,
+            error: 'Existing encrypted vault could not be unlocked with that PIN/passphrase. Enter your current PIN to add a key safely without erasing existing keys.',
+          };
+        }
       }
     }
 
@@ -149,9 +161,14 @@ export function createVaultManager(workspaceRoot) {
       updated_at: new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
     };
 
-    const tmp = `${vp}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(vaultOut, null, 2));
-    fs.renameSync(tmp, vp);
+    const tmp = `${vp}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(vaultOut, null, 2), { mode: 0o600 });
+      fs.renameSync(tmp, vp);
+    } catch (err) {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+      throw err;
+    }
 
     // Keep unlocked in server memory for immediate live LLM usage
     for (const [k, v] of Object.entries(payloadObj)) {

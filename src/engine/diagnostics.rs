@@ -103,15 +103,44 @@ async fn run_async_diag_cmd(
     }
 }
 
+fn resolve_cargo_program() -> String {
+    let mut candidate_paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let exe_name = if cfg!(target_os = "windows") {
+            "cargo.exe"
+        } else {
+            "cargo"
+        };
+        for dir in std::env::split_paths(&path_var) {
+            candidate_paths.push(dir.join(exe_name));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let exe_name = if cfg!(target_os = "windows") {
+            "cargo.exe"
+        } else {
+            "cargo"
+        };
+        candidate_paths.push(std::path::PathBuf::from(home).join(".cargo").join("bin").join(exe_name));
+    }
+    for cand in candidate_paths {
+        if cand.is_file() {
+            return cand.to_string_lossy().to_string();
+        }
+    }
+    "cargo".to_string()
+}
+
 /// Non-blocking async compiler diagnostics check with timeout & cancellation (`kill_on_drop`).
 pub async fn run_workspace_diagnostics_async(
     workspace_root: &Path,
     cancel: Option<&AtomicBool>,
 ) -> DiagnosticsReport {
     if workspace_root.join("Cargo.toml").exists() {
+        let cargo_prog = resolve_cargo_program();
         return match run_async_diag_cmd(
             workspace_root,
-            "cargo",
+            &cargo_prog,
             &["check", "--message-format=short", "--color=never"],
             75,
             cancel,
@@ -533,9 +562,10 @@ pub fn run_workspace_diagnostics(workspace_root: &Path) -> DiagnosticsReport {
 
 /// Runs the workspace's unit test suite (`cargo test`, `pytest`, `go test`, or `npm test`) for SWE-bench verification.
 pub fn run_workspace_test_suite(workspace_root: &Path) -> DiagnosticsReport {
+    let cargo_prog = resolve_cargo_program();
     let (tool_label, program, args): (&str, &str, &[&str]) =
         if workspace_root.join("Cargo.toml").exists() {
-            ("cargo test", "cargo", &["test", "--color=never"])
+            ("cargo test", cargo_prog.as_str(), &["test", "--color=never"])
         } else if workspace_root.join("pyproject.toml").exists()
             || workspace_root.join("pytest.ini").exists()
             || workspace_root.join("requirements.txt").exists()
@@ -687,7 +717,8 @@ fn run_python_check(workspace_root: &Path) -> DiagnosticsReport {
 }
 
 fn run_cargo_check(workspace_root: &Path) -> DiagnosticsReport {
-    let mut cmd = Command::new("cargo");
+    let cargo_prog = resolve_cargo_program();
+    let mut cmd = Command::new(&cargo_prog);
     cmd.args(["check", "--message-format=short", "--color=never"])
         .current_dir(workspace_root)
         .env_remove("GEMINI_API_KEY")

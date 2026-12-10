@@ -134,9 +134,15 @@ export function validateOutboundUrl(rawUrl, { allowLocalhost = false } = {}) {
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (!host) return { ok: false, error: 'Missing hostname.' };
 
-  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0' || host.endsWith('.localhost');
+  const isLoopback =
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '::' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.localhost');
   if (isLoopback) {
-    if (allowLocalhost) return { ok: true, url: parsed.toString() };
+    if (allowLocalhost && host !== '0.0.0.0' && host !== '::') return { ok: true, url: parsed.toString() };
     return { ok: false, error: `Blocked loopback network target: ${host}` };
   }
 
@@ -145,15 +151,40 @@ export function validateOutboundUrl(rawUrl, { allowLocalhost = false } = {}) {
     return { ok: false, error: `Blocked cloud metadata endpoint: ${host}` };
   }
 
-  // Block RFC1918 private IPv4 and IPv6 ULA ranges
+  const isPrivateIpv4 = (a, b) =>
+    a === 10 ||
+    a === 127 ||
+    a === 0 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127);
+
+  // Block RFC1918, loopback, link-local, and CGNAT IPv4 ranges
   const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4) {
     const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a === 127 || a === 0) {
+    if (isPrivateIpv4(a, b)) {
       return { ok: false, error: `Blocked private network address: ${host}` };
     }
   }
-  if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) {
+
+  // Block IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1 -> ::ffff:7f00:1 or ::ffff:a9fe:a9fe)
+  if (host.includes('::ffff:') || /^0*:0*:0*:0*:0*:ffff:/i.test(host)) {
+    const mappedHex = host.match(/ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const a = (hi >> 8) & 0xff;
+      const b = hi & 0xff;
+      if (isPrivateIpv4(a, b)) {
+        return { ok: false, error: `Blocked IPv4-mapped private IPv6 address: ${host}` };
+      }
+    } else {
+      return { ok: false, error: `Blocked IPv4-mapped IPv6 address: ${host}` };
+    }
+  }
+
+  if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:') || host.startsWith('::')) {
     return { ok: false, error: `Blocked private IPv6 address: ${host}` };
   }
 
@@ -298,18 +329,22 @@ export function executeSandboxedCommand(
 
     child.stdout.on('data', (chunk) => {
       const text = chunk.toString('utf8');
-      emitChunk('stdout', text);
       if (stdout.length < maxCaptureBytes) {
-        stdout += text.slice(0, maxCaptureBytes - stdout.length);
+        const slice = text.slice(0, maxCaptureBytes - stdout.length);
+        stdout += slice;
+        emitChunk('stdout', slice);
+        if (slice.length < text.length) truncated = true;
       } else {
         truncated = true;
       }
     });
     child.stderr.on('data', (chunk) => {
       const text = chunk.toString('utf8');
-      emitChunk('stderr', text);
       if (stderr.length < maxCaptureBytes) {
-        stderr += text.slice(0, maxCaptureBytes - stderr.length);
+        const slice = text.slice(0, maxCaptureBytes - stderr.length);
+        stderr += slice;
+        emitChunk('stderr', slice);
+        if (slice.length < text.length) truncated = true;
       } else {
         truncated = true;
       }

@@ -118,16 +118,50 @@ function callBuiltinTool(workspaceRoot, command, toolName, args = {}) {
   return { ok: false, error: `Unknown builtin server: ${command}` };
 }
 
-function createPooledStdioSession(workspaceRoot, commandStr) {
-  const tokens = tokenizeCommand(String(commandStr || '').trim());
+function sanitizeExtraEnv(rawEnv) {
+  if (!rawEnv || typeof rawEnv !== 'object' || Array.isArray(rawEnv)) return {};
+  const clean = {};
+  for (const [k, v] of Object.entries(rawEnv)) {
+    if (typeof k === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && v !== undefined && v !== null) {
+      clean[k] = String(v);
+    }
+  }
+  return clean;
+}
+
+export function resolveStdioSpec(server) {
+  const cmd = String(server?.command || '').trim();
+  const extraEnv = sanitizeExtraEnv(server?.env);
+  if (!cmd) {
+    throw new Error('Empty MCP stdio command.');
+  }
+  if (Array.isArray(server?.args) && server.args.length > 0) {
+    const argv = [cmd, ...server.args.map((a) => String(a))];
+    return {
+      bin: argv[0],
+      args: argv.slice(1),
+      extraEnv,
+      poolKeyTail: `${JSON.stringify(argv)}::${JSON.stringify(extraEnv)}`,
+    };
+  }
+  const tokens = tokenizeCommand(cmd);
   if (tokens.length === 0) {
     throw new Error('Empty MCP stdio command.');
   }
-  const [bin, ...args] = tokens;
+  return {
+    bin: tokens[0],
+    args: tokens.slice(1),
+    extraEnv,
+    poolKeyTail: `${JSON.stringify(tokens)}::${JSON.stringify(extraEnv)}`,
+  };
+}
+
+function createPooledStdioSession(workspaceRoot, spec) {
+  const { bin, args, extraEnv, poolKeyTail } = spec;
   const isWin = process.platform === 'win32';
   const child = spawn(bin, args, {
     cwd: workspaceRoot,
-    env: buildScrubbedEnv(),
+    env: buildScrubbedEnv(extraEnv),
     detached: !isWin,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -142,9 +176,9 @@ function createPooledStdioSession(workspaceRoot, commandStr) {
   }
 
   const session = {
-    key: `${workspaceRoot}::${commandStr}`,
+    key: `${workspaceRoot}::${poolKeyTail}`,
     workspaceRoot,
-    commandStr,
+    commandStr: [bin, ...args].join(' '),
     child,
     alive: true,
     initialized: false,
@@ -257,14 +291,27 @@ function createPooledStdioSession(workspaceRoot, commandStr) {
   return session;
 }
 
-async function getOrInitPooledStdioSession(workspaceRoot, commandStr, timeoutMs = 8000) {
-  const key = `${workspaceRoot}::${commandStr}`;
+async function getOrInitPooledStdioSession(workspaceRoot, server, timeoutMs = 8000) {
+  let spec;
+  try {
+    spec = resolveStdioSpec(server);
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+  const key = `${workspaceRoot}::${spec.poolKeyTail}`;
   let session = stdioPool.get(key);
-  let reusedPool = false;
 
-  if (session && session.alive && session.initialized) {
-    reusedPool = true;
-    return { ok: true, session, reusedPool };
+  if (session && session.alive) {
+    if (session.initialized) {
+      return { ok: true, session, reusedPool: true };
+    }
+    if (session.initPromise) {
+      const initRes = await session.initPromise;
+      if (!initRes.ok) return initRes;
+      if (session.alive && session.initialized) {
+        return { ok: true, session, reusedPool: true };
+      }
+    }
   }
 
   if (session) {
@@ -272,13 +319,13 @@ async function getOrInitPooledStdioSession(workspaceRoot, commandStr, timeoutMs 
   }
 
   try {
-    session = createPooledStdioSession(workspaceRoot, commandStr);
+    session = createPooledStdioSession(workspaceRoot, spec);
   } catch (err) {
     return { ok: false, error: err.message };
   }
 
   stdioPool.set(key, session);
-  const initRes = await session.sendRequest(
+  session.initPromise = session.sendRequest(
     'initialize',
     {
       protocolVersion: '2024-11-05',
@@ -287,6 +334,8 @@ async function getOrInitPooledStdioSession(workspaceRoot, commandStr, timeoutMs 
     },
     timeoutMs
   );
+  const initRes = await session.initPromise;
+  session.initPromise = null;
   if (!initRes.ok) {
     session.destroy();
     return initRes;
@@ -307,6 +356,20 @@ export function closeMcpPool(workspaceRoot = null) {
   return { ok: true, closed };
 }
 
+export function parseJsonRpcHttpPayload(ok, status, raw) {
+  if (!ok) {
+    return { ok: false, error: `MCP HTTP error (${status}): ${redactSecrets(raw).slice(0, 180)}` };
+  }
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return { ok: false, error: `MCP HTTP endpoint returned invalid JSON: ${redactSecrets(raw).slice(0, 120)}` };
+  }
+  if (data?.error) return { ok: false, error: data.error.message || 'MCP JSON-RPC error' };
+  return { ok: true, result: data?.result };
+}
+
 async function runHttpJsonRpc(urlStr, method, params, { timeoutMs = 10000 } = {}) {
   const urlCheck = validateOutboundUrl(urlStr, { allowLocalhost: false });
   if (!urlCheck.ok) {
@@ -321,13 +384,8 @@ async function runHttpJsonRpc(urlStr, method, params, { timeoutMs = 10000 } = {}
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
       signal: ac.signal,
     });
-    if (!resp.ok) {
-      const txt = await resp.text().catch(() => '');
-      return { ok: false, error: `MCP HTTP error (${resp.status}): ${redactSecrets(txt).slice(0, 180)}` };
-    }
-    const data = await resp.json();
-    if (data.error) return { ok: false, error: data.error.message || 'MCP JSON-RPC error' };
-    return { ok: true, result: data.result };
+    const raw = await resp.text().catch(() => '');
+    return parseJsonRpcHttpPayload(resp.ok, resp.status, raw);
   } catch (err) {
     return { ok: false, error: err.name === 'AbortError' ? `MCP HTTP server timed out after ${timeoutMs}ms.` : err.message };
   } finally {
@@ -359,20 +417,21 @@ export async function probeMcpServer(workspaceRoot, server, { timeoutMs = 8000 }
     };
   }
 
-  if (server.transport === 'sse' || /^https?:\/\//i.test(cmd)) {
-    const res = await runHttpJsonRpc(cmd, 'tools/list', {}, { timeoutMs });
+  const httpTarget = String(server?.url || cmd || '').trim();
+  if (server?.transport === 'sse' || server?.transport === 'http' || /^https?:\/\//i.test(httpTarget)) {
+    const res = await runHttpJsonRpc(httpTarget, 'tools/list', {}, { timeoutMs });
     if (!res.ok) return { ...res, durationMs: Date.now() - started };
     const tools = Array.isArray(res.result?.tools) ? res.result.tools : [];
     return {
       ok: true,
-      transport: 'sse',
+      transport: server?.transport === 'http' ? 'http' : 'sse',
       tools,
       durationMs: Date.now() - started,
       status: `Connected (${tools.length} tool(s) discovered)`,
     };
   }
 
-  const pooled = await getOrInitPooledStdioSession(workspaceRoot, cmd, timeoutMs);
+  const pooled = await getOrInitPooledStdioSession(workspaceRoot, server, timeoutMs);
   if (!pooled.ok) return { ...pooled, durationMs: Date.now() - started };
 
   const listRes = await pooled.session.sendRequest('tools/list', {}, timeoutMs);
@@ -402,10 +461,11 @@ export async function callMcpServerTool(workspaceRoot, server, toolName, args = 
       error: 'Workspace is in Safe Mode (untrusted). Trust this workspace before invoking external MCP tools.',
     };
   }
-  if (server.transport === 'sse' || /^https?:\/\//i.test(cmd)) {
-    return runHttpJsonRpc(cmd, 'tools/call', { name: toolName, arguments: args }, { timeoutMs });
+  const httpTarget = String(server?.url || cmd || '').trim();
+  if (server?.transport === 'sse' || server?.transport === 'http' || /^https?:\/\//i.test(httpTarget)) {
+    return runHttpJsonRpc(httpTarget, 'tools/call', { name: toolName, arguments: args }, { timeoutMs });
   }
-  const pooled = await getOrInitPooledStdioSession(workspaceRoot, cmd, timeoutMs);
+  const pooled = await getOrInitPooledStdioSession(workspaceRoot, server, timeoutMs);
   if (!pooled.ok) return pooled;
 
   const callRes = await pooled.session.sendRequest('tools/call', { name: toolName, arguments: args }, timeoutMs);

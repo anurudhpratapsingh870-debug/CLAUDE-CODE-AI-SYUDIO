@@ -18,6 +18,11 @@ import {
 } from './workspace.mjs';
 import { executeSandboxedCommand, redactSecrets } from './security.mjs';
 import { discoverEnabledMcpAgentTools, callMcpServerTool } from './mcp.mjs';
+import {
+  loadProjectMemory,
+  getWorkspaceCodeIntel,
+  runWorkspaceVerificationGate,
+} from './intelligence.mjs';
 import { searchSymbolsBM25 } from '../logic.mjs';
 
 export const MODEL_CATALOG = [
@@ -112,6 +117,21 @@ export const MODEL_CATALOG = [
     costPer1kOutput: 0.00219,
   },
   {
+    id: 'qwen-2.5-coder-32b-instruct',
+    aliases: ['qwen/qwen-2.5-coder-32b-instruct', 'qwen-coder-cloud'],
+    label: 'Qwen 2.5 Coder 32B',
+    provider: 'Qwen Cloud',
+    providerKey: 'qwen_api_key',
+    endpoint: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions',
+    protocol: 'openai',
+    ctx: '128k',
+    maxContextTokens: 128000,
+    supportsTools: true,
+    supportsVision: false,
+    costPer1kInput: 0.0003,
+    costPer1kOutput: 0.0009,
+  },
+  {
     id: 'qwen2.5-coder:14b',
     aliases: ['ollama-qwen-coder', 'ollama/qwen2.5-coder:32b'],
     label: 'Qwen 2.5 Coder (Local)',
@@ -127,6 +147,18 @@ export const MODEL_CATALOG = [
     costPer1kOutput: 0,
   },
 ];
+
+export function selectFallbackModelSpec(failedModelId, vaultManager) {
+  const skipId = String(failedModelId || '').toLowerCase();
+  for (const m of MODEL_CATALOG) {
+    if (m.id.toLowerCase() === skipId || m.protocol === 'ollama') continue;
+    const secret = vaultManager.resolveProviderSecret(m.providerKey);
+    if (secret) {
+      return { spec: { ...m }, secret };
+    }
+  }
+  return null;
+}
 
 export function safeParseToolArgs(raw) {
   if (raw && typeof raw === 'object') return { ok: true, args: raw };
@@ -258,6 +290,34 @@ export function compactMessageHistory(messages, maxChars = 48000) {
     return m;
   });
   return { messages: out, compacted: true };
+}
+
+export function normalizeConversationTurns(history, currentUserText) {
+  const turns = [];
+  for (const item of Array.isArray(history) ? history : []) {
+    if (!item || (item.role !== 'user' && item.role !== 'assistant')) continue;
+    const text = String(item.text || item.prose || item.content || '').trim();
+    if (!text) continue;
+    const prev = turns[turns.length - 1];
+    if (prev && prev.role === item.role) {
+      prev.text = `${prev.text}\n\n${text}`;
+    } else {
+      turns.push({ role: item.role, text });
+    }
+  }
+  while (turns.length > 0 && turns[0].role === 'assistant') {
+    turns.shift();
+  }
+  const current = String(currentUserText || '').trim();
+  if (current) {
+    const last = turns[turns.length - 1];
+    if (last && last.role === 'user') {
+      last.text = `${last.text}\n\n${current}`;
+    } else {
+      turns.push({ role: 'user', text: current });
+    }
+  }
+  return turns;
 }
 
 export function resolveModelSpec(requestedId, vaultManager) {
@@ -430,9 +490,13 @@ export function applySurgicalEdit(existingContent, oldTextRaw, newTextRaw) {
     return { ok: false, error: 'old_text cannot be empty.' };
   }
 
-  // 1. Exact LF-normalized match
-  if (normExisting.includes(normOld)) {
-    const replaced = normExisting.replace(normOld, normNew);
+  // 1. Exact LF-normalized match (slice instead of String.prototype.replace so $& / $$ / $1 in newText are preserved literally)
+  const exactIdx = normExisting.indexOf(normOld);
+  if (exactIdx !== -1) {
+    const replaced =
+      normExisting.slice(0, exactIdx) +
+      normNew +
+      normExisting.slice(exactIdx + normOld.length);
     return {
       ok: true,
       matchKind: 'exact',
@@ -532,6 +596,116 @@ export function validateFileSyntax(workspaceRoot, relPath, content) {
     }
   }
   return { syntaxValid: true };
+}
+
+async function sleepAbortable(ms, signal) {
+  if (ms <= 0) return;
+  await new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('Aborted'));
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Aborted'));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function fetchWithRetryAndTimeout(
+  url,
+  init = {},
+  { signal = null, timeoutMs = 45000, maxRetries = 2, baseDelayMs = 350, onRetry = null } = {}
+) {
+  const retryableStatuses = new Set([408, 429, 500, 502, 503, 504]);
+  let attempt = 0;
+
+  while (true) {
+    if (signal?.aborted) {
+      throw new Error('Cancelled by operator.');
+    }
+    attempt += 1;
+    const ac = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => ac.abort();
+    if (signal) signal.addEventListener('abort', onParentAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ac.abort();
+    }, Math.max(250, timeoutMs));
+
+    try {
+      const resp = await fetch(url, { ...init, signal: ac.signal });
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onParentAbort);
+
+      if (retryableStatuses.has(resp.status) && attempt <= maxRetries) {
+        const retryAfterRaw = resp.headers?.get?.('retry-after');
+        const retrySec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+        const delayMs = Number.isFinite(retrySec) && retrySec > 0
+          ? Math.min(3000, Math.round(retrySec * 1000))
+          : Math.min(3000, baseDelayMs * (2 ** (attempt - 1)));
+        if (typeof onRetry === 'function') {
+          onRetry({ attempt, status: resp.status, delayMs });
+        }
+        await resp.text().catch(() => '');
+        await sleepAbortable(delayMs, signal);
+        continue;
+      }
+      return resp;
+    } catch (err) {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onParentAbort);
+      if (signal?.aborted) {
+        throw new Error('Cancelled by operator.');
+      }
+      const errMsg = timedOut
+        ? `Provider request timed out after ${Math.round(timeoutMs / 1000)}s.`
+        : err?.message || 'Transient network error.';
+      if (attempt <= maxRetries) {
+        const delayMs = Math.min(3000, baseDelayMs * (2 ** (attempt - 1)));
+        if (typeof onRetry === 'function') {
+          onRetry({ attempt, status: timedOut ? 'TIMEOUT' : 'NETWORK', delayMs, error: errMsg });
+        }
+        await sleepAbortable(delayMs, signal);
+        continue;
+      }
+      throw new Error(errMsg);
+    }
+  }
+}
+
+export function compactGeminiContents(contents, maxChars = 48000) {
+  const estimate = (arr) => arr.reduce((sum, item) => sum + JSON.stringify(item).length, 0);
+  if (estimate(contents) <= maxChars) return { contents, compacted: false };
+  const next = contents.map((item, idx) => {
+    // Preserve first prompt and most recent 2 turns intact
+    if (idx === 0 || idx >= contents.length - 2) return item;
+    if (item.role === 'user' && Array.isArray(item.parts)) {
+      const compactParts = item.parts.map((p) => {
+        if (p && p.functionResponse && p.functionResponse.response) {
+          const raw = JSON.stringify(p.functionResponse.response);
+          if (raw.length > 600) {
+            return {
+              functionResponse: {
+                name: p.functionResponse.name,
+                response: {
+                  compacted: true,
+                  preview: `${raw.slice(0, 320)} ... [compacted observation]`,
+                },
+              },
+            };
+          }
+        }
+        return p;
+      });
+      return { ...item, parts: compactParts };
+    }
+    return item;
+  });
+  return { contents: next, compacted: true };
 }
 
 async function probeOllamaReachable(baseUrl, signal) {
@@ -734,8 +908,9 @@ export function createAgentRuntime(workspaceRoot, vaultManager) {
         }
         run.consecutiveDenials = 0;
         if (!run.checkpointCreated) {
-          createCheckpointSnapshot(workspaceRoot, `Pre-edit: ${run.prompt.slice(0, 32)}`);
+          const cp = createCheckpointSnapshot(workspaceRoot, `Pre-edit: ${run.prompt.slice(0, 32)}`);
           run.checkpointCreated = true;
+          run.checkpointId = cp.checkpoint.id;
         }
         const existing = readWorkspaceFile(workspaceRoot, args.path);
         const expectedSha = run.fileHashes.get(existing.path) || null;
@@ -785,8 +960,9 @@ export function createAgentRuntime(workspaceRoot, vaultManager) {
         }
         run.consecutiveDenials = 0;
         if (!run.checkpointCreated) {
-          createCheckpointSnapshot(workspaceRoot, `Pre-write: ${run.prompt.slice(0, 32)}`);
+          const cp = createCheckpointSnapshot(workspaceRoot, `Pre-write: ${run.prompt.slice(0, 32)}`);
           run.checkpointCreated = true;
+          run.checkpointId = cp.checkpoint.id;
         }
         const expectedSha = run.fileHashes.get(String(args.path || '').replace(/\\/g, '/')) || null;
         const contentStr = String(args.content || '');
@@ -827,6 +1003,10 @@ export function createAgentRuntime(workspaceRoot, vaultManager) {
       }
 
       if (name === 'rename_file') {
+        if (!checkOwnership(run, args.from) || !checkOwnership(run, args.to)) {
+          recordDenial();
+          return { ok: false, error: `File ownership scope violation: rename (${args.from} -> ${args.to}) is outside owned_files.` };
+        }
         const approved = await requestApproval(run, emit, {
           tool: 'rename_file',
           target: `${args.from} -> ${args.to}`,
@@ -837,7 +1017,15 @@ export function createAgentRuntime(workspaceRoot, vaultManager) {
           recordDenial();
           return { ok: false, error: 'Denied by operator.' };
         }
+        if (!run.checkpointCreated) {
+          const cp = createCheckpointSnapshot(workspaceRoot, `Pre-rename: ${run.prompt.slice(0, 28)}`);
+          run.checkpointCreated = true;
+          run.checkpointId = cp.checkpoint.id;
+        }
         const res = renameWorkspaceFile(workspaceRoot, args.from, args.to);
+        const prevHash = run.fileHashes.get(res.from);
+        run.fileHashes.delete(res.from);
+        if (prevHash) run.fileHashes.set(res.to, prevHash);
         if (!run.editedFiles.includes(res.to)) run.editedFiles.push(res.to);
         run.identicalToolErrors = 0;
         emit('trace', { verb: 'Renamed', arg: `${res.from} → ${res.to}`, detail: 'Renamed inside confined workspace.' });
@@ -945,7 +1133,16 @@ export function createAgentRuntime(workspaceRoot, vaultManager) {
     }
   }
 
-  async function callOpenAiCompatible(spec, secret, messages, tools, signal) {
+  async function safeParseJsonResponse(resp, providerName) {
+    const raw = await resp.text().catch(() => '');
+    try {
+      return JSON.parse(raw);
+    } catch {
+      throw new Error(`${providerName} returned malformed JSON (HTTP ${resp.status}): ${redactSecrets(raw).slice(0, 180)}`);
+    }
+  }
+
+  async function callOpenAiCompatible(spec, secret, messages, tools, signal, httpOpts = {}) {
     const headers = { 'Content-Type': 'application/json' };
     if (secret) headers.Authorization = `Bearer ${secret}`;
     const body = {
@@ -957,17 +1154,21 @@ export function createAgentRuntime(workspaceRoot, vaultManager) {
         function: { name: t.name, description: t.description, parameters: t.parameters },
       })),
     };
-    const resp = await fetch(spec.endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal,
-    });
+    const endpointUrl = process.env.CASTFORGE_TEST_LLM_ENDPOINT || spec.endpoint;
+    const resp = await fetchWithRetryAndTimeout(
+      endpointUrl,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      },
+      { signal, ...httpOpts }
+    );
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
       throw new Error(`${spec.provider} API error (${resp.status}): ${redactSecrets(errText).slice(0, 240)}`);
     }
-    const data = await resp.json();
+    const data = await safeParseJsonResponse(resp, spec.provider);
     const choice = data.choices?.[0]?.message || {};
     let text = choice.content || '';
     let toolCalls = (choice.tool_calls || []).map((tc) => {
@@ -997,32 +1198,36 @@ export function createAgentRuntime(workspaceRoot, vaultManager) {
     };
   }
 
-  async function callAnthropic(spec, secret, systemPrompt, messages, tools, signal) {
-    const resp = await fetch(spec.endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': secret,
-        'anthropic-version': '2023-06-01',
+  async function callAnthropic(spec, secret, systemPrompt, messages, tools, signal, httpOpts = {}) {
+    const endpointUrl = process.env.CASTFORGE_TEST_LLM_ENDPOINT || spec.endpoint;
+    const resp = await fetchWithRetryAndTimeout(
+      endpointUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': secret,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: spec.id,
+          max_tokens: 4096,
+          system: systemPrompt,
+          tools: tools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            input_schema: t.parameters,
+          })),
+          messages,
+        }),
       },
-      body: JSON.stringify({
-        model: spec.id,
-        max_tokens: 4096,
-        system: systemPrompt,
-        tools: tools.map((t) => ({
-          name: t.name,
-          description: t.description,
-          input_schema: t.parameters,
-        })),
-        messages,
-      }),
-      signal,
-    });
+      { signal, ...httpOpts }
+    );
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
       throw new Error(`Anthropic API error (${resp.status}): ${redactSecrets(errText).slice(0, 240)}`);
     }
-    const data = await resp.json();
+    const data = await safeParseJsonResponse(resp, 'Anthropic');
     const textParts = [];
     const toolCalls = [];
     for (const block of data.content || []) {
@@ -1041,33 +1246,42 @@ export function createAgentRuntime(workspaceRoot, vaultManager) {
     };
   }
 
-  async function callGemini(spec, secret, systemPrompt, contents, tools, signal) {
-    const url = `${spec.endpoint}?key=${encodeURIComponent(secret)}`;
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemPrompt }] },
-        contents,
-        tools: [
-          {
-            function_declarations: tools.map((t) => ({
-              name: t.name,
-              description: t.description,
-              parameters: t.parameters,
-            })),
-          },
-        ],
-      }),
-      signal,
-    });
+  async function callGemini(spec, secret, systemPrompt, contents, tools, signal, httpOpts = {}) {
+    const baseEndpoint = process.env.CASTFORGE_TEST_LLM_ENDPOINT || spec.endpoint;
+    const url = `${baseEndpoint}${baseEndpoint.includes('?') ? '&' : '?'}key=${encodeURIComponent(secret)}`;
+    const resp = await fetchWithRetryAndTimeout(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemPrompt }] },
+          contents,
+          tools: [
+            {
+              function_declarations: tools.map((t) => ({
+                name: t.name,
+                description: t.description,
+                parameters: t.parameters,
+              })),
+            },
+          ],
+        }),
+      },
+      { signal, ...httpOpts }
+    );
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
       throw new Error(`Gemini API error (${resp.status}): ${redactSecrets(errText).slice(0, 240)}`);
     }
-    const data = await resp.json();
-    const parts = data.candidates?.[0]?.content?.parts || [];
-    const text = parts.filter((p) => p.text).map((p) => p.text).join('\n');
+    const data = await safeParseJsonResponse(resp, 'Gemini');
+    const candidate = data.candidates?.[0] || null;
+    const blockReason = data.promptFeedback?.blockReason;
+    if (!candidate && blockReason) {
+      throw new Error(`Gemini blocked prompt (${blockReason}).`);
+    }
+    const parts = candidate?.content?.parts || [];
+    const text = parts.filter((p) => p.text && !p.thought).map((p) => p.text).join('\n');
     const toolCalls = parts
       .filter((p) => p.functionCall)
       .map((p) => ({
@@ -1076,6 +1290,9 @@ export function createAgentRuntime(workspaceRoot, vaultManager) {
         args: p.functionCall.args || {},
         parseError: null,
       }));
+    if (!text && toolCalls.length === 0 && candidate?.finishReason && candidate.finishReason !== 'STOP') {
+      throw new Error(`Gemini stopped with finishReason=${candidate.finishReason}.`);
+    }
     return {
       text,
       rawParts: parts,
@@ -1154,8 +1371,9 @@ export function createAgentRuntime(workspaceRoot, vaultManager) {
       const safeTitle = siteTitle.replace(/[<>&"]/g, '');
 
       if (!run.checkpointCreated) {
-        createCheckpointSnapshot(workspaceRoot, `Pre-scaffold: ${safeTitle.slice(0, 28)}`);
+        const cp = createCheckpointSnapshot(workspaceRoot, `Pre-scaffold: ${safeTitle.slice(0, 28)}`);
         run.checkpointCreated = true;
+        run.checkpointId = cp.checkpoint.id;
       }
 
       const htmlDoc = `<!DOCTYPE html>
@@ -1294,11 +1512,11 @@ if (themeBtn) {
         const saved = writeWorkspaceFileAtomic(workspaceRoot, relPath, fileText);
         run.fileHashes.set(saved.path, saved.sha256);
         if (!run.editedFiles.includes(saved.path)) run.editedFiles.push(saved.path);
-        const syntax = validateFileSyntax(workspaceRoot, saved.path);
+        const syntax = validateFileSyntax(workspaceRoot, saved.path, fileText);
         emit('trace', {
           verb: 'Created',
           arg: saved.path,
-          detail: `${saved.bytes} bytes written${syntax.ok ? ' · syntax verified' : ` · ${syntax.warning}`}`,
+          detail: `${saved.bytes} bytes written${syntax.syntaxValid ? ' · syntax verified' : ` · ${syntax.syntaxError || 'syntax warning'}`}`,
         });
       }
 
@@ -1333,19 +1551,39 @@ if (themeBtn) {
       ? inspectedFiles.map((f) => `- \`${f.path}\` (${f.lines} lines)`).join('\n')
       : `- Indexed ${scan.indexedCount} files on branch \`${branch}\``;
 
-    const prose = [
-      reasonNote ? `> ${reasonNote}\n` : '',
-      `**Local Workspace Engine (${run.mode} · ${run.effort.label} effort)**`,
-      `Analyzed real repository files on branch \`${branch}\` (${scan.indexedCount} files indexed, ${diff.files.length} uncommitted modified file(s)):`,
-      '',
-      fileLines,
-      shellSummary,
-      '',
-      `_No live cloud API key or running local Ollama daemon detected for remote synthesis. Unlock a provider key in **Customize -> Models & Vault** (or configure environment variables) for full multi-turn cloud tool calling._`,
-    ]
-      .filter((s) => s !== '')
-      .join('\n')
-      .trim();
+    const isSimpleChat =
+      mentioned.length === 0 &&
+      !wantsShell &&
+      /^(hi|hello|hey|yo|sup|good\s+(morning|afternoon|evening)|how\s+are\s+you|what\s+are\s+you\s+do(?:ing|ng)|who\s+are\s+you|help|status)[!?. ]*$/i.test(
+        run.prompt.trim()
+      );
+
+    const prose = isSimpleChat
+      ? [
+          reasonNote ? `> ${reasonNote}\n` : '',
+          `Hi! I'm **Castforge**, connected to your workspace on branch \`${branch}\` (${scan.indexedCount} files indexed, ${diff.files.length} modified).`,
+          '',
+          `Right now I'm running on the **local workspace engine** because no cloud API key is unlocked and no local Ollama server was detected on \`127.0.0.1:11434\`.`,
+          '',
+          `- **Unlock live AI coding:** Open **Customize -> Models & Vault** to add a Gemini, Claude, OpenAI, NVIDIA NIM, DeepSeek, or Qwen key (encrypted with AES-256-GCM), or start **Ollama** locally.`,
+          `- **Available right now offline:** Mention any file with \`@path\` to inspect it, ask me to run tests/lint/git status, scaffold a starter web app, or use the **Files**, **Review**, and **Shell** panels.`,
+        ]
+          .filter((s) => s !== '')
+          .join('\n')
+          .trim()
+      : [
+          reasonNote ? `> ${reasonNote}\n` : '',
+          `**Local Workspace Engine (${run.mode} · ${run.effort.label} effort)**`,
+          `Analyzed real repository files on branch \`${branch}\` (${scan.indexedCount} files indexed, ${diff.files.length} uncommitted modified file(s)):`,
+          '',
+          fileLines,
+          shellSummary,
+          '',
+          `_No live cloud API key or running local Ollama daemon detected for remote synthesis. Unlock a provider key in **Customize -> Models & Vault** (or configure environment variables) for full multi-turn cloud tool calling._`,
+        ]
+          .filter((s) => s !== '')
+          .join('\n')
+          .trim();
 
     const chunks = prose.match(/.{1,80}(\s|$)/gs) || [prose];
     for (const chunk of chunks) {
@@ -1422,6 +1660,7 @@ if (themeBtn) {
       fileHashes: new Map(),
       mcpToolsMap: new Map(),
       checkpointCreated: false,
+      checkpointId: null,
       editedFiles: [],
       traces: [],
       toolCallCount: 0,
@@ -1471,6 +1710,24 @@ if (themeBtn) {
     }
 
     try {
+      if (!run.prompt && (!Array.isArray(attachments) || attachments.length === 0)) {
+        const emptyPayload = {
+          ok: false,
+          live: false,
+          runId,
+          seq: run.seq,
+          status: 'FAILED',
+          prose: 'Enter a prompt or attach a file before starting an agent mission.',
+          model: spec.id,
+          editedFiles: [],
+          meta: 'Validation Error',
+          traces: [],
+        };
+        upsertTask(workspaceRoot, { id: runId, status: 'FAILED', error: emptyPayload.prose, endedAt: new Date().toISOString() });
+        emit('done', emptyPayload);
+        return emptyPayload;
+      }
+
       let canCallRemote = Boolean(secret) && spec.protocol !== 'ollama';
       let ollamaReason = '';
       if (spec.protocol === 'ollama') {
@@ -1486,9 +1743,11 @@ if (themeBtn) {
 
       if (!canCallRemote) {
         const localResult = await runLocalWorkspaceAnalysis(run, emit, ollamaReason);
+        localResult.checkpointId = run.checkpointId;
         upsertTask(workspaceRoot, {
           id: runId,
           status: localResult.status,
+          checkpointId: run.checkpointId,
           editedFiles: run.editedFiles,
           endedAt: new Date().toISOString(),
         });
@@ -1527,11 +1786,43 @@ if (themeBtn) {
       }
 
       const enabledSkills = (settings.skills || []).filter((s) => s.enabled).map((s) => `- ${s.name}: ${s.desc}`);
+      const projectMem = loadProjectMemory(workspaceRoot);
+      let projectMemoryBlock = '';
+      if (projectMem.hasMemory) {
+        if (projectMem.activeSafe && projectMem.activeContent) {
+          emit('trace', {
+            verb: 'Memory',
+            arg: projectMem.activePath,
+            detail: `Loaded project instructions (${projectMem.activeContent.length} chars, CF-015 clean)`,
+          });
+          projectMemoryBlock = `Project memory (${projectMem.activePath}):\n${projectMem.activeContent.slice(0, 5000)}`;
+        } else {
+          emit('trace', {
+            verb: 'Blocked',
+            arg: projectMem.activePath || 'project-memory',
+            detail: 'CF-015 blocked poisoned instructions in repository memory file.',
+          });
+        }
+      }
+
+      const intelTargets = Array.from(new Set([...mentioned.slice(0, 3), ...topFiles.slice(0, 3)]));
+      const impactNotes = [];
+      for (const rel of intelTargets) {
+        try {
+          const ci = getWorkspaceCodeIntel(workspaceRoot, rel);
+          if (ci.target && ci.target.importedBy.length > 0) {
+            impactNotes.push(`- ${rel} is imported by: ${ci.target.importedBy.slice(0, 6).join(', ')}`);
+          }
+        } catch { /* ignore */ }
+      }
+
       const systemPrompt = [
         `You are Castforge, an autonomous coding engineer operating inside a real workspace on branch "${getCurrentBranch(workspaceRoot)}".`,
         `Execution mode: ${normMode}. ${normMode === 'Plan' ? 'You are in READ-ONLY Plan mode; inspect files and produce a concrete plan without modifying files.' : 'You may inspect files, apply minimal surgical edits via edit_file/write_file, delete/rename files safely, and verify via run_command.'}`,
         run.ownedFiles.length ? `File ownership lock: You may ONLY modify these files: ${run.ownedFiles.join(', ')}.` : '',
         `Relevant workspace files: ${topFiles.join(', ') || 'use list_files to inspect'}.`,
+        impactNotes.length ? `Dependency impact map (check callers before changing exports):\n${impactNotes.join('\n')}` : '',
+        projectMemoryBlock,
         discoveredMcpTools.length ? `Active external MCP tools available: ${discoveredMcpTools.map((t) => t.name).join(', ')}.` : '',
         enabledSkills.length ? `Active workspace directives:\n${enabledSkills.join('\n')}` : '',
         attachments.length ? `User attached files: ${attachments.join(', ')}` : '',
@@ -1562,111 +1853,177 @@ if (themeBtn) {
         return executeTool(run, emit, tc.name, tc.args);
       };
 
-      if (spec.protocol === 'gemini') {
-        const priorContents = normalizedHistory.map((m) => ({
-          role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: m.text }],
-        }));
-        const contents = [...priorContents, { role: 'user', parts: [{ text: enrichedPrompt }] }];
-        for (let turn = 1; turn <= normEffort.maxTurns; turn++) {
-          if (run.cancelled) throw new Error('Cancelled by operator.');
-          checkBudgetAndBreaker();
-          emit('trace', { verb: 'Thinking', arg: `${spec.id} (T${turn})`, detail: `Turn ${turn}/${normEffort.maxTurns}` });
-          const res = await callGemini(spec, secret, systemPrompt, contents, tools, run.abortController.signal);
-          totalInput += res.usage.input;
-          totalOutput += res.usage.output;
-          totalCostUsd += estimateTurnCost(res.usage);
-          if (res.text) {
-            finalProse = res.text;
-            emit('token', { delta: res.text });
-          }
-          if (!res.toolCalls.length) break;
-          contents.push({ role: 'model', parts: res.rawParts });
-          const fnResponses = [];
-          for (const tc of res.toolCalls) {
-            const out = await dispatchToolCall(tc);
-            fnResponses.push({ functionResponse: { name: tc.name, response: out } });
-          }
-          contents.push({ role: 'user', parts: fnResponses });
-        }
-      } else if (spec.protocol === 'anthropic') {
-        const priorMessages = normalizedHistory.map((m) => ({
-          role: m.role === 'assistant' ? 'assistant' : 'user',
-          content: m.text,
-        }));
-        let messages = [...priorMessages, { role: 'user', content: enrichedPrompt }];
-        for (let turn = 1; turn <= normEffort.maxTurns; turn++) {
-          if (run.cancelled) throw new Error('Cancelled by operator.');
-          checkBudgetAndBreaker();
-          const compacted = compactMessageHistory(messages);
-          if (compacted.compacted) {
-            messages = compacted.messages;
-            emit('trace', { verb: 'Compacted', arg: 'Context window', detail: 'Compacted older tool observations at turn boundary.' });
-          }
-          emit('trace', { verb: 'Thinking', arg: `${spec.id} (T${turn})`, detail: `Turn ${turn}/${normEffort.maxTurns}` });
-          const res = await callAnthropic(spec, secret, systemPrompt, messages, tools, run.abortController.signal);
-          totalInput += res.usage.input;
-          totalOutput += res.usage.output;
-          totalCostUsd += estimateTurnCost(res.usage);
-          if (res.text) {
-            finalProse = res.text;
-            emit('token', { delta: res.text });
-          }
-          if (!res.toolCalls.length) break;
-          const assistantBlocks = [];
-          if (res.text) assistantBlocks.push({ type: 'text', text: res.text });
-          for (const tc of res.toolCalls) {
-            assistantBlocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.args });
-          }
-          messages.push({ role: 'assistant', content: assistantBlocks });
-          const toolResults = [];
-          for (const tc of res.toolCalls) {
-            const out = await dispatchToolCall(tc);
-            toolResults.push({ type: 'tool_result', tool_use_id: tc.id, content: JSON.stringify(out) });
-          }
-          messages.push({ role: 'user', content: toolResults });
-        }
-      } else {
-        const priorMessages = normalizedHistory.map((m) => ({
-          role: m.role === 'assistant' ? 'assistant' : 'user',
-          content: m.text,
-        }));
-        let messages = [
-          { role: 'system', content: systemPrompt },
-          ...priorMessages,
-          { role: 'user', content: enrichedPrompt },
-        ];
-        for (let turn = 1; turn <= normEffort.maxTurns; turn++) {
-          if (run.cancelled) throw new Error('Cancelled by operator.');
-          checkBudgetAndBreaker();
-          const compacted = compactMessageHistory(messages);
-          if (compacted.compacted) {
-            messages = compacted.messages;
-            emit('trace', { verb: 'Compacted', arg: 'Context window', detail: 'Compacted older tool observations at turn boundary.' });
-          }
-          emit('trace', { verb: 'Thinking', arg: `${spec.id} (T${turn})`, detail: `Turn ${turn}/${normEffort.maxTurns}` });
-          const res = await callOpenAiCompatible(spec, secret, messages, tools, run.abortController.signal);
-          totalInput += res.usage.input;
-          totalOutput += res.usage.output;
-          totalCostUsd += estimateTurnCost(res.usage);
-          if (res.text) {
-            finalProse = res.text;
-            emit('token', { delta: res.text });
-          }
-          if (!res.toolCalls.length) break;
-          messages.push({
-            role: 'assistant',
-            content: res.text || null,
-            tool_calls: res.toolCalls.map((tc) => ({
-              id: tc.id,
-              type: 'function',
-              function: { name: tc.name, arguments: JSON.stringify(tc.args) },
-            })),
+      const httpOpts = {
+        timeoutMs: Number(process.env.CASTFORGE_LLM_TIMEOUT_MS || 45000),
+        maxRetries: 2,
+        onRetry: ({ attempt, status, delayMs }) => {
+          emit('trace', {
+            verb: 'Retry',
+            arg: `${spec.id} (${status})`,
+            detail: `Transient failure; retrying attempt ${attempt + 1} in ${delayMs}ms.`,
           });
-          for (const tc of res.toolCalls) {
-            const out = await dispatchToolCall(tc);
-            messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(out) });
+        },
+      };
+
+      const executeProtocolLoop = async (activeSpec, activeSecret) => {
+        const turnCost = (u) =>
+          ((u.input || 0) / 1000) * (activeSpec.costPer1kInput || 0) +
+          ((u.output || 0) / 1000) * (activeSpec.costPer1kOutput || 0);
+        const alternatingTurns = normalizeConversationTurns(normalizedHistory, enrichedPrompt);
+
+        if (activeSpec.protocol === 'gemini') {
+          let contents = alternatingTurns.map((m) => ({
+            role: m.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: m.text }],
+          }));
+          for (let turn = 1; turn <= normEffort.maxTurns; turn++) {
+            if (run.cancelled) throw new Error('Cancelled by operator.');
+            checkBudgetAndBreaker();
+            const compacted = compactGeminiContents(contents);
+            if (compacted.compacted) {
+              contents = compacted.contents;
+              emit('trace', { verb: 'Compacted', arg: 'Gemini context', detail: 'Compacted older tool observations at turn boundary.' });
+            }
+            emit('trace', { verb: 'Thinking', arg: `${activeSpec.id} (T${turn})`, detail: `Turn ${turn}/${normEffort.maxTurns}` });
+            const res = await callGemini(activeSpec, activeSecret, systemPrompt, contents, tools, run.abortController.signal, httpOpts);
+            totalInput += res.usage.input;
+            totalOutput += res.usage.output;
+            totalCostUsd += turnCost(res.usage);
+            if (res.text) {
+              finalProse = res.text;
+              emit('token', { delta: res.text });
+            }
+            if (!res.toolCalls.length) break;
+            contents.push({ role: 'model', parts: res.rawParts });
+            const fnResponses = [];
+            for (const tc of res.toolCalls) {
+              const out = await dispatchToolCall(tc);
+              fnResponses.push({ functionResponse: { name: tc.name, response: out } });
+            }
+            contents.push({ role: 'user', parts: fnResponses });
           }
+        } else if (activeSpec.protocol === 'anthropic') {
+          let messages = alternatingTurns.map((m) => ({
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: m.text,
+          }));
+          for (let turn = 1; turn <= normEffort.maxTurns; turn++) {
+            if (run.cancelled) throw new Error('Cancelled by operator.');
+            checkBudgetAndBreaker();
+            const compacted = compactMessageHistory(messages);
+            if (compacted.compacted) {
+              messages = compacted.messages;
+              emit('trace', { verb: 'Compacted', arg: 'Context window', detail: 'Compacted older tool observations at turn boundary.' });
+            }
+            emit('trace', { verb: 'Thinking', arg: `${activeSpec.id} (T${turn})`, detail: `Turn ${turn}/${normEffort.maxTurns}` });
+            const res = await callAnthropic(activeSpec, activeSecret, systemPrompt, messages, tools, run.abortController.signal, httpOpts);
+            totalInput += res.usage.input;
+            totalOutput += res.usage.output;
+            totalCostUsd += turnCost(res.usage);
+            if (res.text) {
+              finalProse = res.text;
+              emit('token', { delta: res.text });
+            }
+            if (!res.toolCalls.length) break;
+            const assistantBlocks = [];
+            if (res.text) assistantBlocks.push({ type: 'text', text: res.text });
+            for (const tc of res.toolCalls) {
+              assistantBlocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.args });
+            }
+            messages.push({ role: 'assistant', content: assistantBlocks });
+            const toolResults = [];
+            for (const tc of res.toolCalls) {
+              const out = await dispatchToolCall(tc);
+              toolResults.push({ type: 'tool_result', tool_use_id: tc.id, content: JSON.stringify(out) });
+            }
+            messages.push({ role: 'user', content: toolResults });
+          }
+        } else {
+          let messages = [
+            { role: 'system', content: systemPrompt },
+            ...alternatingTurns.map((m) => ({
+              role: m.role === 'assistant' ? 'assistant' : 'user',
+              content: m.text,
+            })),
+          ];
+          for (let turn = 1; turn <= normEffort.maxTurns; turn++) {
+            if (run.cancelled) throw new Error('Cancelled by operator.');
+            checkBudgetAndBreaker();
+            const compacted = compactMessageHistory(messages);
+            if (compacted.compacted) {
+              messages = compacted.messages;
+              emit('trace', { verb: 'Compacted', arg: 'Context window', detail: 'Compacted older tool observations at turn boundary.' });
+            }
+            emit('trace', { verb: 'Thinking', arg: `${activeSpec.id} (T${turn})`, detail: `Turn ${turn}/${normEffort.maxTurns}` });
+            const res = await callOpenAiCompatible(activeSpec, activeSecret, messages, tools, run.abortController.signal, httpOpts);
+            totalInput += res.usage.input;
+            totalOutput += res.usage.output;
+            totalCostUsd += turnCost(res.usage);
+            if (res.text) {
+              finalProse = res.text;
+              emit('token', { delta: res.text });
+            }
+            if (!res.toolCalls.length) break;
+            messages.push({
+              role: 'assistant',
+              content: res.text || null,
+              tool_calls: res.toolCalls.map((tc) => ({
+                id: tc.id,
+                type: 'function',
+                function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+              })),
+            });
+            for (const tc of res.toolCalls) {
+              const out = await dispatchToolCall(tc);
+              messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(out) });
+            }
+          }
+        }
+      };
+
+      let activeSpec = spec;
+      let activeSecret = secret;
+      try {
+        await executeProtocolLoop(activeSpec, activeSecret);
+      } catch (primaryErr) {
+        const primaryMsg = String(primaryErr?.message || primaryErr);
+        const canFailover =
+          !run.cancelled &&
+          run.editedFiles.length === 0 &&
+          !run.circuitTripped &&
+          activeSpec.protocol !== 'ollama' &&
+          /\((401|403|404|410|429|500|502|503|504)\)|timed out|fetch failed/i.test(primaryMsg);
+        const alt = canFailover ? selectFallbackModelSpec(activeSpec.id, vaultManager) : null;
+        if (alt) {
+          emit('trace', {
+            verb: 'Fallback',
+            arg: alt.spec.label,
+            detail: `${activeSpec.provider} (${activeSpec.id}) failed; automatically failing over to ${alt.spec.label}.`,
+          });
+          activeSpec = alt.spec;
+          activeSecret = alt.secret;
+          run.modelSpec = activeSpec;
+          await executeProtocolLoop(activeSpec, activeSecret);
+        } else {
+          throw primaryErr;
+        }
+      }
+
+      let verification = null;
+      if (settings.autoVerifyAfterEdit !== false && run.editedFiles.length > 0 && !run.cancelled) {
+        verification = await runWorkspaceVerificationGate(workspaceRoot, {
+          focusFiles: run.editedFiles,
+          skipShellTests: true,
+        });
+        emit('trace', {
+          verb: verification.allPassed ? 'Verified' : 'Warning',
+          arg: `${verification.passedCount}/${verification.totalChecks} checks`,
+          detail: verification.allPassed
+            ? `Auto-verify passed in ${verification.totalDurationMs}ms.`
+            : `${verification.failedCount} check(s) failed; inspect Review -> Verify Gate.`,
+        });
+        if (!verification.allPassed) {
+          finalProse = `> **Auto-Verify Gate Failed**: ${verification.failedCount} check(s) reported issues after editing. Open **Review → Verify Gate** to inspect or auto-fix.\n\n${finalProse}`;
         }
       }
 
@@ -1674,28 +2031,34 @@ if (themeBtn) {
         finalProse = `> **Verification Incomplete**: The last shell command exited with a non-zero status. Review the command output before accepting changes.\n\n${finalProse}`;
       }
 
+      const verifyFailed = Boolean(verification && !verification.allPassed);
+      const finalStatus = verifyFailed ? 'FAILED' : 'COMPLETED';
       const donePayload = {
-        ok: true,
+        ok: !verifyFailed,
         live: true,
         runId,
         seq: run.seq,
-        status: 'COMPLETED',
+        status: finalStatus,
+        checkpointId: run.checkpointId,
         prose: finalProse || 'Mission completed.',
-        model: spec.id,
+        model: activeSpec.id,
         editedFiles: run.editedFiles,
+        verification,
         usage: { input: totalInput, output: totalOutput, costUsd: Number(totalCostUsd.toFixed(6)) },
-        meta: `${totalInput} / ${totalOutput} tok · $${totalCostUsd.toFixed(4)} · ${run.editedFiles.length} edit(s) · ${spec.provider}`,
+        meta: `${totalInput} / ${totalOutput} tok · $${totalCostUsd.toFixed(4)} · ${run.editedFiles.length} edit(s) · ${verifyFailed ? 'Verify Failed · ' : ''}${activeSpec.provider}`,
         traces: run.traces,
       };
       upsertTask(workspaceRoot, {
         id: runId,
-        status: 'COMPLETED',
+        status: finalStatus,
+        checkpointId: run.checkpointId,
         editedFiles: run.editedFiles,
         usage: donePayload.usage,
         endedAt: new Date().toISOString(),
       });
       recordUsageTelemetry(workspaceRoot, {
-        completed: true,
+        completed: !verifyFailed,
+        failed: verifyFailed,
         inputTokens: totalInput,
         outputTokens: totalOutput,
         costUsd: totalCostUsd,
@@ -1705,25 +2068,31 @@ if (themeBtn) {
       return donePayload;
     } catch (err) {
       const errText = String(err && err.message ? err.message : err);
-      const isEndpointRejection = /\((401|403|404|410)\)/.test(errText);
-      if (!run.cancelled && isEndpointRejection) {
+      const isAuthFailure = /\((401|403)\)/.test(errText);
+      const isModelGone = /\((404|410)\)/.test(errText);
+      if (!run.cancelled && isModelGone && run.editedFiles.length === 0) {
         emit('trace', {
           verb: 'Fallback',
           arg: 'Local Workspace Agent',
-          detail: `${spec.provider} rejected ${spec.id}; falling back transparently to local workspace analysis.`,
+          detail: `${spec.provider} reported ${spec.id} unavailable; falling back transparently to local workspace analysis.`,
         });
         const fallbackResult = await runLocalWorkspaceAnalysis(
           run,
           emit,
-          `${spec.provider} (${spec.id}) returned an API error; completed using Castforge local workspace analysis.`
+          `${spec.provider} (${spec.id}) endpoint returned 404/410; completed using Castforge local workspace analysis.`
         );
-        upsertTask(workspaceRoot, { id: runId, status: 'COMPLETED', editedFiles: run.editedFiles, endedAt: new Date().toISOString() });
+        fallbackResult.checkpointId = run.checkpointId;
+        upsertTask(workspaceRoot, { id: runId, status: 'COMPLETED', checkpointId: run.checkpointId, editedFiles: run.editedFiles, endedAt: new Date().toISOString() });
         recordUsageTelemetry(workspaceRoot, { completed: true, toolCalls: run.toolCallCount });
         emit('done', fallbackResult);
         return fallbackResult;
       }
       const status = run.cancelled ? 'CANCELLED' : 'FAILED';
-      const msg = run.cancelled ? 'Agent run cancelled by operator.' : `Agent stopped: ${errText}`;
+      const msg = run.cancelled
+        ? 'Agent run cancelled by operator.'
+        : isAuthFailure
+          ? `Provider authentication failed (HTTP 401/403). Verify or replace your API key in Customize -> Models & Vault.\n\nDetails: ${errText}`
+          : `Agent stopped: ${errText}`;
       const errPayload = {
         ok: false,
         live: Boolean(secret),
@@ -1731,16 +2100,18 @@ if (themeBtn) {
         runId,
         seq: run.seq,
         status,
+        checkpointId: run.checkpointId,
         prose: msg,
-        model: spec.id,
+        model: run.modelSpec.id,
         editedFiles: run.editedFiles,
-        meta: run.cancelled ? 'Cancelled' : `Failed · ${spec.provider}`,
+        meta: run.cancelled ? 'Cancelled' : `Failed · ${run.modelSpec.provider}`,
         traces: run.traces,
       };
       upsertTask(workspaceRoot, {
         id: runId,
         status,
         error: errText,
+        checkpointId: run.checkpointId,
         editedFiles: run.editedFiles,
         endedAt: new Date().toISOString(),
       });

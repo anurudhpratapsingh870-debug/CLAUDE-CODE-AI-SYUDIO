@@ -211,7 +211,7 @@
                   <div class="composer-right-controls">
                     <div class="model-picker-anchor">
                       <button id="btnModelPicker" class="model-picker-btn" type="button" aria-expanded="false">
-                        <span id="activeModelLabel">Nemotron 120B</span>
+                        <span id="activeModelLabel">Gemini 2.5 Flash</span>
                         <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                           <polyline points="4.5 6.5 8 10 11.5 6.5" />
                         </svg>
@@ -257,7 +257,11 @@
                     </button>
                   </div>
 
-                  <div class="composer-meta-right" title="Context window usage">
+                  <div class="composer-meta-right" title="Session spend and context window usage">
+                    <button id="btnSpendBudget" class="meta-link-btn tabular-nums" type="button" title="View token spend & configure per-run budget cap">
+                      <span id="spendBudgetLabel">$0.00 / $2.50 cap</span>
+                    </button>
+                    <span class="meta-sep" aria-hidden="true">·</span>
                     <svg class="ctx-ring" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
                       <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-opacity="0.2" stroke-width="1.7" />
                       <circle id="ctxRingArc" cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-dasharray="37.7" stroke-dashoffset="34.3" transform="rotate(-90 8 8)" />
@@ -308,6 +312,12 @@
                     <button id="btnCancelWorktree" class="secondary-btn" type="button">Cancel</button>
                   </div>
                 </form>
+
+                <!-- Multi-Agent Role Orchestrator (Architect -> Developer -> Tester -> Reviewer) -->
+                <div id="orchestratorPanel" class="section-card"></div>
+
+                <!-- Live Workspace Health, Hotspots & Technical Debt Diagnostics -->
+                <div id="projectHealthPanel" class="section-card"></div>
 
                 <!-- Image 2 Coordinator Topology -->
                 <div class="topology-grid" id="swarmTopology">
@@ -461,10 +471,11 @@
                 </div>
 
                 <div class="segmented-bar" role="tablist" aria-label="Customize sections">
-                  <button class="segmented-tab active" data-custom-tab="appearance" type="button" role="tab" aria-selected="true">Appearance &amp; Layout</button>
+                  <button class="segmented-tab active" data-custom-tab="appearance" type="button" role="tab" aria-selected="true">Appearance</button>
+                  <button class="segmented-tab" data-custom-tab="memory" type="button" role="tab" aria-selected="false">Project Memory</button>
                   <button class="segmented-tab" data-custom-tab="vault" type="button" role="tab" aria-selected="false">Models &amp; Vault</button>
                   <button class="segmented-tab" data-custom-tab="mcp" type="button" role="tab" aria-selected="false">MCP &amp; Skills</button>
-                  <button class="segmented-tab" data-custom-tab="safety" type="button" role="tab" aria-selected="false">Safety &amp; Reliability (100)</button>
+                  <button class="segmented-tab" data-custom-tab="safety" type="button" role="tab" aria-selected="false">Safety (100)</button>
                   <button class="segmented-tab" data-custom-tab="benchmarks" type="button" role="tab" aria-selected="false">Benchmarks</button>
                 </div>
 

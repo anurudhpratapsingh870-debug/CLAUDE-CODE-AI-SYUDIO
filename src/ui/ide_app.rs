@@ -1624,17 +1624,17 @@ impl CastforgeNativeApp {
             (
                 "Analyze the attached image(s) and file(s) and help with them.".to_string(),
                 self.permission_mode == PermissionMode::Plan,
-                self.permission_mode == PermissionMode::Auto,
+                false,
             )
         } else {
             (
                 raw.clone(),
                 self.permission_mode == PermissionMode::Plan,
-                self.permission_mode == PermissionMode::Auto,
+                false,
             )
         };
 
-        if effective_prompt.len() < 2 && !has_attachments {
+        if effective_prompt.is_empty() && !has_attachments {
             return;
         }
 
@@ -1658,6 +1658,17 @@ impl CastforgeNativeApp {
         } else {
             format!("{}\n\n{}", effective_prompt, attachment_context)
         };
+
+        if !self.active_route_has_key() {
+            if let Some(ready_idx) = self
+                .routes
+                .iter()
+                .position(|r| r.provider != ProviderId::OllamaUrl && route_has_credentials(r))
+                .or_else(|| self.routes.iter().position(|r| r.id.starts_with("local-")))
+            {
+                self.selected_route_idx = ready_idx;
+            }
+        }
 
         let route = self.effective_active_route();
         let thread_id = match self.active_thread_id() {
@@ -3103,52 +3114,66 @@ impl CastforgeNativeApp {
                     .id_salt("cf_recent_threads")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // Projects section with 3D faceted isometric cube vector icons
+                        // Workspaces & Projects (real active/recent workspaces only — no fake mockup rows)
                         ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new("  Projects")
+                            egui::RichText::new("  Workspaces")
                                 .size(11.5)
                                 .color(p.ink_muted),
                         );
                         ui.add_space(3.0);
 
-                        for (cube, proj_name, proj_age) in [
-                            (StudioIcon::CubePurple, "Billing revamp", "3d"),
-                            (StudioIcon::CubeEmerald, "Onboarding", "6d"),
-                            (StudioIcon::CubePurple, "Docs search", "17d"),
-                        ] {
+                        if let Some(active_ws) = &current_ws {
+                            let active_name = active_ws
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| crate::ui::webview_host::clean_display_path(active_ws));
                             if rail_project_row(
                                 ui,
-                                cube,
-                                proj_name,
-                                proj_age,
-                                self.primary_view == PrimaryView::Projects && proj_name == "Billing revamp",
+                                StudioIcon::CubeEmerald,
+                                &active_name,
+                                "active",
+                                self.primary_view == PrimaryView::Projects,
                                 p,
                             ) {
                                 nav_target = Some(PrimaryView::Projects);
                             }
+                        } else if recent_workspaces.is_empty() {
+                            if rail_project_row(
+                                ui,
+                                StudioIcon::Folder,
+                                "Open folder...",
+                                "",
+                                false,
+                                p,
+                            ) {
+                                if let Some(dir) = pick_local_folder() {
+                                    switch_ws = Some(dir);
+                                }
+                            }
                         }
 
-                        for (idx, recent) in recent_workspaces.iter().take(2).enumerate() {
+                        for (idx, recent) in recent_workspaces.iter().take(5).enumerate() {
+                            if current_ws.as_ref() == Some(recent) {
+                                continue;
+                            }
                             let name = recent
                                 .file_name()
                                 .map(|n| n.to_string_lossy().to_string())
                                 .unwrap_or_else(|| crate::ui::webview_host::clean_display_path(recent));
                             let cube = if idx % 2 == 0 {
-                                StudioIcon::CubeEmerald
-                            } else {
                                 StudioIcon::CubePurple
+                            } else {
+                                StudioIcon::CubeEmerald
                             };
-                            let is_cur = current_ws.as_ref() == Some(recent);
                             if rail_project_row(
                                 ui,
                                 cube,
                                 &name,
-                                if is_cur { "now" } else { "ws" },
+                                "recent",
                                 false,
                                 p,
-                            ) && !is_cur
-                            {
+                            ) {
                                 switch_ws = Some(recent.clone());
                             }
                         }
@@ -3205,11 +3230,9 @@ impl CastforgeNativeApp {
                         let recents: Vec<SessionThread> =
                             self.sessions.iter().filter(|s| !s.pinned).cloned().collect();
                         if recents.is_empty() && pinned_sessions.is_empty() {
-                            // Default Repository Groups matching image_e24038bd.png
-                            let _ = rail_nav_item_icon(ui, StudioIcon::Folder, "web", false, p);
                             let (c_new, _, _) = rail_thread_row(
                                 ui,
-                                "seed-new-chat",
+                                "empty-new-chat",
                                 "New Chat",
                                 self.primary_view == PrimaryView::Home,
                                 false,
@@ -3219,60 +3242,11 @@ impl CastforgeNativeApp {
                             if c_new {
                                 nav_target = Some(PrimaryView::Home);
                             }
-                            let (c_usage, _, _) = rail_thread_row(
-                                ui,
-                                "seed-usage",
-                                "Usage dashboard",
-                                false,
-                                false,
-                                p.ink_muted,
-                                p,
-                            );
-                            if c_usage {
-                                self.drawer_open = true;
-                                self.drawer_tab = DrawerTab::Diff;
-                            }
-                            let _ = rail_thread_row(
-                                ui,
-                                "seed-invite",
-                                "Invite by email",
-                                false,
-                                false,
-                                p.ink_muted,
-                                p,
-                            );
-
                             ui.add_space(4.0);
-                            let _ = rail_nav_item_icon(ui, StudioIcon::Folder, "api", false, p);
-                            let _ = rail_thread_row(
-                                ui,
-                                "seed-webhook",
-                                "Webhook retries",
-                                false,
-                                true,
-                                p.blue_fg,
-                                p,
-                            );
-                            let _ = rail_thread_row(
-                                ui,
-                                "seed-rotate",
-                                "Rotate API keys",
-                                false,
-                                false,
-                                p.ink_muted,
-                                p,
-                            );
-
-                            ui.add_space(4.0);
-                            let _ = rail_nav_item_icon(ui, StudioIcon::Folder, "mobile", false, p);
-                            let _ = rail_thread_row(
-                                ui,
-                                "seed-ios",
-                                "Fix iOS sign-in",
-                                false,
-                                true,
-                                p.ink_muted,
-                                p,
+                            ui.label(
+                                egui::RichText::new("  No saved threads yet")
+                                    .size(11.0)
+                                    .color(p.ink_muted),
                             );
                         } else {
                             for sess in &recents {
@@ -4498,23 +4472,23 @@ impl CastforgeNativeApp {
                         (
                             StudioIcon::Sparkle,
                             egui::Color32::from_rgb(84, 104, 212),
-                            "Build from spec brief",
-                            "Read docs/usage-dashboard.md and implement the ClickHouse query + CSV export.",
-                            "Read docs/usage-dashboard.md and add a 30-day rolling cost breakdown column with unit tests.",
+                            "Explore codebase architecture",
+                            "Index workspace files, inspect entry points, and map key modules.",
+                            "Inspect the workspace entry points and build configuration to map the architecture.",
                         ),
                         (
                             StudioIcon::ShieldAlert,
                             egui::Color32::from_rgb(22, 148, 134),
                             "Audit diffs & security",
-                            "Inspect all modified files for SQL injection, XSS, or missing input validation.",
-                            "Review all modified files in src/usage/ for parameterized queries, escaping, and edge cases.",
+                            "Inspect modified files for path safety, input validation, and edge cases.",
+                            "Review modified workspace files for bugs, input validation issues, and edge cases.",
                         ),
                         (
                             StudioIcon::Laptop,
                             egui::Color32::from_rgb(124, 92, 224),
                             "Run tests & self-heal",
-                            "Execute test suite in isolated worktree and patch any failing assertions automatically.",
-                            "Run pnpm test, diagnose any failures, and propose minimal surgical patches.",
+                            "Execute compiler diagnostics and workspace tests, then fix any failures.",
+                            "Run workspace compiler checks and tests, diagnose any failures, and apply minimal surgical fixes.",
                         ),
                     ];
 
@@ -7544,33 +7518,13 @@ fn render_coordinator_topology_panel(
             ui.set_width(ui.available_width());
             let spec = ResponsiveLayout::topology_layout_spec(ui.available_width());
 
-            let defaults: [[(&str, &str); 3]; 3] = [
-                [
-                    ("Webhook retries", "running"),
-                    ("Fix iOS sign-in", "review_ready"),
-                    ("Rotate API keys", "idle"),
-                ],
-                [
-                    ("Onboarding screens", "idle"),
-                    ("Icon audit", "idle"),
-                    ("Dark mode tokens", "idle"),
-                ],
-                [
-                    ("Usage dashboard", "review_ready"),
-                    ("Launch checklist", "idle"),
-                    ("Release notes", "idle"),
-                ],
-            ];
             let mut groups: [Vec<(String, String)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
             for (i, s) in sessions.iter().take(9).enumerate() {
                 groups[i % 3].push((s.title.clone(), s.status.clone()));
             }
             for g in 0..3 {
-                let mut d_idx = 0;
-                while groups[g].len() < 3 && d_idx < 3 {
-                    let (t, st) = defaults[g][d_idx];
-                    groups[g].push((t.to_string(), st.to_string()));
-                    d_idx += 1;
+                while groups[g].len() < 1 {
+                    groups[g].push(("Idle — ready for task".to_string(), "idle".to_string()));
                 }
             }
 

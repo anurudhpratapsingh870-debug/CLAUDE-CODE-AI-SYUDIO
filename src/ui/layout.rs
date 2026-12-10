@@ -86,7 +86,8 @@ impl ResponsiveLayout {
             ViewportBreakpoint::Wide => (0.16, 0.13, 0.21),
         };
 
-        let sidebar_min_w = (w * sb_min_ratio).clamp(168.0, 220.0);
+        let sb_floor = if w < 640.0 { 112.0 } else { 168.0 };
+        let sidebar_min_w = (w * sb_min_ratio).clamp(sb_floor, 220.0);
         let sidebar_default_w = (w * target_sb_ratio).clamp(sidebar_min_w, 290.0);
         let sidebar_max_w = (w * sb_max_ratio).clamp(sidebar_default_w, (w * 0.34).max(sidebar_min_w));
 
@@ -95,15 +96,16 @@ impl ResponsiveLayout {
 
         // Guaranteed minimum workspace share so central canvas is never crushed
         let min_workspace_target = match breakpoint {
-            ViewportBreakpoint::Compact => (w * 0.42).clamp(220.0, 320.0),
+            ViewportBreakpoint::Compact => (w * 0.42).clamp(200.0, 320.0),
             ViewportBreakpoint::Medium => (w * 0.42).clamp(360.0, 460.0),
             ViewportBreakpoint::Expanded => (w * 0.44).clamp(480.0, 620.0),
             ViewportBreakpoint::Wide => (w * 0.46).clamp(580.0, 760.0),
         };
 
-        let max_allowed_workbench = (remaining_after_rail - min_workspace_target).max(220.0);
+        let wb_floor = if w < 640.0 { 150.0 } else { 220.0 };
+        let max_allowed_workbench = (remaining_after_rail - min_workspace_target).max(wb_floor);
         let workbench_min_w = match breakpoint {
-            ViewportBreakpoint::Compact => 220.0_f32.min(max_allowed_workbench),
+            ViewportBreakpoint::Compact => wb_floor.min(max_allowed_workbench),
             ViewportBreakpoint::Medium => 260.0_f32.min(max_allowed_workbench),
             ViewportBreakpoint::Expanded | ViewportBreakpoint::Wide => {
                 310.0_f32.min(max_allowed_workbench)

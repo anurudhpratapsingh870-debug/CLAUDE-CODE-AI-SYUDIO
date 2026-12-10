@@ -168,6 +168,23 @@ pub fn lock_session_memory_secrets() {
     }
 }
 
+fn is_placeholder_env_secret(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with("my_")
+        || low.starts_with("your_")
+        || low.starts_with("placeholder")
+        || low.starts_with("changeme")
+        || low.starts_with("replace_me")
+        || low.starts_with("example_")
+        || low.starts_with("sk-xxxx")
+        || low.starts_with("nvapi-xxxx")
+        || matches!(low.as_str(), "test" | "demo" | "none" | "null" | "undefined")
+}
+
 /// Resolves a secret strictly for internal Rust HTTPS dispatch.
 /// Order: in-memory unlocked cache -> OS Credential Manager (DPAPI) -> host process env var.
 pub fn resolve_secret_for_http(provider: ProviderId) -> Option<String> {
@@ -190,7 +207,8 @@ pub fn resolve_secret_for_http(provider: ProviderId) -> Option<String> {
     }
     std::env::var(provider.env_var_name())
         .ok()
-        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !is_placeholder_env_secret(v))
 }
 
 /// Returns only boolean presence flags for UI display — never raw secret strings.
@@ -493,5 +511,16 @@ mod tests {
 
         let _ = clear_secret(ProviderId::Nvidia);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filters_placeholder_env_secrets() {
+        assert!(is_placeholder_env_secret(""));
+        assert!(is_placeholder_env_secret("   "));
+        assert!(is_placeholder_env_secret("MY_GEMINI_API_KEY_12345"));
+        assert!(is_placeholder_env_secret("your_api_key_here"));
+        assert!(is_placeholder_env_secret("placeholder"));
+        assert!(!is_placeholder_env_secret("AIzaSyRealTokenValueExample987654"));
+        assert!(!is_placeholder_env_secret("nvapi-real-token-12345"));
     }
 }

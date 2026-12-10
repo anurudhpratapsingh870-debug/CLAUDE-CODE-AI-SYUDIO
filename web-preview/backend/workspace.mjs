@@ -13,11 +13,21 @@ import {
 } from './security.mjs';
 
 // Per-file metadata & content cache keyed by absPath -> { mtimeMs, size, lines, sha256, content }
+const MAX_FILE_CACHE_ENTRIES = 1000;
 const fileEntryCache = new Map();
 // Per-workspace scan snapshot cache keyed by `${workspaceRoot}::${maxFiles}::${maxFileBytes}::${inlineContentLimitBytes}`
 const workspaceScanCache = new Map();
 // Open SQLite WAL instances keyed by workspaceRoot
 const sqliteDbMap = new Map();
+
+function setFileEntryCache(absPath, entry) {
+  if (fileEntryCache.has(absPath)) fileEntryCache.delete(absPath);
+  fileEntryCache.set(absPath, entry);
+  while (fileEntryCache.size > MAX_FILE_CACHE_ENTRIES) {
+    const oldestKey = fileEntryCache.keys().next().value;
+    fileEntryCache.delete(oldestKey);
+  }
+}
 
 export function invalidateWorkspaceCache(workspaceRoot = null) {
   if (!workspaceRoot) {
@@ -252,7 +262,7 @@ export function scanWorkspaceFiles(
               if (content.includes('\0')) continue;
               const lines = content.split('\n').length;
               const hash = sha256Text(content);
-              fileEntryCache.set(full, {
+              setFileEntryCache(full, {
                 mtimeMs: stat.mtimeMs,
                 size: stat.size,
                 lines,
@@ -387,7 +397,7 @@ export function writeWorkspaceFileAtomic(workspaceRoot, relPath, content, { expe
   }
   fs.mkdirSync(path.dirname(absPath), { recursive: true });
   const text = String(content ?? '');
-  const tmp = `${absPath}.castforge.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${absPath}.castforge.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
     fs.writeFileSync(tmp, text, 'utf8');
     fs.renameSync(tmp, absPath);
@@ -398,7 +408,7 @@ export function writeWorkspaceFileAtomic(workspaceRoot, relPath, content, { expe
   const hash = sha256Text(text);
   try {
     const stat = fs.statSync(absPath);
-    fileEntryCache.set(absPath, {
+    setFileEntryCache(absPath, {
       mtimeMs: stat.mtimeMs,
       size: stat.size,
       lines: text.split('\n').length,
@@ -468,13 +478,15 @@ export function createCheckpointSnapshot(workspaceRoot, label = 'Manual snapshot
   const blobsDir = path.join(cpDir, 'blobs');
   fs.mkdirSync(blobsDir, { recursive: true });
 
-  const { files } = scanWorkspaceFiles(workspaceRoot, { maxFiles: 400, maxFileBytes: 512 * 1024 });
+  const { files } = scanWorkspaceFiles(workspaceRoot, { maxFiles: 400, maxFileBytes: 512 * 1024, forceRefresh: true });
   const manifest = [];
   for (const f of files) {
     const hash = f.sha256 || sha256Text(f.content);
     const blobPath = path.join(blobsDir, `${hash}.blob`);
     if (!fs.existsSync(blobPath)) {
-      fs.writeFileSync(blobPath, f.content, 'utf8');
+      const tmpBlob = `${blobPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(tmpBlob, f.content, 'utf8');
+      try { fs.renameSync(tmpBlob, blobPath); } catch { try { fs.unlinkSync(tmpBlob); } catch { /* ignore */ } }
     }
     manifest.push({ path: f.path, hash });
   }
@@ -508,15 +520,22 @@ export function restoreCheckpointSnapshot(workspaceRoot, checkpointId) {
     throw new Error(`Checkpoint '${checkpointId}' not found.`);
   }
   let restoredCount = 0;
+  let missingBlobs = 0;
   for (const item of target.manifest || []) {
     const blobPath = path.join(blobsDir, `${item.hash}.blob`);
-    if (!fs.existsSync(blobPath)) continue;
+    if (!fs.existsSync(blobPath)) {
+      missingBlobs += 1;
+      continue;
+    }
     const content = fs.readFileSync(blobPath, 'utf8');
     writeWorkspaceFileAtomic(workspaceRoot, item.path, content);
     restoredCount += 1;
   }
+  if (missingBlobs > 0 && restoredCount === 0 && (target.manifest || []).length > 0) {
+    throw new Error(`Checkpoint '${checkpointId}' blobs are missing from disk (${missingBlobs} missing).`);
+  }
   invalidateWorkspaceCache(workspaceRoot);
-  return { id: target.id, label: target.label, restoredCount };
+  return { id: target.id, label: target.label, restoredCount, missingBlobs };
 }
 
 /* ===========================
@@ -539,9 +558,14 @@ function readJsonOrDefault(filePath, fallback) {
 
 function writeJsonAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
-  fs.renameSync(tmp, filePath);
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 function getWorkspaceDb(workspaceRoot) {
@@ -549,12 +573,22 @@ function getWorkspaceDb(workspaceRoot) {
   const metaDir = castforgeMetaDir(normRoot);
   const dbPath = path.join(metaDir, 'studio.sqlite');
   const existing = sqliteDbMap.get(normRoot);
-  if (existing && fs.existsSync(dbPath)) {
-    return existing;
+  if (existing) {
+    try {
+      if (fs.existsSync(dbPath)) {
+        existing.prepare('SELECT 1').get();
+        return existing;
+      }
+    } catch {
+      // Stale or closed DB handle; evict and re-open cleanly
+    }
+    try { existing.close(); } catch { /* ignore */ }
+    sqliteDbMap.delete(normRoot);
   }
   try {
     const db = new DatabaseSync(dbPath);
     db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       CREATE TABLE IF NOT EXISTS kv_store (
@@ -641,6 +675,13 @@ export function saveSessions(workspaceRoot, payload) {
 export function loadSettings(workspaceRoot) {
   return readStateStore(workspaceRoot, 'settings', 'settings.json', {
     missionBudgetUsd: 2.5,
+    autoVerifyAfterEdit: true,
+    roleModels: {
+      architect: 'gemini-2.5-pro',
+      developer: 'gpt-4.1',
+      tester: 'gemini-2.5-flash',
+      reviewer: 'claude-sonnet-4-20250514',
+    },
     appearance: null,
     skills: [
       { id: 'sk-minimal', name: 'Minimal Surgical Edits', desc: 'Prefer minimal find-and-replace edits over full file rewrites.', enabled: true },

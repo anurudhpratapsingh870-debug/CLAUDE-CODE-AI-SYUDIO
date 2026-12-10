@@ -7,12 +7,14 @@ import {
   UI_FONT_PRESETS,
   applyFileHunksDecision,
   applyHunkDecision,
+  buildUnifiedPatchFromFiles,
   buildWorkspaceTree,
   compactModelName,
   computeTotalDiffStats,
   escapeHtml,
   formatInlineMarkdown,
   normalizeAppearance,
+  renderMarkdownProse,
   resolveComposerPalette,
   runDeterministicBenchmarks,
   searchSymbolsBM25,
@@ -23,6 +25,7 @@ import {
   bridgeAgentApprove,
   bridgeAgentCancel,
   bridgeAgentStream,
+  bridgeCodeIntel,
   bridgeCreateCheckpoint,
   bridgeCreateWorktree,
   bridgeDesktopState,
@@ -37,8 +40,13 @@ import {
   bridgeGitDiff,
   bridgeInlineEdit,
   bridgeMergeWorktree,
+  bridgeOrchestrate,
   bridgePickFolder,
   bridgeProbeMcp,
+  bridgeProjectContextGenerate,
+  bridgeProjectContextGet,
+  bridgeProjectContextSave,
+  bridgeProjectHealth,
   bridgeRestoreCheckpoint,
   bridgeRunReliabilitySuite,
   bridgeRunWorkflow,
@@ -54,6 +62,7 @@ import {
   bridgeVaultLock,
   bridgeVaultStatus,
   bridgeVaultVerifyPin,
+  bridgeVerifyWorkspace,
   isTauriDesktop,
 } from './tauri-bridge.js';
 
@@ -61,6 +70,10 @@ const APPEARANCE_STORAGE_KEY = 'castforge_studio_appearance_v1';
 
 const SLASH_COMMANDS = [
   { cmd: '/diff', desc: 'Open diff hunk review drawer' },
+  { cmd: '/verify', desc: 'Run full workspace verification gate (syntax, lint, tests)' },
+  { cmd: '/orchestrate', desc: 'Open Multi-Agent Mission Orchestrator (Architect -> Dev -> Tester -> Reviewer)' },
+  { cmd: '/health', desc: 'Inspect codebase hotspots, circular imports, and technical debt' },
+  { cmd: '/memory', desc: 'Open or generate CASTFORGE.md project memory' },
   { cmd: '/preview', desc: 'Open live HTML artifact preview' },
   { cmd: '/test', desc: 'Run test suite in Shell drawer' },
   { cmd: '/undo', desc: 'Restore latest pre-mission checkpoint' },
@@ -225,11 +238,18 @@ const state = {
   isGitRepo: false,
   workspaceTrusted: true,
   missionBudgetUsd: 2.5,
+  autoVerifyAfterEdit: true,
+  roleModels: {
+    architect: 'gemini-2.5-pro',
+    developer: 'gpt-4.1',
+    tester: 'gemini-2.5-flash',
+    reviewer: 'claude-sonnet-4-20250514',
+  },
   railOpen: true,
   view: 'thread', // thread | projects | automations | customize
   activeProjectId: 'workspace-coord',
   activeSharedContext: 'Docs',
-  customizeTab: 'appearance', // appearance | vault | mcp | safety | benchmarks
+  customizeTab: 'appearance', // appearance | memory | vault | mcp | safety | benchmarks
   activeThreadId: 'new-chat',
   navHistory: [],
   navFuture: [],
@@ -249,6 +269,20 @@ const state = {
   inlineEditBusy: false,
   fileConflict: null,
   fileTreeFilter: '',
+  projectMemory: null,
+  projectMemoryEditorPath: 'CASTFORGE.md',
+  projectMemoryEditorText: '',
+  projectMemoryMsg: null,
+  verifyGateResult: null,
+  verifyGateBusy: false,
+  orchestrationGoal: '',
+  orchestrationMode: 'plan-verify',
+  orchestrationBusy: false,
+  orchestrationResult: null,
+  projectHealth: null,
+  projectHealthBusy: false,
+  codeIntelCache: new Map(),
+  codeIntelLoadingPath: '',
   repoFilter: '',
   bm25Query: '',
   files: [],
@@ -433,6 +467,7 @@ function renderTopbar() {
   } else {
     const labels = {
       appearance: 'Appearance & Layout',
+      memory: 'Project Memory',
       vault: 'Models & Vault',
       mcp: 'MCP & Skills',
       safety: 'Safety & Reliability (100)',
@@ -473,13 +508,61 @@ function renderThread() {
   if (!thread || thread.messages.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-thread-state';
+    const pm = state.projectMemory;
+    const stackLabel = pm?.stack?.languages?.length
+      ? [...pm.stack.languages, ...(pm.stack.frameworks || [])].slice(0, 3).join(' · ')
+      : `${state.files.length} workspace files`;
+    const activeM = MODELS[state.selectedModelIdx] || MODELS[0];
+    const rateLabel = activeM && (activeM.costPer1kInput > 0 || activeM.costPer1kOutput > 0)
+      ? `$${Number(activeM.costPer1kInput || 0).toFixed(4)}/1k in`
+      : '$0.00 Local';
+    const memLabel = pm?.hasMemory
+      ? `Memory: ${pm.activePath}`
+      : 'Memory: No CASTFORGE.md yet';
+
     empty.innerHTML = `
       <div>
         <h1 class="empty-thread-heading">What are we building next?</h1>
         <p class="empty-thread-sub">Drop screenshots or files anywhere, type <code class="cf-inline-code">/</code> for slash commands or <code class="cf-inline-code">@</code> for repository files, or start with a workflow below.</p>
       </div>
+      <div id="workspaceReadinessStrip" class="readiness-strip">
+        <div class="readiness-meta">
+          <span>${escapeHtml(stackLabel)}</span>
+          <span aria-hidden="true">·</span>
+          <span id="readinessMemLabel">${escapeHtml(memLabel)}</span>
+          <span aria-hidden="true">·</span>
+          <span class="tabular-nums">${escapeHtml(rateLabel)}</span>
+        </div>
+        <div class="readiness-actions">
+          <button id="btnQuickMemory" class="text-action-btn" type="button">${pm?.hasMemory ? 'Edit Project Memory' : 'Generate CASTFORGE.md'}</button>
+          <span aria-hidden="true">·</span>
+          <button id="btnQuickVerify" class="text-action-btn" type="button">Run Verify Gate</button>
+        </div>
+      </div>
       <div class="starter-grid"></div>
     `;
+    empty.querySelector('#btnQuickMemory').addEventListener('click', async () => {
+      if (state.projectMemory?.hasMemory) {
+        await openProjectMemoryTab();
+      } else {
+        const res = await bridgeProjectContextGenerate('CASTFORGE.md', true);
+        if (res && res.ok) {
+          state.projectMemory = res.memory || state.projectMemory;
+          state.projectMemoryEditorPath = res.path || 'CASTFORGE.md';
+          state.projectMemoryEditorText = res.markdown || '';
+          state.projectMemoryMsg = { ok: true, text: `Generated ${res.path || 'CASTFORGE.md'} from workspace structure (CF-015 clean).` };
+          await syncDesktopEngineState({ preserveShell: true });
+          openCustomizeTab('memory');
+          showToast(`Generated ${res.path || 'CASTFORGE.md'} project memory.`);
+        } else {
+          showToast(res?.error || 'Could not generate CASTFORGE.md.');
+        }
+      }
+    });
+    empty.querySelector('#btnQuickVerify').addEventListener('click', async () => {
+      await runWorkspaceVerifyGateUI();
+    });
+
     const grid = empty.querySelector('.starter-grid');
     for (const s of STARTER_PROMPTS) {
       const card = document.createElement('button');
@@ -549,8 +632,7 @@ function renderThread() {
     if (msg.prose) {
       const proseDiv = document.createElement('div');
       proseDiv.className = 'assistant-prose';
-      const paragraphs = msg.prose.split(/\n\n+/);
-      proseDiv.innerHTML = paragraphs.map((p) => `<p>${formatInlineMarkdown(p)}</p>`).join('');
+      proseDiv.innerHTML = renderMarkdownProse(msg.prose);
       col.appendChild(proseDiv);
     }
 
@@ -708,6 +790,18 @@ function renderComposer() {
   $('modeLabel').textContent = MODES[state.modeIdx];
   $('effortLabel').textContent = EFFORTS[state.effortIdx];
   $('ctxPctLabel').textContent = `${state.ctxPct}%`;
+  const spendEl = $('spendBudgetLabel');
+  if (spendEl) {
+    const spent = Number(state.telemetry?.totalCostUsd || 0);
+    const cap = Number(state.missionBudgetUsd || 2.5);
+    spendEl.textContent = `$${spent < 0.01 && spent > 0 ? spent.toFixed(4) : spent.toFixed(2)} / $${cap.toFixed(2)} cap`;
+  }
+  const sendBtn = $('btnComposerSend');
+  if (sendBtn) {
+    sendBtn.disabled = Boolean(state.composerBusy || state.activeRunId);
+    sendBtn.setAttribute('aria-busy', String(Boolean(state.composerBusy || state.activeRunId)));
+    sendBtn.title = sendBtn.disabled ? 'Mission in progress...' : 'Send message (Enter)';
+  }
   const circumference = 37.7;
   $('ctxRingArc').setAttribute('stroke-dashoffset', String((circumference * (1 - state.ctxPct / 100)).toFixed(1)));
 
@@ -744,6 +838,7 @@ function renderComposer() {
     item.innerHTML = `<span>${escapeHtml(m.label)}</span><span style="font-size:11.5px;color:var(--ink-muted)">${escapeHtml(m.provider)}</span>`;
     item.addEventListener('click', () => {
       state.selectedModelIdx = idx;
+      state.hasUserModelChoice = true;
       menu.classList.add('hidden');
       renderComposer();
     });
@@ -812,6 +907,16 @@ async function executeSlashCommand(cmd) {
     state.drawerTab = 'diff';
     await refreshGitDiffsIntoState();
     renderAll();
+  } else if (cmd === '/verify') {
+    await runWorkspaceVerifyGateUI();
+  } else if (cmd === '/orchestrate' || cmd === '/health') {
+    navigate('projects');
+    await refreshProjectHealthUI();
+    if (cmd === '/orchestrate') {
+      setTimeout(() => $('orchestratorGoalInput')?.focus(), 50);
+    }
+  } else if (cmd === '/memory') {
+    await openProjectMemoryTab();
   } else if (cmd === '/preview') {
     state.drawerOpen = true;
     state.drawerTab = 'preview';
@@ -872,9 +977,239 @@ async function executeSlashCommand(cmd) {
 }
 
 /* ===========================
-   PAGE 2: PROJECTS & COORDINATORS
+   PAGE 2: PROJECTS, MULTI-AGENT ORCHESTRATOR & WORKSPACE HEALTH
    =========================== */
+async function refreshProjectHealthUI() {
+  state.projectHealthBusy = true;
+  if (state.view === 'projects') renderProjectHealthPanel();
+  try {
+    const res = await bridgeProjectHealth();
+    if (res && res.ok) {
+      state.projectHealth = res;
+    }
+  } finally {
+    state.projectHealthBusy = false;
+    if (state.view === 'projects') renderProjectHealthPanel();
+  }
+}
+
+function renderOrchestratorPanel() {
+  const panel = $('orchestratorPanel');
+  if (!panel) return;
+  const res = state.orchestrationResult;
+  const verdictTone = res
+    ? res.verdict === 'APPROVE' && res.allPassed
+      ? 'var(--green)'
+      : 'var(--red)'
+    : 'var(--ink-muted)';
+
+  panel.innerHTML = `
+    <div class="section-card-head">
+      <div>
+        <h2 class="section-card-title">Multi-Agent Mission Orchestrator</h2>
+        <div class="section-card-meta">Coordinates Architect (plan &amp; file-ownership lock) → Developer (scoped edits) → Tester (verification gate) → Reviewer (security &amp; caller audit)</div>
+      </div>
+      ${
+        res
+          ? `<span class="tabular-nums" style="font-size:12px;font-weight:600;color:${verdictTone};white-space:nowrap;flex-shrink:0">${escapeHtml(res.verdict || res.status)} · ${res.totalDurationMs || 0}ms</span>`
+          : `<span style="font-size:12px;color:var(--ink-muted);white-space:nowrap;flex-shrink:0">Role-routed · Verified</span>`
+      }
+    </div>
+    <form id="orchestratorForm" class="orch-form">
+      <input id="orchestratorGoalInput" class="field-input" type="text" placeholder="Describe an engineering goal (e.g. Audit server.mjs routes and verify workspace integrity)..." value="${escapeHtml(state.orchestrationGoal || '')}" aria-label="Multi-agent engineering goal" />
+      <select id="orchestratorModeSelect" class="field-input" aria-label="Orchestration execution mode">
+        <option value="plan-verify" ${state.orchestrationMode === 'plan-verify' ? 'selected' : ''}>Plan &amp; Verify (Safe)</option>
+        <option value="apply" ${state.orchestrationMode === 'apply' ? 'selected' : ''}>Apply &amp; Verify (Scoped)</option>
+      </select>
+      <button id="btnRunOrchestrator" class="primary-btn" type="submit" ${state.orchestrationBusy ? 'disabled' : ''}>${state.orchestrationBusy ? 'Orchestrating…' : 'Run Multi-Agent Pipeline'}</button>
+    </form>
+    <div id="orchestratorOutput"></div>
+  `;
+
+  panel.querySelector('#orchestratorGoalInput').addEventListener('input', (e) => {
+    state.orchestrationGoal = e.target.value;
+  });
+  panel.querySelector('#orchestratorModeSelect').addEventListener('change', (e) => {
+    state.orchestrationMode = e.target.value;
+  });
+  panel.querySelector('#orchestratorForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const goal = panel.querySelector('#orchestratorGoalInput').value.trim();
+    const mode = panel.querySelector('#orchestratorModeSelect').value;
+    if (!goal) {
+      showToast('Enter an engineering goal before starting the multi-agent pipeline.');
+      return;
+    }
+    state.orchestrationGoal = goal;
+    state.orchestrationMode = mode;
+    state.orchestrationBusy = true;
+    renderOrchestratorPanel();
+    try {
+      const out = await bridgeOrchestrate({ goal, mode, skipShellTests: true });
+      if (out && out.ok) {
+        state.orchestrationResult = out;
+        await syncDesktopEngineState({ preserveShell: true });
+        showToast(`Orchestration finished: ${out.verdict} (${out.totalDurationMs}ms).`);
+      } else {
+        showToast(out?.error || 'Multi-agent orchestration failed.');
+      }
+    } finally {
+      state.orchestrationBusy = false;
+      renderOrchestratorPanel();
+    }
+  });
+
+  const outEl = panel.querySelector('#orchestratorOutput');
+  if (res && Array.isArray(res.stages)) {
+    const grid = document.createElement('div');
+    grid.className = 'orch-stage-grid';
+    for (const st of res.stages) {
+      const stCls = st.status === 'PASSED' ? 'st-passed' : st.status === 'FAILED' ? 'st-failed' : 'st-skipped';
+      const card = document.createElement('div');
+      card.className = 'orch-stage-card';
+      card.innerHTML = `
+        <div class="orch-stage-head">
+          <span class="orch-stage-role">${escapeHtml(st.role)}</span>
+          <span class="orch-stage-status ${stCls}">${escapeHtml(st.status)}</span>
+        </div>
+        <div class="orch-stage-meta">${escapeHtml(st.model || 'Engine')} · ${st.durationMs || 0}ms</div>
+        <div class="orch-stage-summary">${escapeHtml(st.summary || '')}</div>
+        ${st.detail ? `<pre class="verify-check-out">${escapeHtml(st.detail)}</pre>` : ''}
+      `;
+      grid.appendChild(card);
+    }
+    outEl.appendChild(grid);
+  }
+}
+
+function renderProjectHealthPanel() {
+  const panel = $('projectHealthPanel');
+  if (!panel) return;
+  if (!state.projectHealth && !state.projectHealthBusy) {
+    refreshProjectHealthUI();
+  }
+  const h = state.projectHealth;
+  panel.innerHTML = `
+    <div class="section-card-head">
+      <div>
+        <h2 class="section-card-title">Workspace Health &amp; Architecture Diagnostics</h2>
+        <div class="section-card-meta">Live static graph audit for dependency hotspots, circular imports, oversized modules, and technical debt markers</div>
+      </div>
+      <button id="btnRefreshHealth" class="secondary-btn sm-btn" type="button" ${state.projectHealthBusy ? 'disabled' : ''}>${state.projectHealthBusy ? 'Scanning…' : 'Refresh Audit'}</button>
+    </div>
+    ${
+      h
+        ? `
+      <div class="telemetry-strip">
+        <div>
+          <div class="telemetry-cell-label">Indexed Files</div>
+          <div class="telemetry-cell-val">${h.fileCount}</div>
+        </div>
+        <div>
+          <div class="telemetry-cell-label">Dependency Edges</div>
+          <div class="telemetry-cell-val">${h.edgeCount}</div>
+        </div>
+        <div>
+          <div class="telemetry-cell-label">Circular Imports</div>
+          <div class="telemetry-cell-val" style="color:${h.circularDependencies.length > 0 ? 'var(--red)' : 'var(--green)'}">${h.circularDependencies.length}</div>
+        </div>
+        <div>
+          <div class="telemetry-cell-label">Debt Markers / Dirty</div>
+          <div class="telemetry-cell-val">${h.debtMarkers.length} / ${h.dirtyFilesCount}</div>
+        </div>
+      </div>
+      <div class="health-cols">
+        <div>
+          <div class="health-list-title">Architectural Blast-Radius Hotspots</div>
+          <div id="healthHotspotsList"></div>
+        </div>
+        <div>
+          <div class="health-list-title">Technical Debt &amp; Large Modules</div>
+          <div id="healthDebtList"></div>
+        </div>
+      </div>
+    `
+        : `<div style="font-size:12.5px;color:var(--ink-muted);padding:4px 0">Scanning workspace dependency graph and modules…</div>`
+    }
+  `;
+
+  panel.querySelector('#btnRefreshHealth').addEventListener('click', () => refreshProjectHealthUI());
+
+  if (h) {
+    const hsEl = panel.querySelector('#healthHotspotsList');
+    if (h.hotspots.length === 0) {
+      hsEl.innerHTML = `<div style="font-size:12px;color:var(--ink-muted);padding:4px 0">No cross-file import hotspots detected yet.</div>`;
+    } else {
+      for (const hs of h.hotspots.slice(0, 5)) {
+        const btn = document.createElement('button');
+        btn.className = 'health-row-btn';
+        btn.type = 'button';
+        btn.innerHTML = `
+          <span style="font-family:var(--mono-font);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(hs.path)}</span>
+          <span class="tabular-nums" style="font-size:11.5px;color:var(--ink-muted);white-space:nowrap">${hs.importedByCount} callers · ${hs.exportsCount} exports</span>
+        `;
+        btn.addEventListener('click', async () => {
+          state.drawerOpen = true;
+          state.drawerTab = 'files';
+          state.activeFileView = hs.path;
+          state.activeFileLine = 1;
+          await ensureFileContentLoaded(hs.path);
+          renderAll();
+        });
+        hsEl.appendChild(btn);
+      }
+    }
+
+    const debtEl = panel.querySelector('#healthDebtList');
+    const items = [
+      ...h.circularDependencies.slice(0, 2).map((cyc) => ({
+        path: cyc[0],
+        line: 1,
+        label: `CYCLE: ${cyc.join(' → ')}`,
+        meta: 'circular',
+      })),
+      ...h.debtMarkers.slice(0, 4).map((d) => ({
+        path: d.path,
+        line: d.line,
+        label: `${d.path}:${d.line} (${d.tag})`,
+        meta: d.snippet.slice(0, 34),
+      })),
+      ...h.largeFiles.slice(0, 3).map((lf) => ({
+        path: lf.path,
+        line: 1,
+        label: lf.path,
+        meta: `${lf.lines} lines`,
+      })),
+    ].slice(0, 5);
+
+    if (items.length === 0) {
+      debtEl.innerHTML = `<div style="font-size:12px;color:var(--ink-muted);padding:4px 0">Zero circular imports or comment debt markers found.</div>`;
+    } else {
+      for (const it of items) {
+        const btn = document.createElement('button');
+        btn.className = 'health-row-btn';
+        btn.type = 'button';
+        btn.innerHTML = `
+          <span style="font-family:var(--mono-font);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(it.label)}</span>
+          <span class="tabular-nums" style="font-size:11.5px;color:var(--ink-muted);white-space:nowrap">${escapeHtml(it.meta)}</span>
+        `;
+        btn.addEventListener('click', async () => {
+          state.drawerOpen = true;
+          state.drawerTab = 'files';
+          state.activeFileView = it.path;
+          state.activeFileLine = it.line || 1;
+          await ensureFileContentLoaded(it.path);
+          renderAll();
+        });
+        debtEl.appendChild(btn);
+      }
+    }
+  }
+}
+
 function renderProjectsView() {
+  renderOrchestratorPanel();
+  renderProjectHealthPanel();
   const agentsCols = $('topoAgentsCols');
   agentsCols.innerHTML = '';
 
@@ -1064,7 +1399,7 @@ function renderWorkflows() {
         <h2 class="section-card-title">Create Sandboxed Automation Pipeline</h2>
         <div class="section-card-meta">Commands persist in .castforge/workflows.json and execute under Workspace Trust &amp; shell confinement</div>
       </div>
-      <span style="font-size:12px;color:${state.workspaceTrusted ? 'var(--green)' : 'var(--amber)'};font-weight:600">${
+      <span style="white-space:nowrap;flex-shrink:0;font-size:12px;color:${state.workspaceTrusted ? 'var(--green)' : 'var(--amber)'};font-weight:600">${
         state.workspaceTrusted ? '● Trusted' : '● Safe Mode (Paused)'
       }</span>
     </div>
@@ -1189,6 +1524,8 @@ function renderCustomizeView() {
 
   if (state.customizeTab === 'appearance') {
     renderAppearanceTab(body);
+  } else if (state.customizeTab === 'memory') {
+    renderProjectMemoryTab(body);
   } else if (state.customizeTab === 'vault') {
     renderVaultTab(body);
   } else if (state.customizeTab === 'mcp') {
@@ -1198,6 +1535,156 @@ function renderCustomizeView() {
   } else if (state.customizeTab === 'benchmarks') {
     renderBenchmarksTab(body);
   }
+}
+
+async function openProjectMemoryTab() {
+  const fresh = await bridgeProjectContextGet();
+  if (fresh && fresh.ok) {
+    state.projectMemory = fresh;
+    state.projectMemoryEditorPath = fresh.activePath || 'CASTFORGE.md';
+    state.projectMemoryEditorText = fresh.activeContent || '';
+  }
+  openCustomizeTab('memory');
+}
+
+async function runWorkspaceVerifyGateUI() {
+  state.drawerOpen = true;
+  state.drawerTab = 'diff';
+  state.verifyGateBusy = true;
+  renderAll();
+  try {
+    const res = await bridgeVerifyWorkspace({ skipShellTests: false });
+    if (res && res.ok) {
+      state.verifyGateResult = res;
+      showToast(
+        res.allPassed
+          ? `Verify Gate passed (${res.passedCount}/${res.totalChecks} checks in ${res.totalDurationMs}ms).`
+          : `Verify Gate found ${res.failedCount} failing check(s).`
+      );
+    } else {
+      showToast(res?.error || 'Could not reach workspace verification gate.');
+    }
+  } finally {
+    state.verifyGateBusy = false;
+    renderDrawer();
+  }
+}
+
+function renderProjectMemoryTab(body) {
+  const pm = state.projectMemory;
+  if (!pm) {
+    bridgeProjectContextGet().then((res) => {
+      if (res && res.ok) {
+        state.projectMemory = res;
+        if (!state.projectMemoryEditorText && res.activeContent) {
+          state.projectMemoryEditorPath = res.activePath || 'CASTFORGE.md';
+          state.projectMemoryEditorText = res.activeContent;
+        }
+        if (state.view === 'customize' && state.customizeTab === 'memory') renderCustomizeView();
+      }
+    });
+  } else if (!state.projectMemoryEditorText && pm.activeContent) {
+    state.projectMemoryEditorPath = pm.activePath || 'CASTFORGE.md';
+    state.projectMemoryEditorText = pm.activeContent;
+  }
+
+  const stack = pm?.stack;
+  const detectedList = pm?.detected || [];
+  const card = document.createElement('div');
+  card.className = 'section-card';
+  card.innerHTML = `
+    <div class="section-card-head">
+      <div>
+        <h2 class="section-card-title">Unified Project Memory (CASTFORGE.md · CLAUDE.md · AGENTS.md · .cursorrules)</h2>
+        <div class="section-card-meta">Automatically scanned for prompt injection (CF-015) and loaded into every agent mission so Castforge remembers your stack, scripts, and standards across sessions.</div>
+      </div>
+      <button id="btnGenerateProjectMemory" class="primary-btn sm-btn" type="button">Auto-Generate from Repo</button>
+    </div>
+    <div class="readiness-meta" style="font-size:12.5px;color:var(--ink-muted);margin-bottom:12px">
+      <span>Detected stack: ${escapeHtml(stack ? [...(stack.languages || []), ...(stack.frameworks || [])].join(', ') : 'Scanning...')}</span>
+      <span aria-hidden="true">·</span>
+      <span>Active file: ${escapeHtml(pm?.activePath || 'None yet')}</span>
+      <span aria-hidden="true">·</span>
+      <span style="color:${pm?.activeSafe === false ? 'var(--red)' : 'var(--green)'}">${pm?.activeSafe === false ? 'CF-015 Blocked Poisoned Rules' : 'CF-015 Clean'}</span>
+    </div>
+    <form id="projectMemoryForm" class="stack-md">
+      <div class="form-row-2">
+        <label class="field-label">
+          <span>Target instruction file</span>
+          <select id="projectMemoryFileSelect" class="field-input">
+            ${['CASTFORGE.md', 'CLAUDE.md', 'AGENTS.md', '.cursorrules']
+              .map((name) => `<option value="${name}" ${state.projectMemoryEditorPath === name ? 'selected' : ''}>${name}</option>`)
+              .join('')}
+          </select>
+        </label>
+        <div class="field-label">
+          <span>Detected in workspace</span>
+          <div style="font-size:12.5px;color:var(--ink-muted);padding-top:8px">
+            ${detectedList.length ? detectedList.map((d) => `${escapeHtml(d.path)} (${d.lines}L)`).join(' · ') : 'No instruction files saved yet'}
+          </div>
+        </div>
+      </div>
+      <label class="field-label">
+        <span>Project architecture, verification commands, and coding rules</span>
+        <textarea id="projectMemoryTextarea" class="memory-editor-textarea" placeholder="Click 'Auto-Generate from Repo' or write custom project instructions...">${escapeHtml(state.projectMemoryEditorText || '')}</textarea>
+      </label>
+      <div class="form-actions">
+        <button id="btnSaveProjectMemory" class="primary-btn" type="submit">Save &amp; Scan (CF-015)</button>
+      </div>
+      <div id="projectMemoryResultMsg" class="vault-msg ${state.projectMemoryMsg ? (state.projectMemoryMsg.ok ? 'ok' : 'err') : 'hidden'}">${state.projectMemoryMsg ? escapeHtml(state.projectMemoryMsg.text) : ''}</div>
+    </form>
+  `;
+
+  card.querySelector('#projectMemoryFileSelect').addEventListener('change', (e) => {
+    state.projectMemoryEditorPath = e.target.value;
+    const matched = (state.projectMemory?.files || []).find((f) => f.path === state.projectMemoryEditorPath);
+    if (matched) {
+      state.projectMemoryEditorText = matched.content || '';
+      card.querySelector('#projectMemoryTextarea').value = state.projectMemoryEditorText;
+    }
+  });
+
+  card.querySelector('#projectMemoryTextarea').addEventListener('input', (e) => {
+    state.projectMemoryEditorText = e.target.value;
+  });
+
+  card.querySelector('#btnGenerateProjectMemory').addEventListener('click', async () => {
+    const target = card.querySelector('#projectMemoryFileSelect').value;
+    const res = await bridgeProjectContextGenerate(target, true);
+    if (res && res.ok) {
+      state.projectMemory = res.memory || state.projectMemory;
+      state.projectMemoryEditorPath = res.path || target;
+      state.projectMemoryEditorText = res.markdown || '';
+      state.projectMemoryMsg = { ok: true, text: `Generated and saved ${state.projectMemoryEditorPath} (${res.memory?.detected?.find((d) => d.path === state.projectMemoryEditorPath)?.lines || 0} lines, CF-015 clean).` };
+      await syncDesktopEngineState({ preserveShell: true });
+      renderCustomizeView();
+      showToast(`Generated ${state.projectMemoryEditorPath}.`);
+    } else {
+      state.projectMemoryMsg = { ok: false, text: res?.error || 'Could not generate project memory.' };
+      renderCustomizeView();
+    }
+  });
+
+  card.querySelector('#projectMemoryForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const target = card.querySelector('#projectMemoryFileSelect').value;
+    const content = card.querySelector('#projectMemoryTextarea').value;
+    state.projectMemoryEditorPath = target;
+    state.projectMemoryEditorText = content;
+    const res = await bridgeProjectContextSave(target, content);
+    if (res && res.ok) {
+      state.projectMemory = res.memory || state.projectMemory;
+      state.projectMemoryMsg = { ok: true, text: `Saved ${res.path} with pre-edit checkpoint (${res.checkpointId || 'ok'}) and passed CF-015 scan.` };
+      await syncDesktopEngineState({ preserveShell: true });
+      renderCustomizeView();
+      showToast(`Saved ${res.path}.`);
+    } else {
+      state.projectMemoryMsg = { ok: false, text: res?.error || 'Failed to save project memory.' };
+      renderCustomizeView();
+    }
+  });
+
+  body.appendChild(card);
 }
 
 function renderAppearanceTab(body) {
@@ -1422,6 +1909,91 @@ function renderAppearanceTab(body) {
 }
 
 function renderVaultTab(body) {
+  // Real Cost, Telemetry & Autonomy Guardrails
+  const tel = state.telemetry || {};
+  const totalRuns = Number(tel.totalRuns || 0);
+  const completedRuns = Number(tel.completedRuns || 0);
+  const completionPct = totalRuns > 0 ? `${Math.round((completedRuns / totalRuns) * 100)}%` : '—';
+  const totalTokens = Number(tel.totalInputTokens || 0) + Number(tel.totalOutputTokens || 0);
+  const totalSpend = Number(tel.totalCostUsd || 0);
+
+  const budgetCard = document.createElement('div');
+  budgetCard.className = 'section-card';
+  budgetCard.innerHTML = `
+    <div class="section-card-head">
+      <div>
+        <h2 class="section-card-title">Cost Transparency &amp; Autonomy Guardrails</h2>
+        <div class="section-card-meta">Measured SQLite session telemetry with hard per-run spend ceilings to prevent runaway agent loops</div>
+      </div>
+    </div>
+    <div class="telemetry-strip">
+      <div>
+        <div class="telemetry-cell-label">Recorded Spend</div>
+        <div class="telemetry-cell-val">$${totalSpend.toFixed(4)}</div>
+      </div>
+      <div>
+        <div class="telemetry-cell-label">Total Tokens</div>
+        <div class="telemetry-cell-val">${totalTokens.toLocaleString()}</div>
+      </div>
+      <div>
+        <div class="telemetry-cell-label">Completion Rate</div>
+        <div class="telemetry-cell-val">${completionPct} (${completedRuns}/${totalRuns})</div>
+      </div>
+      <div>
+        <div class="telemetry-cell-label">Tool Executions</div>
+        <div class="telemetry-cell-val">${Number(tel.toolCalls || 0)}</div>
+      </div>
+    </div>
+    <form id="budgetGuardrailForm" class="form-row-2" style="align-items:end">
+      <label class="field-label">
+        <span>Per-Run Budget Cap (USD)</span>
+        <input id="missionBudgetInput" class="field-input tabular-nums" type="number" step="0.05" min="0.05" max="100" value="${Number(state.missionBudgetUsd || 2.5).toFixed(2)}" />
+      </label>
+      <label class="field-label" style="display:flex;flex-direction:row;align-items:center;gap:8px;padding-bottom:8px;cursor:pointer">
+        <input id="autoVerifyToggle" type="checkbox" ${state.autoVerifyAfterEdit !== false ? 'checked' : ''} />
+        <span>Auto-verify syntax &amp; integrity after agent edits</span>
+      </label>
+      <div class="role-routing-grid">
+        ${['architect', 'developer', 'tester', 'reviewer']
+          .map((roleKey) => {
+            const label = roleKey.charAt(0).toUpperCase() + roleKey.slice(1);
+            const activeVal = state.roleModels?.[roleKey] || MODELS[0]?.id || '';
+            return `
+              <label class="field-label">
+                <span>${label} Model</span>
+                <select id="roleModel_${roleKey}" class="field-input">
+                  ${MODELS.map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === activeVal ? 'selected' : ''}>${escapeHtml(m.label)}</option>`).join('')}
+                </select>
+              </label>
+            `;
+          })
+          .join('')}
+      </div>
+      <div class="form-actions" style="grid-column:1 / -1;margin-top:4px">
+        <button id="btnSaveBudgetGuardrails" class="primary-btn sm-btn" type="submit">Save Guardrails &amp; Routing</button>
+      </div>
+    </form>
+  `;
+  budgetCard.querySelector('#budgetGuardrailForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const rawCap = Number(budgetCard.querySelector('#missionBudgetInput').value);
+    const cap = Number.isFinite(rawCap) && rawCap >= 0.05 ? Number(rawCap.toFixed(2)) : 2.5;
+    const autoVerify = Boolean(budgetCard.querySelector('#autoVerifyToggle').checked);
+    const roleModels = {
+      architect: budgetCard.querySelector('#roleModel_architect')?.value || state.roleModels.architect,
+      developer: budgetCard.querySelector('#roleModel_developer')?.value || state.roleModels.developer,
+      tester: budgetCard.querySelector('#roleModel_tester')?.value || state.roleModels.tester,
+      reviewer: budgetCard.querySelector('#roleModel_reviewer')?.value || state.roleModels.reviewer,
+    };
+    state.missionBudgetUsd = cap;
+    state.autoVerifyAfterEdit = autoVerify;
+    state.roleModels = roleModels;
+    const res = await bridgeSaveSettings({ missionBudgetUsd: cap, autoVerifyAfterEdit: autoVerify, roleModels });
+    renderComposer();
+    showToast(res && res.ok ? `Saved guardrails ($${cap.toFixed(2)} cap · role routing updated).` : 'Saved locally.');
+  });
+  body.appendChild(budgetCard);
+
   // Configured Models List
   const modelsCard = document.createElement('div');
   modelsCard.className = 'section-card';
@@ -1429,20 +2001,23 @@ function renderVaultTab(body) {
     <div class="section-card-head">
       <div>
         <h2 class="section-card-title">Model Routes</h2>
-        <div class="section-card-meta">Select your default autonomous coding model across cloud providers and local Ollama</div>
+        <div class="section-card-meta">Transparent per-1k token pricing across cloud providers and $0.00 local Ollama models</div>
       </div>
     </div>
     <div id="modelsRouteList" class="stack-md"></div>
   `;
   const mList = modelsCard.querySelector('#modelsRouteList');
   MODELS.forEach((m, idx) => {
+    const costLabel = (m.costPer1kInput || m.costPer1kOutput)
+      ? `$${Number(m.costPer1kInput || 0).toFixed(4)} in / $${Number(m.costPer1kOutput || 0).toFixed(4)} out per 1k`
+      : '$0.00 local';
     const row = document.createElement('div');
     row.className = 'data-row';
     row.innerHTML = `
       <div class="data-row-main">
         <div class="data-row-title">
           <span>${escapeHtml(m.label)}</span>
-          <span style="font-size:12px;color:var(--ink-muted);font-weight:400">${escapeHtml(m.provider)} · ${m.ctx} context</span>
+          <span style="font-size:12px;color:var(--ink-muted);font-weight:400">${escapeHtml(m.provider)} · ${m.ctx} context · <span class="tabular-nums">${escapeHtml(costLabel)}</span></span>
         </div>
         <div class="data-row-sub" style="font-family:var(--mono-font)">${escapeHtml(m.id)}</div>
       </div>
@@ -1453,6 +2028,7 @@ function renderVaultTab(body) {
     `;
     row.querySelector('button').addEventListener('click', () => {
       state.selectedModelIdx = idx;
+      state.hasUserModelChoice = true;
       renderCustomizeView();
       renderComposer();
       showToast(`Default route set to ${m.label}.`);
@@ -1479,11 +2055,12 @@ function renderVaultTab(body) {
         <label class="field-label">
           <span>Provider</span>
           <select id="vaultProvider" class="field-input">
-            <option value="nvidia_api_key">NVIDIA NIM (nvapi-...)</option>
+            <option value="gemini_api_key">Google Gemini</option>
             <option value="anthropic_api_key">Anthropic Claude</option>
             <option value="openai_api_key">OpenAI</option>
-            <option value="gemini_api_key">Google Gemini</option>
-            <option value="openrouter_api_key">OpenRouter</option>
+            <option value="deepseek_api_key">DeepSeek</option>
+            <option value="qwen_api_key">Qwen Cloud</option>
+            <option value="nvidia_api_key">NVIDIA NIM (nvapi-...)</option>
           </select>
         </label>
         <label class="field-label">
@@ -2013,6 +2590,85 @@ function renderDrawer() {
 
   if (state.drawerTab === 'diff') {
     const diffFiles = state.files.filter((f) => f.hunks.length > 0);
+
+    // Real Workspace Verification Gate & Portable Diff Export
+    const vg = state.verifyGateResult;
+    const gatePanel = document.createElement('div');
+    gatePanel.id = 'verifyGatePanel';
+    gatePanel.className = 'verify-gate-panel';
+    gatePanel.innerHTML = `
+      <div class="verify-gate-head">
+        <div>
+          <div style="font-size:12.5px;font-weight:600;color:var(--ink)">Workspace Verification Gate</div>
+          <div style="font-size:11.5px;color:var(--ink-muted)" class="tabular-nums">
+            ${
+              state.verifyGateBusy
+                ? 'Running workspace syntax, lint, and test checks…'
+                : vg
+                  ? `${vg.allPassed ? 'PASS' : 'FAIL'} · ${vg.passedCount}/${vg.totalChecks} checks passed in ${vg.totalDurationMs}ms`
+                  : 'Verify syntax, lint, and automated tests before accepting edits.'
+            }
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button id="btnRunVerifyGate" class="primary-btn sm-btn" type="button" ${state.verifyGateBusy ? 'disabled' : ''}>${state.verifyGateBusy ? 'Verifying…' : 'Run Verify Gate'}</button>
+          <button id="btnExportUnifiedPatch" class="secondary-btn sm-btn" type="button">Export .patch</button>
+        </div>
+      </div>
+      ${
+        vg && Array.isArray(vg.checks)
+          ? vg.checks
+              .map(
+                (chk) => `
+            <div>
+              <div class="verify-check-row">
+                <span>
+                  <strong style="color:${chk.passed ? 'var(--green)' : 'var(--red)'}">[${chk.passed ? 'PASS' : 'FAIL'}]</strong>
+                  ${escapeHtml(chk.label)}
+                </span>
+                <span class="tabular-nums" style="color:var(--ink-muted)">${chk.durationMs}ms</span>
+              </div>
+              ${!chk.passed && chk.output ? `<pre class="verify-check-out">${escapeHtml(chk.output)}</pre>` : ''}
+            </div>`
+              )
+              .join('')
+          : ''
+      }
+      ${
+        vg && !vg.allPassed && vg.fixPrompt
+          ? `<div><button id="btnFixVerifyFailures" class="secondary-btn sm-btn" type="button">Ask Agent to Fix Failures</button></div>`
+          : ''
+      }
+    `;
+    gatePanel.querySelector('#btnRunVerifyGate').addEventListener('click', async () => {
+      await runWorkspaceVerifyGateUI();
+    });
+    gatePanel.querySelector('#btnExportUnifiedPatch').addEventListener('click', () => {
+      const patch = buildUnifiedPatchFromFiles(diffFiles);
+      if (!patch) {
+        showToast('No diff hunks available to export yet.');
+        return;
+      }
+      navigator.clipboard?.writeText(patch).catch(() => {});
+      const blob = new Blob([patch], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `castforge-${BRANCHES[state.branchIdx % BRANCHES.length] || 'workspace'}.patch`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(`Exported unified patch (${diffFiles.length} file(s)) and copied to clipboard.`);
+    });
+    const fixBtn = gatePanel.querySelector('#btnFixVerifyFailures');
+    if (fixBtn) {
+      fixBtn.addEventListener('click', () => {
+        $('composerInput').value = vg.fixPrompt;
+        navigate('thread');
+        submitComposer();
+      });
+    }
+    body.appendChild(gatePanel);
+
     const pills = document.createElement('div');
     pills.className = 'diff-file-pills';
     for (const f of diffFiles) {
@@ -2031,7 +2687,10 @@ function renderDrawer() {
 
     const activeFile = state.files.find((f) => f.path === state.activeDiffFile) || diffFiles[0];
     if (!activeFile) {
-      body.innerHTML = '<p style="color:var(--ink-muted);font-size:13px">No modified files to review.</p>';
+      const emptyDiff = document.createElement('p');
+      emptyDiff.style.cssText = 'color:var(--ink-muted);font-size:13px';
+      emptyDiff.textContent = 'No modified files to review.';
+      body.appendChild(emptyDiff);
       return;
     }
 
@@ -2423,6 +3082,64 @@ function renderDrawer() {
           }
         });
         viewer.appendChild(ieForm);
+      }
+
+      // Live Code Intelligence strip (Imports / Imported By / Exports)
+      const cachedIntel = state.codeIntelCache.get(selectedFile.path);
+      if (!cachedIntel && state.codeIntelLoadingPath !== selectedFile.path) {
+        state.codeIntelLoadingPath = selectedFile.path;
+        bridgeCodeIntel(selectedFile.path).then((res) => {
+          state.codeIntelLoadingPath = '';
+          if (res && res.ok && res.target) {
+            state.codeIntelCache.set(selectedFile.path, res.target);
+            if (state.drawerTab === 'files' && state.activeFileView === selectedFile.path) {
+              renderDrawer();
+            }
+          }
+        });
+      }
+      if (cachedIntel && (cachedIntel.imports.length > 0 || cachedIntel.importedBy.length > 0 || cachedIntel.exports.length > 0)) {
+        const intelStrip = document.createElement('div');
+        intelStrip.id = 'codeIntelStrip';
+        intelStrip.className = 'code-intel-strip';
+
+        const addGroup = (label, paths) => {
+          if (!paths.length) return;
+          const wrap = document.createElement('span');
+          wrap.style.cssText = 'display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap';
+          const lbl = document.createElement('strong');
+          lbl.style.color = 'var(--ink)';
+          lbl.textContent = `${label}:`;
+          wrap.appendChild(lbl);
+          paths.slice(0, 5).forEach((p, idx) => {
+            if (idx > 0) {
+              const sep = document.createElement('span');
+              sep.textContent = ',';
+              wrap.appendChild(sep);
+            }
+            const link = document.createElement('button');
+            link.type = 'button';
+            link.className = 'code-intel-link';
+            link.textContent = p;
+            link.addEventListener('click', async () => {
+              state.activeFileView = p;
+              state.editingFileInDrawer = false;
+              await ensureFileContentLoaded(p);
+              renderDrawer();
+            });
+            wrap.appendChild(link);
+          });
+          intelStrip.appendChild(wrap);
+        };
+
+        addGroup('Imports', cachedIntel.imports);
+        addGroup('Imported by', cachedIntel.importedBy);
+        if (cachedIntel.exports.length > 0) {
+          const expSpan = document.createElement('span');
+          expSpan.innerHTML = `<strong style="color:var(--ink)">Exports:</strong> <span class="tabular-nums">${cachedIntel.exports.length}</span> (${escapeHtml(cachedIntel.exports.slice(0, 4).join(', '))}${cachedIntel.exports.length > 4 ? '…' : ''})`;
+          intelStrip.appendChild(expSpan);
+        }
+        viewer.appendChild(intelStrip);
       }
 
       if (state.renamingFileInDrawer) {
@@ -2836,8 +3553,73 @@ function renderDrawer() {
   }
 
   if (state.drawerTab === 'history') {
+    const recentTasks = (state.tasks || []).slice(0, 8);
+    const missionHead = document.createElement('div');
+    missionHead.className = 'drawer-action-bar';
+    missionHead.innerHTML = `<span style="font-size:12px;color:var(--ink-muted)">${recentTasks.length} recorded mission(s) · SQLite WAL</span><button id="btnOpenOrchestratorFromHistory" class="secondary-btn sm-btn" type="button">Orchestrator</button>`;
+    missionHead.querySelector('#btnOpenOrchestratorFromHistory').addEventListener('click', () => {
+      navigate('projects');
+    });
+    body.appendChild(missionHead);
+
+    if (recentTasks.length === 0) {
+      const emptyM = document.createElement('div');
+      emptyM.style.cssText = 'font-size:12px;color:var(--ink-muted);margin:0 0 14px';
+      emptyM.textContent = 'No agent or orchestrated missions recorded yet.';
+      body.appendChild(emptyM);
+    } else {
+      for (const t of recentTasks) {
+        const mCard = document.createElement('div');
+        mCard.className = 'mission-history-item';
+        const stColor =
+          t.status === 'COMPLETED'
+            ? 'var(--green)'
+            : t.status === 'FAILED' || t.status === 'INTERRUPTED'
+              ? 'var(--red)'
+              : 'var(--ink-muted)';
+        const cleanPrompt = String(t.prompt || t.id).replace(/^\[Orchestrator:[^\]]+\]\s*/, '');
+        mCard.innerHTML = `
+          <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px">
+            <span style="font-size:12.5px;font-weight:500;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(cleanPrompt)}</span>
+            <span class="tabular-nums" style="font-family:var(--mono-font);font-size:11px;font-weight:600;color:${stColor};white-space:nowrap">${escapeHtml(t.status || 'IDLE')}</span>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span class="tabular-nums" style="font-size:11.5px;color:var(--ink-muted)">${escapeHtml(t.model || 'local')} · ${(t.editedFiles || []).length} edit(s)${t.verdict ? ` · ${escapeHtml(t.verdict)}` : ''}</span>
+            <div style="display:flex;gap:6px">
+              <button class="secondary-btn sm-btn" data-resume-task="1" type="button">Resume</button>
+              ${t.checkpointId ? `<button class="secondary-btn sm-btn" data-rollback-cp="${escapeHtml(t.checkpointId)}" type="button">Rollback</button>` : ''}
+            </div>
+          </div>
+        `;
+        mCard.querySelector('[data-resume-task]').addEventListener('click', () => {
+          navigate('thread', state.activeThreadId || 'new-chat');
+          const inp = $('composerInput');
+          if (inp) {
+            inp.value = cleanPrompt;
+            inp.focus();
+          }
+          showToast('Loaded mission prompt into composer — press Enter to re-run.');
+        });
+        const rbBtn = mCard.querySelector('[data-rollback-cp]');
+        if (rbBtn) {
+          rbBtn.addEventListener('click', async () => {
+            const cpId = rbBtn.dataset.rollbackCp;
+            const res = await bridgeRestoreCheckpoint(cpId);
+            if (res && res.ok) {
+              await syncDesktopEngineState();
+              showToast(`Rolled back to ${cpId} (${res.restoredCount || 0} files restored).`);
+            } else {
+              showToast(res?.error || 'Could not restore checkpoint.');
+            }
+          });
+        }
+        body.appendChild(mCard);
+      }
+    }
+
     const topBar = document.createElement('div');
     topBar.className = 'drawer-action-bar';
+    topBar.style.marginTop = '14px';
     topBar.innerHTML = `<span style="font-size:12px;color:var(--ink-muted)">${state.checkpoints.length} saved checkpoints</span><button id="btnCreateSnap" class="secondary-btn sm-btn" type="button">Create Snapshot</button>`;
     topBar.querySelector('#btnCreateSnap').addEventListener('click', async () => {
       const label = `Manual snapshot (${BRANCHES[state.branchIdx] || 'main'})`;
@@ -2941,8 +3723,13 @@ function extractLocalUrls(text) {
 }
 
 async function runStreamingShellCommand(cmd, approvedOverride = false) {
+  if (state.shellRunning) {
+    showToast('A shell command is already running. Click Kill first.');
+    return;
+  }
   state.pendingShellApproval = null;
   state.shellLines.push(`$ ${cmd}`);
+  if (state.shellLines.length > 1500) state.shellLines.splice(0, state.shellLines.length - 1500);
   state.shellRunning = true;
   renderDrawer();
   let streamedAnyChunk = false;
@@ -2950,6 +3737,7 @@ async function runStreamingShellCommand(cmd, approvedOverride = false) {
   let donePayload = null;
 
   const flushShellBox = () => {
+    if (state.shellLines.length > 1500) state.shellLines.splice(0, state.shellLines.length - 1500);
     const box = $('liveShellBox');
     if (box) {
       box.textContent = [...state.shellLines, ...(partialLine ? [partialLine] : [])].join('\n');
@@ -3012,6 +3800,10 @@ async function runStreamingShellCommand(cmd, approvedOverride = false) {
 }
 
 async function submitComposer() {
+  if (state.composerBusy || state.activeRunId) {
+    showToast('An agent run is already in progress. Click Stop Run to cancel it first.');
+    return;
+  }
   const ta = $('composerInput');
   const raw = ta.value.trim();
   if (!raw && state.attachments.length === 0) return;
@@ -3022,6 +3814,13 @@ async function submitComposer() {
     return;
   }
 
+  state.composerBusy = true;
+  if (!state.threads[state.activeThreadId]) {
+    state.activeThreadId = 'new-chat';
+    if (!state.threads['new-chat']) {
+      state.threads['new-chat'] = { title: 'New Chat', branch: 'main', messages: [] };
+    }
+  }
   const thread = state.threads[state.activeThreadId];
   const priorHistory = (thread.messages || [])
     .slice(-12)
@@ -3114,11 +3913,18 @@ async function submitComposer() {
           if (state.latestRunSeq !== localRunToken) return;
           state.activeRunId = null;
           state.pendingApproval = null;
-          if (done.prose) assistantMsg.prose = done.prose;
+          const hadPartial = Boolean(assistantMsg.prose && assistantMsg.prose.trim());
+          if ((done.status === 'FAILED' || done.status === 'CANCELLED') && hadPartial && done.prose) {
+            if (!assistantMsg.prose.includes(done.prose)) {
+              assistantMsg.prose = `${assistantMsg.prose.trimEnd()}\n\n> ${done.prose}`;
+            }
+          } else if (done.prose) {
+            assistantMsg.prose = done.prose;
+          }
           if (Array.isArray(done.traces) && done.traces.length > 0) assistantMsg.traces = done.traces;
           assistantMsg.editedFiles = Array.isArray(done.editedFiles) ? done.editedFiles : [];
           assistantMsg.model = done.model || activeModel.id;
-          assistantMsg.meta = done.meta || 'Completed';
+          assistantMsg.meta = done.meta || (done.status === 'FAILED' ? 'Failed' : done.status === 'CANCELLED' ? 'Cancelled' : 'Completed');
         },
       }
     );
@@ -3167,6 +3973,7 @@ async function submitComposer() {
       state.activeRunId = null;
       state.pendingApproval = null;
     }
+    state.composerBusy = false;
     persistSessions();
     renderAll();
     scroller.scrollTop = scroller.scrollHeight;
@@ -3432,6 +4239,9 @@ function wireEvents() {
     state.effortIdx = (state.effortIdx + 1) % EFFORTS.length;
     renderComposer();
   });
+  $('btnSpendBudget')?.addEventListener('click', () => {
+    openCustomizeTab('vault');
+  });
 
   const threadScroll = $('threadScroll');
   threadScroll.addEventListener('scroll', () => {
@@ -3614,7 +4424,10 @@ async function ensureFileContentLoaded(relPath, force = false) {
 }
 
 async function syncDesktopEngineState({ preserveShell = false } = {}) {
+  const mySyncSeq = (state.desktopSyncSeq || 0) + 1;
+  state.desktopSyncSeq = mySyncSeq;
   const ds = await bridgeDesktopState();
+  if (mySyncSeq !== state.desktopSyncSeq) return;
   if (ds && ds.ok && ds.native_desktop) {
     state.nativeDesktop = true;
     state.isGitRepo = Boolean(ds.is_git_repo);
@@ -3660,9 +4473,19 @@ async function syncDesktopEngineState({ preserveShell = false } = {}) {
     if (Array.isArray(ds.mcpServers)) state.mcpServers = ds.mcpServers;
     if (Array.isArray(ds.tasks)) state.tasks = ds.tasks;
     if (ds.telemetry) state.telemetry = ds.telemetry;
+    if (ds.projectMemory) {
+      state.projectMemory = { ...(state.projectMemory || {}), ...ds.projectMemory };
+    }
+    state.codeIntelCache.clear();
     if (ds.settings) {
       if (typeof ds.settings.missionBudgetUsd === 'number') {
         state.missionBudgetUsd = ds.settings.missionBudgetUsd;
+      }
+      if (typeof ds.settings.autoVerifyAfterEdit === 'boolean') {
+        state.autoVerifyAfterEdit = ds.settings.autoVerifyAfterEdit;
+      }
+      if (ds.settings.roleModels && typeof ds.settings.roleModels === 'object') {
+        state.roleModels = { ...state.roleModels, ...ds.settings.roleModels };
       }
       if (Array.isArray(ds.settings.skills) && ds.settings.skills.length > 0) {
         state.skills = ds.settings.skills;
@@ -3672,13 +4495,25 @@ async function syncDesktopEngineState({ preserveShell = false } = {}) {
       }
     }
     if (Array.isArray(ds.models) && ds.models.length > 0) {
+      const prevModelId = state.hasUserModelChoice ? MODELS[state.selectedModelIdx]?.id : null;
       MODELS.length = 0;
       for (const m of ds.models) MODELS.push(m);
-      const firstReady = MODELS.findIndex((m) => m.ready);
-      if (firstReady >= 0) state.selectedModelIdx = firstReady;
+      const preservedIdx = prevModelId ? MODELS.findIndex((m) => m.id === prevModelId) : -1;
+      if (preservedIdx >= 0) {
+        state.selectedModelIdx = preservedIdx;
+      } else {
+        const firstReady = MODELS.findIndex((m) => m.ready);
+        if (firstReady >= 0) state.selectedModelIdx = firstReady;
+      }
     }
     if (ds.sessions && ds.sessions.threads && Object.keys(ds.sessions.threads).length > 0) {
       state.threads = { ...THREAD_SEEDS, ...ds.sessions.threads };
+      if (ds.sessions.activeThreadId && state.threads[ds.sessions.activeThreadId] && state.activeThreadId === 'new-chat') {
+        state.activeThreadId = ds.sessions.activeThreadId;
+      }
+      if (!state.threads[state.activeThreadId]) {
+        state.activeThreadId = Object.keys(state.threads)[0] || 'new-chat';
+      }
       REPO_GROUPS[0].threads = Object.entries(state.threads).map(([id, th]) => ({
         id,
         title: th.title || id,

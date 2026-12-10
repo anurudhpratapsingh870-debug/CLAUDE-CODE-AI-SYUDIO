@@ -186,10 +186,10 @@ impl CastforgeNativeApp {
                         (StudioIcon::NewChat, "New Chat"),
                         (StudioIcon::Automations, "Automations"),
                         (StudioIcon::Customize, "Customize"),
-                        (StudioIcon::CubePurple, "Billing"),
-                        (StudioIcon::CubeEmerald, "Onboarding"),
-                        (StudioIcon::FileTeal, "dashboard.tsx"),
-                        (StudioIcon::Branch, "usage-dashboard"),
+                        (StudioIcon::CubePurple, "Workspace"),
+                        (StudioIcon::CubeEmerald, "Worktrees"),
+                        (StudioIcon::FileTeal, "main.rs"),
+                        (StudioIcon::Branch, "main"),
                         (StudioIcon::Laptop, "Local · Ask"),
                     ] {
                         ui.horizontal(|ui| {
@@ -209,7 +209,7 @@ impl CastforgeNativeApp {
                             .color(p.ink_muted),
                     );
                     ui.label(
-                        egui::RichText::new("src/usage/dashboard.tsx")
+                        egui::RichText::new("src/main.rs")
                             .small()
                             .monospace()
                             .color(p.teal_fg),

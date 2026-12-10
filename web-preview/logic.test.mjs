@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import {
   applyFileHunksDecision,
   applyHunkDecision,
+  buildUnifiedPatchFromFiles,
   buildWorkspaceTree,
   compactModelName,
   computeTotalDiffStats,
   formatInlineMarkdown,
   normalizeAppearance,
+  renderMarkdownProse,
   resolveComposerPalette,
   runDeterministicBenchmarks,
   searchSymbolsBM25,
@@ -123,7 +125,7 @@ test('workflow draft validator rejects blank inputs and creates structured DAG o
   assert.equal(ok.workflow.enabled, true);
 });
 
-test('deterministic benchmarks pass end-to-end on seeded workspace files', () => {
+test('deterministic benchmarks pass end-to-end on seeded and real non-demo workspace files', () => {
   const files = [
     { path: 'src/usage/export.ts', content: 'export function exportUsageCsv(rows) { return rows; }' },
     { path: 'src/usage/dashboard.tsx', content: 'export function UsageDashboard() {}' },
@@ -131,4 +133,49 @@ test('deterministic benchmarks pass end-to-end on seeded workspace files', () =>
   const result = runDeterministicBenchmarks(files);
   assert.equal(result.passedCount, result.totalCount);
   assert.equal(result.totalCount, 5);
+
+  const realRepoSample = [
+    { path: 'src/main.rs', content: 'fn main() { println!("castforge"); }' },
+    { path: 'web-preview/server.mjs', content: 'export function createPreviewServer() { return null; }' },
+  ];
+  const realResult = runDeterministicBenchmarks(realRepoSample);
+  assert.equal(realResult.passedCount, realResult.totalCount);
+  assert.equal(realResult.totalCount, 5);
 });
+
+test('renderMarkdownProse formats bullet lists, numbered lists, callouts, and escapes HTML safely', () => {
+  const md = [
+    '### Summary',
+    '',
+    '- Created `index.html`',
+    '- Verified **syntax** cleanly',
+    '',
+    '> Guardrail notice <script>alert(1)</script>',
+  ].join('\n');
+  const html = renderMarkdownProse(md);
+  assert.equal(html.includes('<h3 class="prose-heading">Summary</h3>'), true);
+  assert.equal(html.includes('<ul class="prose-list"><li>Created <code class="cf-inline-code">index.html</code></li><li>Verified <strong>syntax</strong> cleanly</li></ul>'), true);
+  assert.equal(html.includes('<div class="prose-callout">'), true);
+  assert.equal(html.includes('<script>'), false);
+});
+
+test('buildUnifiedPatchFromFiles exports portable unified diff patch text', () => {
+  const patch = buildUnifiedPatchFromFiles([
+    {
+      path: 'src/app.js',
+      hunks: [
+        {
+          header: '@@ -1,1 +1,1 @@',
+          lines: [
+            { kind: 'rem', text: 'const v = 1;' },
+            { kind: 'add', text: 'const v = 2;' },
+          ],
+        },
+      ],
+    },
+  ]);
+  assert.equal(patch.includes('--- a/src/app.js'), true);
+  assert.equal(patch.includes('+++ b/src/app.js'), true);
+  assert.equal(patch.includes('-const v = 1;\n+const v = 2;'), true);
+});
+

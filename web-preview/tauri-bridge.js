@@ -16,13 +16,22 @@ async function tauriInvoke(cmd, args = {}) {
 }
 
 async function postJson(url, body = {}) {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: STUDIO_HEADERS,
-    body: JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({ ok: false }));
-  return { status: res.status, ok: res.ok && Boolean(data.ok), ...data };
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: STUDIO_HEADERS,
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({ ok: false }));
+    return { ...data, status: res.status, ok: res.ok && Boolean(data.ok) };
+  } catch (err) {
+    return {
+      status: 0,
+      ok: false,
+      networkError: true,
+      error: err?.message || 'Unable to reach Castforge backend.',
+    };
+  }
 }
 
 export async function bridgeDesktopState() {
@@ -168,15 +177,28 @@ export async function bridgeShellStream(command, callbacks = {}, approvedOverrid
     if (res && callbacks.onDone) callbacks.onDone(res);
     return res;
   }
-  const res = await fetch('/api/shell-stream', {
-    method: 'POST',
-    headers: STUDIO_HEADERS,
-    body: JSON.stringify({ command, approvedOverride }),
-  });
+  let res;
+  try {
+    res = await fetch('/api/shell-stream', {
+      method: 'POST',
+      headers: STUDIO_HEADERS,
+      body: JSON.stringify({ command, approvedOverride }),
+    });
+  } catch (err) {
+    const errPayload = { ok: false, exitCode: 1, output: `Network error: ${err?.message || 'Backend unreachable.'}` };
+    if (callbacks.onDone) callbacks.onDone(errPayload);
+    return errPayload;
+  }
   if (!res.ok || !res.body) {
-    const fallback = await bridgeShellExec(command, approvedOverride);
-    if (fallback && callbacks.onDone) callbacks.onDone(fallback);
-    return fallback;
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      const fallback = await bridgeShellExec(command, approvedOverride);
+      if (fallback && callbacks.onDone) callbacks.onDone(fallback);
+      return fallback;
+    }
+    const errJson = await res.json().catch(() => ({}));
+    const errPayload = { ok: false, exitCode: 1, output: errJson.error || `Shell error (HTTP ${res.status}).` };
+    if (callbacks.onDone) callbacks.onDone(errPayload);
+    return errPayload;
   }
 
   const reader = res.body.getReader();
@@ -184,30 +206,40 @@ export async function bridgeShellStream(command, callbacks = {}, approvedOverrid
   let buffer = '';
   let finalPayload = null;
 
+  const dispatchBlock = (rawBlock) => {
+    let eventName = 'message';
+    let dataStr = '';
+    for (const line of rawBlock.split('\n')) {
+      if (line.startsWith('event:')) eventName = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+    }
+    if (!dataStr) return;
+    let parsed;
+    try { parsed = JSON.parse(dataStr); } catch { return; }
+    if (eventName === 'start' && callbacks.onStart) callbacks.onStart(parsed);
+    else if (eventName === 'output' && callbacks.onOutput) callbacks.onOutput(parsed);
+    else if (eventName === 'done') {
+      finalPayload = parsed;
+      if (callbacks.onDone) callbacks.onDone(parsed);
+    }
+  };
+
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     let sepIdx;
     while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
-      const rawBlock = buffer.slice(0, sepIdx);
+      dispatchBlock(buffer.slice(0, sepIdx));
       buffer = buffer.slice(sepIdx + 2);
-      let eventName = 'message';
-      let dataStr = '';
-      for (const line of rawBlock.split('\n')) {
-        if (line.startsWith('event:')) eventName = line.slice(6).trim();
-        else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
-      }
-      if (!dataStr) continue;
-      let parsed;
-      try { parsed = JSON.parse(dataStr); } catch { continue; }
-      if (eventName === 'start' && callbacks.onStart) callbacks.onStart(parsed);
-      else if (eventName === 'output' && callbacks.onOutput) callbacks.onOutput(parsed);
-      else if (eventName === 'done') {
-        finalPayload = parsed;
-        if (callbacks.onDone) callbacks.onDone(parsed);
-      }
     }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) dispatchBlock(buffer);
+
+  if (!finalPayload) {
+    finalPayload = { ok: false, exitCode: 1, output: 'Shell stream disconnected before completion.' };
+    if (callbacks.onDone) callbacks.onDone(finalPayload);
   }
   return finalPayload;
 }
@@ -237,13 +269,28 @@ export async function bridgeAgentStream(payload, callbacks = {}) {
     if (res && callbacks.onDone) callbacks.onDone(res);
     return res;
   }
-  const res = await fetch('/api/agent-stream', {
-    method: 'POST',
-    headers: STUDIO_HEADERS,
-    body: JSON.stringify(payload),
-  });
+  let res;
+  try {
+    res = await fetch('/api/agent-stream', {
+      method: 'POST',
+      headers: STUDIO_HEADERS,
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    const errPayload = { ok: false, status: 'FAILED', prose: `Connection failed: ${err?.message || 'Backend unreachable.'}`, meta: 'Network Error' };
+    if (callbacks.onDone) callbacks.onDone(errPayload);
+    return errPayload;
+  }
   if (!res.ok || !res.body) {
-    return bridgeAgentChat(payload);
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      const fallback = await bridgeAgentChat(payload);
+      if (fallback && callbacks.onDone) callbacks.onDone(fallback);
+      return fallback;
+    }
+    const errJson = await res.json().catch(() => ({}));
+    const errPayload = { ok: false, status: 'FAILED', prose: errJson.error || `Agent request rejected (HTTP ${res.status}).`, meta: `HTTP ${res.status}` };
+    if (callbacks.onDone) callbacks.onDone(errPayload);
+    return errPayload;
   }
 
   const reader = res.body.getReader();
@@ -251,32 +298,42 @@ export async function bridgeAgentStream(payload, callbacks = {}) {
   let buffer = '';
   let finalPayload = null;
 
+  const dispatchBlock = (rawBlock) => {
+    let eventName = 'message';
+    let dataStr = '';
+    for (const line of rawBlock.split('\n')) {
+      if (line.startsWith('event:')) eventName = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+    }
+    if (!dataStr) return;
+    let parsed;
+    try { parsed = JSON.parse(dataStr); } catch { return; }
+    if (eventName === 'start' && callbacks.onStart) callbacks.onStart(parsed);
+    else if (eventName === 'trace' && callbacks.onTrace) callbacks.onTrace(parsed);
+    else if (eventName === 'token' && callbacks.onToken) callbacks.onToken(parsed);
+    else if (eventName === 'approval' && callbacks.onApproval) callbacks.onApproval(parsed);
+    else if (eventName === 'done') {
+      finalPayload = parsed;
+      if (callbacks.onDone) callbacks.onDone(parsed);
+    }
+  };
+
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     let sepIdx;
     while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
-      const rawBlock = buffer.slice(0, sepIdx);
+      dispatchBlock(buffer.slice(0, sepIdx));
       buffer = buffer.slice(sepIdx + 2);
-      let eventName = 'message';
-      let dataStr = '';
-      for (const line of rawBlock.split('\n')) {
-        if (line.startsWith('event:')) eventName = line.slice(6).trim();
-        else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
-      }
-      if (!dataStr) continue;
-      let parsed;
-      try { parsed = JSON.parse(dataStr); } catch { continue; }
-      if (eventName === 'start' && callbacks.onStart) callbacks.onStart(parsed);
-      else if (eventName === 'trace' && callbacks.onTrace) callbacks.onTrace(parsed);
-      else if (eventName === 'token' && callbacks.onToken) callbacks.onToken(parsed);
-      else if (eventName === 'approval' && callbacks.onApproval) callbacks.onApproval(parsed);
-      else if (eventName === 'done') {
-        finalPayload = parsed;
-        if (callbacks.onDone) callbacks.onDone(parsed);
-      }
     }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) dispatchBlock(buffer);
+
+  if (!finalPayload) {
+    finalPayload = { ok: false, status: 'INTERRUPTED', prose: 'Agent stream disconnected before completion. Inspect History or checkpoints to recover.', meta: 'Disconnected' };
+    if (callbacks.onDone) callbacks.onDone(finalPayload);
   }
   return finalPayload;
 }
@@ -374,3 +431,49 @@ export async function bridgeVaultLock() {
 export async function bridgeInlineEdit({ path, instruction, model }) {
   return postJson('/api/inline-edit', { path, instruction, model });
 }
+
+export async function bridgeProjectContextGet() {
+  try {
+    const res = await fetch('/api/project-context');
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function bridgeProjectContextSave(path, content) {
+  return postJson('/api/project-context', { path, content });
+}
+
+export async function bridgeProjectContextGenerate(path = 'CASTFORGE.md', save = true) {
+  return postJson('/api/project-context/generate', { path, save });
+}
+
+export async function bridgeCodeIntel(relPath = '') {
+  try {
+    const qs = relPath ? `?path=${encodeURIComponent(relPath)}` : '';
+    const res = await fetch(`/api/code-intel${qs}`);
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function bridgeVerifyWorkspace(options = {}) {
+  return postJson('/api/verify-workspace', options);
+}
+
+export async function bridgeProjectHealth() {
+  try {
+    const res = await fetch('/api/project-health');
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function bridgeOrchestrate(payload = {}) {
+  return postJson('/api/orchestrate', payload);
+}
+
+
