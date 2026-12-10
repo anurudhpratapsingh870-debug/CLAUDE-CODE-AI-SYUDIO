@@ -76,7 +76,62 @@ pub fn audit_log_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(AUDIT_REL_PATH)
 }
 
-/// Appends a structured JSONL audit event to `.castforge/audit.jsonl`.
+pub fn runtime_log_dir() -> PathBuf {
+    if cfg!(target_os = "windows") {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local).join("CastforgeNative").join("logs");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        return PathBuf::from(home).join(".castforge").join("logs");
+    }
+    std::env::temp_dir().join("castforge-logs")
+}
+
+pub fn runtime_log_path() -> PathBuf {
+    runtime_log_dir().join("castforge-runtime.log")
+}
+
+/// Appends a timestamped line to `%LOCALAPPDATA%\CastforgeNative\logs\castforge-runtime.log`
+/// (or `~/.castforge/logs/castforge-runtime.log` on Linux/macOS) so silent GUI launches (`windows_subsystem = "windows"`)
+/// always produce an inspectable diagnostic trail.
+pub fn append_runtime_log(level: &str, component: &str, message: &str) {
+    let path = runtime_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let ts = Utc::now().format("%Y-%m-%d %H:%M:%S%.3f UTC");
+    let pid = std::process::id();
+    let clean_msg = message.replace('\r', " ").replace('\n', " | ");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "[{}] [PID:{}] [{}] [{}] {}", ts, pid, level, component, clean_msg);
+    }
+}
+
+pub fn install_panic_log_hook(binary_name: &'static str) {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "panic payload".to_string()
+        };
+        append_runtime_log(
+            "PANIC",
+            binary_name,
+            &format!("at {} -> {}", loc, payload),
+        );
+        prev(info);
+    }));
+}
+
+/// Appends a structured JSONL audit event to `.castforge/audit.jsonl` and mirrors it to the runtime log.
 pub fn append_audit_event(workspace_root: &Path, event: &AuditEvent) {
     let path = audit_log_path(workspace_root);
     if let Some(parent) = path.parent() {
@@ -87,6 +142,14 @@ pub fn append_audit_event(workspace_root: &Path, event: &AuditEvent) {
             let _ = writeln!(file, "{}", line);
         }
     }
+    append_runtime_log(
+        "AUDIT",
+        &event.actor,
+        &format!(
+            "action={} target={} status={} detail={}",
+            event.action, event.target, event.status, event.detail
+        ),
+    );
 }
 
 pub fn record_event(
@@ -145,6 +208,7 @@ mod tests {
         let loaded = load_recent_audit_events(&dir, 10);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].risk, RiskTier::Blocked);
+        assert!(runtime_log_path().is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 }

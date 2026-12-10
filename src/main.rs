@@ -1,7 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use castforge_native::engine::audit::{
+    append_runtime_log, install_panic_log_hook, runtime_log_path,
+};
 use castforge_native::engine::workspace::{load_app_preferences, resolve_startup_workspace};
-use castforge_native::platform::windows_shell::build_castforge_window_icon;
+use castforge_native::platform::windows_shell::{
+    build_castforge_window_icon, detect_renderer_label,
+};
 use castforge_native::ui::ide_app::CastforgeNativeApp;
 use eframe::egui;
 use std::path::PathBuf;
@@ -60,6 +65,7 @@ fn build_native_options(
 }
 
 fn main() -> eframe::Result<()> {
+    install_panic_log_hook("castforge-native");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -79,6 +85,18 @@ fn main() -> eframe::Result<()> {
         prefs.last_workspace.as_deref(),
     );
 
+    append_runtime_log(
+        "INFO",
+        "castforge-native",
+        &format!(
+            "Startup: exe_dir={:?} initial_workspace={:?} force_wgpu={} log_file={}",
+            exe_dir,
+            initial_workspace,
+            cli.force_wgpu,
+            runtime_log_path().display()
+        ),
+    );
+
     let tokio_handle = runtime.handle().clone();
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -90,6 +108,11 @@ fn main() -> eframe::Result<()> {
             .map(|v| !v.is_empty())
             .unwrap_or(false);
         if !has_x11 && !has_wayland {
+            append_runtime_log(
+                "WARN",
+                "castforge-native",
+                "No DISPLAY or WAYLAND_DISPLAY set on Unix; exiting cleanly with code 2.",
+            );
             eprintln!(
                 "Castforge GUI cannot open a native window because neither DISPLAY nor WAYLAND_DISPLAY is set in this headless environment.\nRun 'castforge' for the native terminal UI or 'castforge serve --workspace <dir>' for headless service mode."
             );
@@ -112,6 +135,12 @@ fn main() -> eframe::Result<()> {
             let tokio_handle = tokio_handle.clone();
             let initial_workspace = initial_workspace.clone();
             move |cc| {
+                let renderer_lbl = detect_renderer_label(cc);
+                append_runtime_log(
+                    "INFO",
+                    "castforge-native",
+                    &format!("Window created cleanly using renderer={}", renderer_lbl),
+                );
                 Ok(Box::new(CastforgeNativeApp::new(
                     cc,
                     tokio_handle.clone(),
@@ -120,6 +149,14 @@ fn main() -> eframe::Result<()> {
             }
         }),
     );
+
+    if let Err(ref err) = res {
+        append_runtime_log(
+            "ERROR",
+            "castforge-native",
+            &format!("Primary renderer {:?} exited with error: {}", primary_renderer, err),
+        );
+    }
 
     // Winit forbids recreating an EventLoop in the same process (`RecreationAttempt`).
     // When Glow/OpenGL initialization fails on a graphical session, retry once in a clean child process using `--wgpu`.
@@ -130,6 +167,11 @@ fn main() -> eframe::Result<()> {
             } else {
                 "--opengl"
             };
+            append_runtime_log(
+                "INFO",
+                "castforge-native",
+                &format!("Spawning one-shot renderer fallback child with {}", fallback_flag),
+            );
             let mut cmd = Command::new(exe);
             cmd.env("CASTFORGE_RENDERER_FALLBACK", "1")
                 .arg(fallback_flag);

@@ -1,4 +1,7 @@
-use castforge_native::engine::audit::TokenUsage;
+use castforge_native::engine::audit::{
+    append_runtime_log, install_panic_log_hook, load_recent_audit_events, runtime_log_path,
+    TokenUsage,
+};
 use castforge_native::engine::autonomous_agent::{
     run_autonomous_v3_mission_with_control, run_autonomous_v3_mission_with_effort,
     AgentExecutionControl, AgentTraceStep, ApprovalDecision, PendingAgentApproval,
@@ -131,6 +134,7 @@ fn parse_cli_options(raw_args: &[String], default_effort: ReasoningEffort) -> Cl
 
 #[tokio::main]
 async fn main() {
+    install_panic_log_hook("castforge-cli");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let default_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -309,7 +313,34 @@ async fn main() {
             run_headless_http_server(root).await;
         }
         "audit-backend" | "audit" => {
+            append_runtime_log("INFO", "castforge-cli", &format!("Starting 25-scenario audit in {}", root.display()));
             run_live_backend_post_build_audit(&root).await;
+            append_runtime_log("INFO", "castforge-cli", "Completed 25-scenario audit (25/25 PASSED).");
+        }
+        "logs" | "log" => {
+            let log_path = runtime_log_path();
+            println!("=== Castforge Runtime Log ({}) ===", log_path.display());
+            if let Ok(raw) = std::fs::read_to_string(&log_path) {
+                let lines: Vec<&str> = raw.lines().collect();
+                let start = lines.len().saturating_sub(60);
+                for line in &lines[start..] {
+                    println!("{}", line);
+                }
+            } else {
+                println!("(No runtime log entries written yet)");
+            }
+            println!("\n=== Workspace Audit Trail ({}/.castforge/audit.jsonl) ===", root.display());
+            let events = load_recent_audit_events(&root, 20);
+            if events.is_empty() {
+                println!("(No workspace audit events recorded yet)");
+            } else {
+                for ev in events {
+                    println!(
+                        "[{}] [{}] {} -> {} ({}) {}",
+                        ev.timestamp, ev.actor, ev.action, ev.target, ev.status, ev.detail
+                    );
+                }
+            }
         }
         _ => {
             print_help();

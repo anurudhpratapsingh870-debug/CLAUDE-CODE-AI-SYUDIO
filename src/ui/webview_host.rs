@@ -2336,14 +2336,19 @@ fn map_provider_id(raw: &str) -> ProviderId {
 }
 
 fn resolve_effective_shell_cwd(state: &EmbeddedDesktopState, root: &Path) -> PathBuf {
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root_clean = PathBuf::from(clean_display_path(&root_canon));
     if let Ok(guard) = state.shell_cwd.lock() {
         if let Some(ref p) = *guard {
-            if p.starts_with(root) && p.is_dir() {
-                return p.clone();
+            let p_clean = PathBuf::from(clean_display_path(p));
+            if (p.starts_with(&root_canon) || p.starts_with(root) || p_clean.starts_with(&root_clean))
+                && p.is_dir()
+            {
+                return p_clean;
             }
         }
     }
-    root.to_path_buf()
+    root_clean
 }
 
 enum LeadingCdOutcome {

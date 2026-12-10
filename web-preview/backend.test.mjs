@@ -1435,6 +1435,12 @@ process.stdin.on('data', (chunk) => {
       false,
       'src/ui/ide_app.rs must not force parallel_swarm on every Auto-mode prompt'
     );
+    const webviewHostRs = fs.readFileSync(path.resolve(process.cwd(), 'src', 'ui', 'webview_host.rs'), 'utf8');
+    assert.equal(
+      webviewHostRs.includes('let root_canon = root.canonicalize()'),
+      true,
+      'resolve_effective_shell_cwd must canonicalize root so Windows \\\\?\\ prefix does not break cd persistence'
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
