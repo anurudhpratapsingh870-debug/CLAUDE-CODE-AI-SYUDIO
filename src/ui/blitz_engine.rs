@@ -18,7 +18,7 @@ impl BlitzEngineHost {
 
         let html_content = if html_path.exists() {
             std::fs::read_to_string(html_path)?
-        500:         } else {
+        } else {
             r#"<!DOCTYPE html><html><head><link rel="stylesheet" href="styles.css"></head><body><div class="app-shell">Castforge Native (Blitz Stylo+Taffy+Vello)</div></body></html>"#.to_string()
         };
 
