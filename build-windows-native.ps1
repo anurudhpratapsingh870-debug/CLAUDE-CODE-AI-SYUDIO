@@ -1,7 +1,7 @@
-# Castforge v3 — 100% Pure Rust Autonomous Coding Agent Engine
+# Castforge v3 — Windows Native Build (Wry/WebView2 shared web-preview UI + embedded Rust engine + CLI)
 # Prerequisites: Rustup (https://rustup.rs) + Visual Studio C++ Build Tools (Desktop development with C++)
 param(
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Castforge"),
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "CastforgeNative"),
     [switch]$SyncInstall,
     [switch]$SkipTests
 )
@@ -25,7 +25,7 @@ if (-not $SkipTests) {
     Write-Host "1/4 Skipping cargo test (-SkipTests specified)." -ForegroundColor Yellow
 }
 
-Write-Host "2/4 Compiling Desktop Mission Control (castforge-native.exe) & CLI (castforge.exe)..." -ForegroundColor Cyan
+Write-Host "2/4 Compiling Windows Desktop (Wry/WebView2 + embedded Rust backend: castforge-native.exe) & CLI (castforge.exe)..." -ForegroundColor Cyan
 cargo build --release --bins --target x86_64-pc-windows-msvc
 
 $desktopExe = Resolve-Path "target\x86_64-pc-windows-msvc\release\castforge-native.exe"
@@ -34,7 +34,7 @@ $cliExe = Resolve-Path "target\x86_64-pc-windows-msvc\release\castforge.exe"
 $desktopHash = (Get-FileHash -LiteralPath $desktopExe -Algorithm SHA256).Hash
 $cliHash = (Get-FileHash -LiteralPath $cliExe -Algorithm SHA256).Hash
 
-Write-Host "3/4 Build complete (Zero WebView2 / Zero Electron):" -ForegroundColor Green
+Write-Host "3/4 Build complete (Windows Wry/WebView2 shared web-preview UI + embedded Rust backend):" -ForegroundColor Green
 Write-Host "    Version / Commit       : v$cargoVersion ($gitCommit)" -ForegroundColor Green
 Write-Host "    Desktop Command Center : $desktopExe" -ForegroundColor Green
 Write-Host "    Desktop SHA-256        : $desktopHash" -ForegroundColor Green
@@ -44,6 +44,9 @@ Write-Host "    CLI SHA-256            : $cliHash" -ForegroundColor Green
 Write-Host "4/4 Checking installed copies & shortcuts for stale binaries..." -ForegroundColor Cyan
 $candidateInstallDirs = @(
     $InstallDir,
+    (Join-Path $env:LOCALAPPDATA "CastforgeNative"),
+    (Join-Path $env:LOCALAPPDATA "Programs\CastforgeNative"),
+    "C:\Program Files\CastforgeNative",
     (Join-Path $env:LOCALAPPDATA "Castforge"),
     (Join-Path $env:LOCALAPPDATA "Programs\Castforge"),
     "C:\Program Files\Castforge"
@@ -100,12 +103,14 @@ if ($SyncInstall) {
     if ($syncedDesktopHash -ne $desktopHash -or $syncedCliHash -ne $cliHash) {
         throw "Install sync verification failed: copied SHA-256 does not match freshly built executable."
     }
-    Write-Host "Synced & verified SHA-256 in $InstallDir" -ForegroundColor Green
+    Write-Host "Synced & verified SHA-256 in $InstallDir (Desktop: $syncedDesktopHash | CLI: $syncedCliHash)" -ForegroundColor Green
 } elseif ($staleFound) {
     Write-Host "Tip: Re-run with '.\build-windows-native.ps1 -SyncInstall' (or specify -InstallDir) to update installed executables and verify matching SHA-256 hashes." -ForegroundColor Yellow
 }
 
-if (Get-Command cargo-wix -ErrorAction SilentlyContinue) {
+if ((Get-Command cargo-wix -ErrorAction SilentlyContinue) -and (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
     Write-Host "Building optional Windows .msi installer via cargo-wix..." -ForegroundColor Cyan
     cargo wix --target x86_64-pc-windows-msvc
+} elseif (Get-Command cargo-wix -ErrorAction SilentlyContinue) {
+    Write-Host "Skipping optional .msi packaging: WiX Toolset candle.exe was not found on PATH." -ForegroundColor Yellow
 }

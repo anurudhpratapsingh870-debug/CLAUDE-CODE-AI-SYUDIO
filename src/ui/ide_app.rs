@@ -411,12 +411,6 @@ impl CastforgeNativeApp {
                     routes.iter().position(|r| r.id == id)
                 }
             })
-            .filter(|&idx| route_has_credentials(&routes[idx]))
-            .or_else(|| {
-                routes
-                    .iter()
-                    .position(|r| r.provider != ProviderId::OllamaUrl && route_has_credentials(r))
-            })
             .or_else(|| routes.iter().position(|r| r.id == "castforge-local"))
             .unwrap_or(0);
 
@@ -2107,17 +2101,8 @@ impl CastforgeNativeApp {
                     }
                 }
                 BgEvent::VaultStatusesLoaded(statuses) => {
+                    // Never silently switch the user's selected provider when vault statuses load.
                     self.vault_statuses = statuses;
-                    if !self.active_route_has_key() {
-                        if let Some(pos) = self
-                            .routes
-                            .iter()
-                            .position(|r| r.provider != ProviderId::OllamaUrl && (route_has_credentials(r) || self.vault_statuses.iter().any(|v| v.provider == r.provider && v.configured)))
-                            .or_else(|| self.routes.iter().position(|r| r.id == "castforge-local"))
-                        {
-                            self.selected_route_idx = pos;
-                        }
-                    }
                 }
                 BgEvent::LocalModelsDiscovered(discovered) => {
                     self.is_scanning_local = false;

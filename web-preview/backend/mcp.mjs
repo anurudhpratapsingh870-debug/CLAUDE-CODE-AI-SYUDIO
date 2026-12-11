@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   buildScrubbedEnv,
   validateOutboundUrl,
@@ -163,6 +163,7 @@ function createPooledStdioSession(workspaceRoot, spec) {
     cwd: workspaceRoot,
     env: buildScrubbedEnv(extraEnv),
     detached: !isWin,
+    windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   // Allow Node test runner / process to exit cleanly even if warm daemon is pooled
@@ -199,8 +200,21 @@ function createPooledStdioSession(workspaceRoot, spec) {
 
   const killTree = () => {
     try {
-      if (!isWin && child.pid) process.kill(-child.pid, 'SIGKILL');
-      else child.kill('SIGKILL');
+      if (!isWin && child.pid) {
+        process.kill(-child.pid, 'SIGKILL');
+      } else if (isWin && child.pid) {
+        try {
+          execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+            timeout: 3000,
+          });
+        } catch {
+          try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        }
+      } else {
+        child.kill('SIGKILL');
+      }
     } catch {
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
     }

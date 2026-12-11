@@ -365,24 +365,67 @@ async fn agent_chat(
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
     };
-    if !routes.iter().any(|r| r.provider != ProviderId::OllamaUrl && has_cred(r.provider)) {
+    let requested_raw = model.as_deref().unwrap_or("castforge-local").trim();
+    let requested_low = requested_raw.to_lowercase();
+    let is_builtin_local = requested_low.is_empty()
+        || matches!(
+            requested_low.as_str(),
+            "castforge-local" | "castforge local engine" | "local" | "local-engine" | "offline"
+        );
+    if !is_builtin_local && (requested_low.contains("ollama") || requested_low.contains("lmstudio")) {
         routes.extend(discover_local_models().await);
     }
-    let route = model
-        .as_deref()
-        .and_then(|id| {
-            let low = id.to_lowercase();
-            routes
-                .iter()
-                .find(|r| {
-                    (r.id.to_lowercase() == low || r.model_slug.to_lowercase() == low)
-                        && has_cred(r.provider)
-                })
-                .cloned()
-        })
-        .or_else(|| routes.iter().find(|r| r.provider != ProviderId::OllamaUrl && has_cred(r.provider)).cloned())
-        .or_else(|| routes.iter().find(|r| r.provider == ProviderId::OllamaUrl).cloned())
-        .unwrap_or_else(|| routes[0].clone());
+
+    let route = if is_builtin_local {
+        routes
+            .iter()
+            .find(|r| r.id == "castforge-local")
+            .cloned()
+            .unwrap_or_else(|| routes[0].clone())
+    } else if let Some(matched) = routes.iter().find(|r| {
+        r.id.to_lowercase() == requested_low
+            || r.model_slug.to_lowercase() == requested_low
+            || r.display_name.to_lowercase() == requested_low
+    }) {
+        matched.clone()
+    } else {
+        return Ok(serde_json::json!({
+            "ok": false,
+            "status": "FAILED",
+            "errorKind": "unknown_model",
+            "requestedModel": requested_raw,
+            "resolvedModel": requested_raw,
+            "errorSummary": format!("Unknown model '{}'. Select a model from the picker or switch explicitly to Castforge Local Engine.", requested_raw),
+        }));
+    };
+
+    if route.provider != ProviderId::OllamaUrl && !has_cred(route.provider) {
+        let provider_name = route.provider.display_name();
+        let summary = format!(
+            "No API key is saved or unlocked for {} ({}). Add a provider API key in Customize -> Keys & Vault, or switch explicitly to Castforge Local Engine.",
+            provider_name, route.display_name
+        );
+        return Ok(serde_json::json!({
+            "ok": false,
+            "live": false,
+            "status": "FAILED",
+            "errorKind": "missing_key",
+            "requestedProvider": provider_name,
+            "resolvedProvider": provider_name,
+            "requestedModel": route.model_slug,
+            "resolvedModel": route.model_slug,
+            "model": route.model_slug,
+            "prose": summary,
+            "errorSummary": summary,
+            "errorDetails": format!(
+                "Selected Provider: {}\nSelected Model ID: {}\nCross-Provider Fallback: Disabled (explicit user selection required)",
+                provider_name, route.model_slug
+            ),
+            "editedFiles": [],
+            "traces": [],
+        }));
+    }
+
     let eff = effort
         .as_deref()
         .and_then(ReasoningEffort::parse_loose)
@@ -412,7 +455,7 @@ async fn agent_chat(
         &root, &index, &prompt, &route, eff, false, plan_only, swarm, tx, control,
     )
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| castforge_native::engine::credentials::redact_secrets(&e.to_string()))?;
     let mut traces = Vec::new();
     while let Ok(step) = rx.try_recv() {
         traces.push(serde_json::json!({
@@ -426,6 +469,10 @@ async fn agent_chat(
         "live": true,
         "prose": outcome.architecture_summary,
         "model": outcome.model_used,
+        "requestedProvider": route.provider.display_name(),
+        "resolvedProvider": route.provider.display_name(),
+        "requestedModel": route.model_slug,
+        "resolvedModel": outcome.model_used,
         "editedFiles": outcome.edited_files.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
         "meta": format!("{} / {} tok · {} edit(s)", outcome.total_usage.input_tokens, outcome.total_usage.output_tokens, outcome.edited_files.len()),
         "traces": traces,

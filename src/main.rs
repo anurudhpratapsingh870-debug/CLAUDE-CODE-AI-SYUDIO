@@ -4,13 +4,18 @@ use castforge_native::engine::audit::{
     append_runtime_log, install_panic_log_hook, runtime_log_path,
 };
 use castforge_native::engine::workspace::{load_app_preferences, resolve_startup_workspace};
-use castforge_native::platform::windows_shell::{
-    build_castforge_window_icon, detect_renderer_label,
-};
-use castforge_native::ui::ide_app::CastforgeNativeApp;
-use eframe::egui;
+use castforge_native::platform::windows_shell::build_castforge_window_icon;
 use std::path::PathBuf;
+
+#[cfg(not(target_os = "windows"))]
+use castforge_native::platform::windows_shell::detect_renderer_label;
+#[cfg(not(target_os = "windows"))]
+use castforge_native::ui::ide_app::CastforgeNativeApp;
+#[cfg(not(target_os = "windows"))]
+use eframe::egui;
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
+#[cfg(not(target_os = "windows"))]
 use std::sync::Arc;
 
 struct CliOptions {
@@ -43,6 +48,7 @@ fn parse_cli_args() -> CliOptions {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn build_native_options(
     renderer: eframe::Renderer,
     icon: Arc<egui::IconData>,
@@ -64,47 +70,83 @@ fn build_native_options(
     }
 }
 
-fn main() -> eframe::Result<()> {
-    install_panic_log_hook("castforge-native");
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("Failed starting Castforge Tokio async runtime");
+/// Windows desktop host: runs the embedded Rust engine HTTP/RPC server (`webview_host`)
+/// inside a native `tao` + `wry` WebView2 window displaying the shared `web-preview` UI.
+#[cfg(target_os = "windows")]
+fn run_windows_webview_host(
+    initial_workspace: Option<PathBuf>,
+    tokio_handle: tokio::runtime::Handle,
+) -> Result<(), String> {
+    use castforge_native::ui::webview_host::spawn_embedded_engine_server;
+    use tao::dpi::LogicalSize;
+    use tao::event::{Event, StartCause, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoop};
+    use tao::window::{Icon, WindowBuilder};
+    use wry::WebViewBuilder;
 
-    let cli = parse_cli_args();
-    let cwd = std::env::current_dir().ok();
-    let exe_path = std::env::current_exe().ok();
-    let exe_dir = exe_path
-        .as_ref()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    let prefs = load_app_preferences();
-
-    let initial_workspace = resolve_startup_workspace(
-        cli.workspace.as_deref(),
-        cwd.as_deref(),
-        exe_dir.as_deref(),
-        prefs.last_workspace.as_deref(),
-    );
-
-    let build_version = env!("CARGO_PKG_VERSION");
-    let build_commit = option_env!("CASTFORGE_BUILD_COMMIT").unwrap_or("unknown");
+    let (base_url, _last_activity) =
+        spawn_embedded_engine_server(initial_workspace, tokio_handle)
+            .map_err(|e| format!("Failed to start embedded Castforge engine server: {}", e))?;
 
     append_runtime_log(
         "INFO",
         "castforge-native",
         &format!(
-            "Startup: version={} commit={} exe={:?} initial_workspace={:?} force_wgpu={} log_file={}",
-            build_version,
-            build_commit,
-            exe_path,
-            initial_workspace,
-            cli.force_wgpu,
-            runtime_log_path().display()
+            "Launching Windows Wry/WebView2 desktop host serving shared web-preview frontend at {}",
+            base_url
         ),
     );
 
-    let tokio_handle = runtime.handle().clone();
+    let event_loop = EventLoop::new();
+    let icon_data = build_castforge_window_icon();
+    let window_icon = Icon::from_rgba(icon_data.rgba, icon_data.width, icon_data.height).ok();
 
+    let mut wb = WindowBuilder::new()
+        .with_title("Castforge — Autonomous Coding Studio")
+        .with_inner_size(LogicalSize::new(1420.0, 880.0))
+        .with_min_inner_size(LogicalSize::new(860.0, 560.0));
+    if let Some(icon) = window_icon {
+        wb = wb.with_window_icon(Some(icon));
+    }
+
+    let window = wb
+        .build(&event_loop)
+        .map_err(|e| format!("Failed creating Windows native window: {}", e))?;
+
+    let _webview = WebViewBuilder::new()
+        .with_url(&base_url)
+        .with_devtools(cfg!(debug_assertions))
+        .build(&window)
+        .map_err(|e| format!("Failed initializing WebView2 host: {}", e))?;
+
+    append_runtime_log(
+        "INFO",
+        "castforge-native",
+        "Window created cleanly using renderer=wry-webview2",
+    );
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::NewEvents(StartCause::Init) => {}
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Non-Windows desktop host: separately gated native `eframe` / `egui` desktop UI.
+#[cfg(not(target_os = "windows"))]
+fn run_non_windows_egui_host(
+    cli: &CliOptions,
+    initial_workspace: Option<PathBuf>,
+    tokio_handle: tokio::runtime::Handle,
+) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let has_x11 = std::env::var_os("DISPLAY")
@@ -126,7 +168,6 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    // 100% Pure Native Rust GPU Desktop Window (`eframe` / `egui`) — zero browser or WebView2
     let icon = Arc::new(build_castforge_window_icon());
     let primary_renderer = if cli.force_wgpu {
         eframe::Renderer::Wgpu
@@ -190,5 +231,59 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    res
+    res.map_err(|e| e.to_string())
+}
+
+fn main() {
+    install_panic_log_hook("castforge-native");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed starting Castforge Tokio async runtime");
+
+    let cli = parse_cli_args();
+    let cwd = std::env::current_dir().ok();
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path
+        .as_ref()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let prefs = load_app_preferences();
+
+    let initial_workspace = resolve_startup_workspace(
+        cli.workspace.as_deref(),
+        cwd.as_deref(),
+        exe_dir.as_deref(),
+        prefs.last_workspace.as_deref(),
+    );
+
+    let build_version = env!("CARGO_PKG_VERSION");
+    let build_commit = option_env!("CASTFORGE_BUILD_COMMIT").unwrap_or("unknown");
+
+    append_runtime_log(
+        "INFO",
+        "castforge-native",
+        &format!(
+            "Startup: version={} commit={} exe={:?} initial_workspace={:?} force_wgpu={} log_file={}",
+            build_version,
+            build_commit,
+            exe_path,
+            initial_workspace,
+            cli.force_wgpu,
+            runtime_log_path().display()
+        ),
+    );
+
+    let tokio_handle = runtime.handle().clone();
+
+    #[cfg(target_os = "windows")]
+    let result = run_windows_webview_host(initial_workspace, tokio_handle);
+
+    #[cfg(not(target_os = "windows"))]
+    let result = run_non_windows_egui_host(&cli, initial_workspace, tokio_handle);
+
+    if let Err(err) = result {
+        append_runtime_log("ERROR", "castforge-native", &err);
+        eprintln!("Castforge desktop failed to start: {}", err);
+        std::process::exit(1);
+    }
 }

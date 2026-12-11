@@ -40,8 +40,9 @@ import {
   setTrustStatus,
   runReliabilitySuiteCheck,
   exportRedactedDiagnosticBundle,
+  closeWorkspaceDb,
 } from './backend/workspace.mjs';
-import { probeMcpServer, callMcpServerTool } from './backend/mcp.mjs';
+import { probeMcpServer, callMcpServerTool, closeMcpPool } from './backend/mcp.mjs';
 import { createAgentRuntime, MODEL_CATALOG, validateFileSyntax } from './backend/agent.mjs';
 import {
   loadProjectMemory,
@@ -1068,6 +1069,15 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
       const code = err.statusCode || (err.code === 'CONFLICT' ? 409 : 400);
       return sendJson(res, code, { ok: false, error: safeErrMsg });
     }
+  });
+
+  server.on('close', () => {
+    for (const run of activeShellRuns.values()) {
+      try { run.controller.abort(); } catch { /* ignore */ }
+    }
+    activeShellRuns.clear();
+    closeMcpPool(workspaceRoot);
+    closeWorkspaceDb(workspaceRoot);
   });
 
   return server;

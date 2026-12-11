@@ -41,6 +41,40 @@ export function invalidateWorkspaceCache(workspaceRoot = null) {
   }
 }
 
+export function closeWorkspaceDb(workspaceRoot = null) {
+  const closeOne = (normRoot, db) => {
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch { /* ignore */ }
+    try {
+      db.close();
+    } catch { /* ignore */ }
+    sqliteDbMap.delete(normRoot);
+  };
+  if (!workspaceRoot) {
+    for (const [root, db] of Array.from(sqliteDbMap.entries())) {
+      closeOne(root, db);
+    }
+    return;
+  }
+  const normRoot = path.resolve(workspaceRoot);
+  const existing = sqliteDbMap.get(normRoot);
+  if (existing) closeOne(normRoot, existing);
+}
+
+function renameAtomicSafe(tmpPath, destPath) {
+  try {
+    fs.renameSync(tmpPath, destPath);
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+      fs.copyFileSync(tmpPath, destPath);
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      return;
+    }
+    throw err;
+  }
+}
+
 const IGNORED_DIRS = new Set([
   '.git',
   'node_modules',
@@ -400,7 +434,7 @@ export function writeWorkspaceFileAtomic(workspaceRoot, relPath, content, { expe
   const tmp = `${absPath}.castforge.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
     fs.writeFileSync(tmp, text, 'utf8');
-    fs.renameSync(tmp, absPath);
+    renameAtomicSafe(tmp, absPath);
   } catch (err) {
     try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
     throw err;
@@ -561,7 +595,7 @@ function writeJsonAtomic(filePath, data) {
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
-    fs.renameSync(tmp, filePath);
+    renameAtomicSafe(tmp, filePath);
   } catch (err) {
     try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
     throw err;

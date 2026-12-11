@@ -2,7 +2,7 @@
 name = "castforge-native"
 version = "3.0.0"
 edition = "2021"
-description = "Castforge v3 — 100% Pure Native Rust Autonomous Coding Agent Engine (Claude Code & Codex Upgrade: Parallel Worktree Swarm, Real ConPTY, 50k-File BM25 Indexer, Native MCP Client)"
+description = "Castforge v3 — Native Rust Autonomous Coding Agent Engine (Windows Wry/WebView2 shared frontend + non-Windows Egui desktop + pure Rust CLI)"
 authors = ["Castforge Engineering"]
 license = "Apache-2.0"
 
@@ -40,6 +40,10 @@ ring = "0.17"
 base64 = "0.22"
 zeroize = "1.8"
 blitz = { version = "0.1", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tao = "0.30"
+wry = "0.47"
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 tray-icon = "0.20"

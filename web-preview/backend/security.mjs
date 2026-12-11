@@ -1,6 +1,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 
 const SCRUBBED_ENV_KEYS = [
   'GEMINI_API_KEY',
@@ -298,6 +298,7 @@ export function executeSandboxedCommand(
       cwd: effectiveCwd,
       env: buildScrubbedEnv(),
       detached: !isWin,
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -312,6 +313,16 @@ export function executeSandboxedCommand(
       try {
         if (!isWin && child.pid) {
           process.kill(-child.pid, 'SIGKILL');
+        } else if (isWin && child.pid) {
+          try {
+            execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+              stdio: 'ignore',
+              windowsHide: true,
+              timeout: 3000,
+            });
+          } catch {
+            try { child.kill('SIGKILL'); } catch { /* ignore */ }
+          }
         } else {
           child.kill('SIGKILL');
         }
