@@ -664,7 +664,7 @@ impl CastforgeNativeApp {
         let Some(route) = self.routes.get(self.selected_route_idx) else {
             return false;
         };
-        if route.provider == ProviderId::OllamaUrl {
+        if route.provider == ProviderId::OllamaUrl || route.id == "castforge-local" || route.id.starts_with("local-") {
             return true;
         }
         self.vault_statuses
@@ -1690,7 +1690,7 @@ impl CastforgeNativeApp {
                 .routes
                 .iter()
                 .position(|r| r.provider != ProviderId::OllamaUrl && route_has_credentials(r))
-                .or_else(|| self.routes.iter().position(|r| r.id.starts_with("local-")))
+                .or_else(|| self.routes.iter().position(|r| r.id == "castforge-local" || r.id.starts_with("local-")))
             {
                 self.selected_route_idx = ready_idx;
             }
@@ -2104,18 +2104,14 @@ impl CastforgeNativeApp {
                 }
                 BgEvent::VaultStatusesLoaded(statuses) => {
                     self.vault_statuses = statuses;
-                    if !self.has_any_configured_key() {
-                        let current_ok = self
+                    if !self.active_route_has_key() {
+                        if let Some(pos) = self
                             .routes
-                            .get(self.selected_route_idx)
-                            .map(|r| r.id == "castforge-local" || route_has_credentials(r))
-                            .unwrap_or(false);
-                        if !current_ok {
-                            if let Some(pos) =
-                                self.routes.iter().position(|r| r.id == "castforge-local")
-                            {
-                                self.selected_route_idx = pos;
-                            }
+                            .iter()
+                            .position(|r| r.provider != ProviderId::OllamaUrl && (route_has_credentials(r) || self.vault_statuses.iter().any(|v| v.provider == r.provider && v.configured)))
+                            .or_else(|| self.routes.iter().position(|r| r.id == "castforge-local"))
+                        {
+                            self.selected_route_idx = pos;
                         }
                     }
                 }
@@ -4428,10 +4424,6 @@ impl CastforgeNativeApp {
             .id_salt("cf_home_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(16.0);
-                render_centered_column(ui, 820.0, |ui| {
-                    self.blitz_engine.render_native_html_ui(ui);
-                });
                 ui.add_space(32.0);
                 render_centered_column(ui, 820.0, |ui| {
                     if let Some(root) = self.workspace_root.clone() {
@@ -4583,21 +4575,21 @@ impl CastforgeNativeApp {
                             egui::Color32::from_rgb(84, 104, 212),
                             "Explore codebase architecture",
                             "Inspect @package.json and @web-preview/server.mjs to map API endpoints and test scripts.",
-                            "Inspect the workspace entry points and build configuration to map the architecture.",
+                            "Inspect @package.json and @web-preview/server.mjs and summarize the API endpoints and test scripts.",
                         ),
                         (
                             StudioIcon::ShieldAlert,
                             egui::Color32::from_rgb(22, 148, 134),
                             "Audit diffs & security",
                             "Inspect backend handlers for path confinement, command guards, and secret redaction.",
-                            "Review modified workspace files for bugs, input validation issues, and edge cases.",
+                            "Audit @web-preview/backend/security.mjs for path traversal, command injection, and secret redaction.",
                         ),
                         (
                             StudioIcon::Laptop,
                             egui::Color32::from_rgb(124, 92, 224),
                             "Run tests & self-heal",
                             "Execute the workspace test suite and diagnose any failing assertions automatically.",
-                            "Run workspace compiler checks and tests, diagnose any failures, and apply minimal surgical fixes.",
+                            "Run npm test, report the test results, and propose minimal surgical fixes for any failures.",
                         ),
                     ];
 
@@ -4897,11 +4889,19 @@ impl CastforgeNativeApp {
                                             if ui.small_button("Retry Prompt").clicked() {
                                                 retry_thread_prompt = true;
                                             }
-                                            if low.contains("410")
+                                            let is_auth_err = low.contains("401")
+                                                || low.contains("403")
+                                                || low.contains("unauthorized")
+                                                || low.contains("missing api key")
+                                                || low.contains("key invalid");
+                                            let is_slug_err = (low.contains("410")
                                                 || low.contains("404")
-                                                || low.contains("nvidia")
+                                                || low.contains("not found")
                                                 || low.contains("gone")
-                                            {
+                                                || low.contains("retired"))
+                                                && !is_auth_err;
+
+                                            if is_slug_err {
                                                 if ui
                                                     .add(
                                                         egui::Button::new(
@@ -4918,13 +4918,15 @@ impl CastforgeNativeApp {
                                                     switch_nvidia_fallback = true;
                                                 }
                                             }
-                                            if low.contains("key")
-                                                || low.contains("401")
-                                                || low.contains("403")
-                                                || low.contains("vault")
-                                            {
+                                            if is_auth_err || low.contains("vault") {
                                                 if ui.small_button("Open Keys & Vault").clicked() {
                                                     open_vault_settings = true;
+                                                }
+                                                if ui.small_button("Use Local Engine").on_hover_text("Switch immediately to built-in offline Rust BM25 engine").clicked() {
+                                                    if let Some(pos) = self.routes.iter().position(|r| r.id == "castforge-local") {
+                                                        self.selected_route_idx = pos;
+                                                        retry_thread_prompt = true;
+                                                    }
                                                 }
                                             }
                                         });
@@ -6802,11 +6804,20 @@ impl CastforgeNativeApp {
                                         {
                                             do_retry = true;
                                         }
+                                        let is_auth_err = low.contains("401")
+                                            || low.contains("403")
+                                            || low.contains("unauthorized")
+                                            || low.contains("missing api key")
+                                            || low.contains("key invalid");
+                                        let is_slug_err = (low.contains("404")
+                                            || low.contains("410")
+                                            || low.contains("not found")
+                                            || low.contains("gone")
+                                            || low.contains("retired"))
+                                            && !is_auth_err;
+
                                         if active_tid.is_some()
-                                            && (low.contains("404")
-                                                || low.contains("410")
-                                                || low.contains("nvidia")
-                                                || low.contains("gone"))
+                                            && is_slug_err
                                             && ui
                                                 .add(
                                                     egui::Button::new(
@@ -6825,19 +6836,19 @@ impl CastforgeNativeApp {
                                         {
                                             do_fallback_llama = true;
                                         }
-                                        if self.local_routes_count > 0
-                                            && ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new("Use Local AI Route")
-                                                            .small()
-                                                            .color(palette.teal_fg),
-                                                    )
-                                                    .fill(palette.surface)
-                                                    .stroke(egui::Stroke::new(1.0_f32, palette.border))
-                                                    .corner_radius(egui::CornerRadius::same(7)),
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Use Local Engine")
+                                                        .small()
+                                                        .color(palette.teal_fg),
                                                 )
-                                                .clicked()
+                                                .fill(palette.surface)
+                                                .stroke(egui::Stroke::new(1.0_f32, palette.border))
+                                                .corner_radius(egui::CornerRadius::same(7)),
+                                            )
+                                            .on_hover_text("Switch immediately to built-in offline Rust BM25 engine")
+                                            .clicked()
                                         {
                                             do_switch_local = true;
                                         }
@@ -6880,7 +6891,8 @@ impl CastforgeNativeApp {
                 if let Some(pos) = self
                     .routes
                     .iter()
-                    .position(|r| r.provider == ProviderId::OllamaUrl)
+                    .position(|r| r.id == "castforge-local")
+                    .or_else(|| self.routes.iter().position(|r| r.provider == ProviderId::OllamaUrl))
                 {
                     self.selected_route_idx = pos;
                     self.custom_model_slug.clear();
@@ -6889,6 +6901,9 @@ impl CastforgeNativeApp {
                         format!("Switched to local route: {}", self.routes[pos].display_name),
                         false,
                     );
+                    if let Some(tid) = active_tid {
+                        self.retry_last_user_prompt(&tid);
+                    }
                 }
             } else if do_open_vault {
                 self.mission_error = None;
@@ -6924,10 +6939,18 @@ impl CastforgeNativeApp {
                         ui.set_width(ui.available_width());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            if ui.small_button("Stay Safe").clicked() {
+                            if ui
+                                .small_button("Stay Safe")
+                                .on_hover_text("Dismiss this banner and keep background automation, hooks, and MCP servers paused.")
+                                .clicked()
+                            {
                                 self.trust_banner_dismissed = true;
                             }
-                            if ui.small_button("Inspect Risks").clicked() {
+                            if ui
+                                .small_button("Inspect Risks")
+                                .on_hover_text("Review detected scripts, config files, and trust findings in Safety Guard.")
+                                .clicked()
+                            {
                                 self.customize_tab = CustomizeTab::SafetyGuard;
                                 self.navigate_to(PrimaryView::Customize);
                             }
@@ -6942,6 +6965,7 @@ impl CastforgeNativeApp {
                                     .fill(palette.accent)
                                     .corner_radius(egui::CornerRadius::same(6)),
                                 )
+                                .on_hover_text("Trust this repository to allow MCP connectors, webhook triggers, and automated tasks.")
                                 .clicked()
                             {
                                 self.trust_active_workspace();
@@ -6985,7 +7009,8 @@ impl CastforgeNativeApp {
                                                 .color(palette.ink),
                                         )
                                         .truncate(),
-                                    );
+                                    )
+                                    .on_hover_text("Safe Mode active: Repo automations, MCP connectors, and unconfirmed shell commands are paused until explicitly trusted.");
                                 },
                             );
                         });

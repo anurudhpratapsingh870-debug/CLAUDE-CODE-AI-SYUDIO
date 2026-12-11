@@ -84,12 +84,14 @@ const SLASH_COMMANDS = [
 ];
 
 const MODELS = [
+  { id: 'gemini-2.5-flash-latest', label: 'Gemini 2.5 Flash Latest', provider: 'Google AI', ready: true, ctx: '1M' },
   { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', provider: 'Google AI', ready: true, ctx: '1M' },
-  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', provider: 'Google AI', ready: true, ctx: '1M' },
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', provider: 'Google AI', ready: true, ctx: '1M' },
   { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4', provider: 'Anthropic', ready: false, ctx: '200k' },
   { id: 'gpt-4.1', label: 'GPT-4.1', provider: 'OpenAI', ready: false, ctx: '256k' },
   { id: 'meta/llama-3.3-70b-instruct', label: 'Llama 3.3 70B (NIM)', provider: 'NVIDIA NIM', ready: false, ctx: '128k' },
   { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner', provider: 'DeepSeek', ready: false, ctx: '128k' },
+  { id: 'castforge-local', label: 'Castforge Local Engine', provider: 'Offline Rust', ready: true, ctx: '32k' },
   { id: 'qwen2.5-coder:14b', label: 'Qwen 2.5 Coder (Local)', provider: 'Local Ollama', ready: true, ctx: '64k' },
 ];
 

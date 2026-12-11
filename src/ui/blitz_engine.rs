@@ -1,9 +1,10 @@
 use anyhow::Result;
 
-/// Option B: Pure Rust Native HTML/CSS Engine (Dioxus Blitz = Stylo + Taffy + Vello)
-/// This module provides the integration layer for parsing and rendering web-preview/index.html
-/// and web-preview/styles.css using the production-grade Stylo CSS cascade, Taffy layout,
-/// and Vello GPU-accelerated 2D vector renderer.
+/// Headless HTML/CSS Parser & Validator (Blitz / Stylo / Taffy)
+/// This module provides headless document parsing and CSS cascade validation
+/// for web-preview assets (`web-preview/index.html` and `web-preview/styles.css`).
+/// Note: The interactive native desktop GUI is rendered directly via pure Rust `eframe`/`egui`
+/// in `src/ui/ide_app.rs` and related modules, without spawning browser processes.
 pub struct BlitzEngineHost {
     html_content: String,
     css_content: String,

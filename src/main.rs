@@ -158,8 +158,6 @@ fn main() -> eframe::Result<()> {
         );
     }
 
-    // Winit forbids recreating an EventLoop in the same process (`RecreationAttempt`).
-    // When Glow/OpenGL initialization fails on a graphical session, retry once in a clean child process using `--wgpu`.
     if res.is_err() && std::env::var_os("CASTFORGE_RENDERER_FALLBACK").is_none() {
         if let Ok(exe) = std::env::current_exe() {
             let fallback_flag = if primary_renderer == eframe::Renderer::Glow {
