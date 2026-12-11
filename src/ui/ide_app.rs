@@ -66,6 +66,7 @@ use crate::ui::layout::{
     ResponsiveLayout, TopologyLayoutSpec, ViewportBreakpoint,
 };
 use crate::ui::markdown_view::{render_inline_diff_preview, render_markdown_message};
+use crate::ui::blitz_engine::BlitzEngineHost;
 use crate::ui::theme::{apply_workbench_theme, install_system_fonts, ThemePalette};
 use chrono::Utc;
 use eframe::egui;
@@ -222,6 +223,7 @@ pub struct CastforgeNativeApp {
     pub(super) raw_select_msg_id: Option<String>,
 
     // Active Workspace (None when launched from Windows install/System32 with no saved project)
+    pub(super) blitz_engine: BlitzEngineHost,
     pub(super) workspace_root: Option<PathBuf>,
     pub(super) workspace_trusted: bool,
     pub(super) workspace_trust_report: WorkspaceTrustReport,
@@ -444,6 +446,7 @@ impl CastforgeNativeApp {
             thread_distance_from_bottom: 0.0,
             thread_force_scroll_bottom: false,
             raw_select_msg_id: None,
+            blitz_engine: BlitzEngineHost::new().unwrap_or_else(|_| BlitzEngineHost::new().unwrap()),
             workspace_root: initial_workspace.clone(),
             workspace_trusted: initial_workspace
                 .as_deref()
@@ -4425,6 +4428,10 @@ impl CastforgeNativeApp {
             .id_salt("cf_home_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.add_space(16.0);
+                render_centered_column(ui, 820.0, |ui| {
+                    self.blitz_engine.render_native_html_ui(ui);
+                });
                 ui.add_space(32.0);
                 render_centered_column(ui, 820.0, |ui| {
                     if let Some(root) = self.workspace_root.clone() {

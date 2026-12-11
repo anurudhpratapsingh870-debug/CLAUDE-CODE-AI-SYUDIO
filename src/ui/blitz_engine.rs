@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use anyhow::Result;
 
 /// Option B: Pure Rust Native HTML/CSS Engine (Dioxus Blitz = Stylo + Taffy + Vello)
@@ -40,7 +39,7 @@ impl BlitzEngineHost {
         #[cfg(feature = "desktop-gui")]
         {
             // Configure Blitz document with HTML and CSS parsed via Stylo
-            let _dom = blitz::Dom::new(&self.html_content);
+            let _doc = blitz::html::HtmlDocument::from_html(&self.html_content, Default::default());
             // Ingest stylesheet into Stylo cascade context
             // Taffy layout engine computes flexbox/grid layout geometry
             // Vello renderer paints via wgpu compute shaders

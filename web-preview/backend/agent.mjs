@@ -27,6 +27,21 @@ import { searchSymbolsBM25 } from '../logic.mjs';
 
 export const MODEL_CATALOG = [
   {
+    id: 'gemini-2.5-flash-latest',
+    aliases: ['google/gemini-2.5-flash-latest', 'gemini-2.5-flash'],
+    label: 'Gemini 2.5 Flash Latest',
+    provider: 'Google AI',
+    providerKey: 'gemini_api_key',
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-latest:generateContent',
+    protocol: 'gemini',
+    ctx: '1M',
+    maxContextTokens: 1000000,
+    supportsTools: true,
+    supportsVision: true,
+    costPer1kInput: 0.00015,
+    costPer1kOutput: 0.0006,
+  },
+  {
     id: 'gemini-2.5-flash',
     aliases: ['google/gemini-2.5-flash', 'gemini-3.1-flash-lite'],
     label: 'Gemini 2.5 Flash',
@@ -42,12 +57,12 @@ export const MODEL_CATALOG = [
     costPer1kOutput: 0.0006,
   },
   {
-    id: 'gemini-2.5-pro',
-    aliases: ['google/gemini-2.5-pro', 'gemini-4-hydrogen'],
-    label: 'Gemini 2.5 Pro',
+    id: 'gemini-3.8-flash',
+    aliases: ['google/gemini-3.8-flash', 'gemini-2.5-pro'],
+    label: 'Gemini 3.8 Flash',
     provider: 'Google AI',
     providerKey: 'gemini_api_key',
-    endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent',
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',
     protocol: 'gemini',
     ctx: '1M',
     maxContextTokens: 1000000,
