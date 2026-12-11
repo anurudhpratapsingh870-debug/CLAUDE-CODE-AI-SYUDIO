@@ -7,14 +7,19 @@ use crate::engine::checkpoints::{
     create_checkpoint, load_checkpoints, restore_checkpoint, CheckpointTrigger,
 };
 use crate::engine::credentials::{
-    inspect_encrypted_vault_summary, lock_session_memory_secrets, resolve_secret_for_http,
-    save_secrets_to_encrypted_git_vault, unlock_encrypted_git_vault_with_pin, ProviderId,
+    delete_secret_from_encrypted_git_vault, inspect_encrypted_vault_summary,
+    inspect_vault_status, lock_session_memory_secrets, provider_key_state,
+    record_provider_validation, redact_secrets, resolve_secret_for_http,
+    save_secrets_to_encrypted_git_vault, unlock_encrypted_git_vault_with_pin,
+    workspace_needs_pin_unlock, KeyValidationState, ProviderId,
 };
 use crate::engine::diagnostics::run_workspace_diagnostics_async;
 use crate::engine::git_worktree::{
     create_agent_worktree, current_branch, list_worktrees, merge_agent_worktree,
 };
-use crate::engine::llm_router::{default_model_routes, discover_local_models, StreamDelta};
+use crate::engine::llm_router::{
+    default_model_routes, discover_local_models, ping_model_route, ModelRoute, StreamDelta,
+};
 use crate::engine::mcp_client::{McpServerConfig, McpStdioClient};
 use crate::engine::reliability_guard::{
     export_redacted_diagnostic_bundle, inspect_command_deep, is_workspace_trusted,
@@ -145,13 +150,16 @@ fn query_param(raw_path: &str, key: &str) -> Option<String> {
     None
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct VaultRequest {
     provider: Option<String>,
     api_key: Option<String>,
     nvidia_key: Option<String>,
     pin: Option<String>,
     passphrase: Option<String>,
+    model: Option<String>,
+    #[serde(rename = "modelId")]
+    model_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -415,36 +423,24 @@ fn handle_http_connection(
 
     if url_path == "/api/vault-status" && method == "GET" {
         let root = active_workspace_or_cwd(&state);
-        let payload = match inspect_encrypted_vault_summary(&root) {
-            Some(s) if s.exists => json!({
-                "exists": true,
-                "cipher": "AES-256-GCM",
-                "kdf": "PBKDF2-HMAC-SHA256-600000",
-                "has_passphrase": s.has_passphrase,
-                "providers_present": s.provider_labels,
-                "updated_at": s.updated_at,
-            }),
-            _ => json!({ "exists": false }),
-        };
+        let (vault_json, _routes, models) = build_vault_and_models_json(&root);
+        let mut payload = vault_json;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("models".to_string(), json!(models));
+        }
         return write_json(&mut stream, 200, &payload);
     }
 
     if (url_path == "/api/vault-encrypt" || url_path == "/api/vault-verify-pin") && method == "POST"
     {
-        let req: VaultRequest = serde_json::from_str(&body_str).unwrap_or(VaultRequest {
-            provider: None,
-            api_key: None,
-            nvidia_key: None,
-            pin: None,
-            passphrase: None,
-        });
+        let req: VaultRequest = serde_json::from_str(&body_str).unwrap_or_default();
         let pin = req.pin.unwrap_or_default().trim().to_string();
         let passphrase = req.passphrase.unwrap_or_default().trim().to_string();
         if pin.len() != 4 || !pin.chars().all(|c| c.is_ascii_digit()) {
             return write_json(
                 &mut stream,
                 400,
-                &json!({ "ok": false, "error": "PIN must be exactly 4 numeric digits." }),
+                &json!({ "ok": false, "error": "Local Vault PIN must be exactly 4 numeric digits (0-9)." }),
             );
         }
         let root = active_workspace_or_cwd(&state);
@@ -465,12 +461,19 @@ fn handle_http_connection(
                 Ok(unlocked) => {
                     *attempts = 0;
                     let names: Vec<&str> = unlocked.iter().map(|p| p.display_name()).collect();
+                    let (vault_json, _routes, models) = build_vault_and_models_json(&root);
                     return write_json(
                         &mut stream,
                         200,
                         &json!({
                             "ok": true,
-                            "message": format!("Unlocked {} encrypted provider key(s) ({}) with AES-256-GCM.", names.len(), names.join(", "))
+                            "message": format!(
+                                "Vault unlocked with 4-digit PIN ({} saved provider key(s): {}). Note: unlocking the vault does not validate keys — click Test Key to verify live access.",
+                                names.len(),
+                                names.join(", ")
+                            ),
+                            "vault": vault_json,
+                            "models": models,
                         }),
                     );
                 }
@@ -481,7 +484,7 @@ fn handle_http_connection(
                         403,
                         &json!({
                             "ok": false,
-                            "error": format!("{} (attempt {}/8)", e, *attempts)
+                            "error": format!("{} (attempt {}/8)", redact_secrets(&e.to_string()), *attempts)
                         }),
                     );
                 }
@@ -501,18 +504,25 @@ fn handle_http_connection(
             return write_json(
                 &mut stream,
                 400,
-                &json!({ "ok": false, "error": "Enter an API key before encrypting." }),
+                &json!({ "ok": false, "error": "Enter a provider API key (not an account password) before saving." }),
             );
         }
         let pid = map_provider_id(&provider_raw);
         match save_secrets_to_encrypted_git_vault(&root, &pin, &passphrase, &[(pid, api_key)]) {
             Ok(count) => {
+                let (vault_json, _routes, models) = build_vault_and_models_json(&root);
                 return write_json(
                     &mut stream,
                     200,
                     &json!({
                         "ok": true,
-                        "message": format!("Encrypted {} key(s) into .castforge-vault.enc.json (AES-256-GCM).", count)
+                        "message": format!(
+                            "Saved {} API key into encrypted vault ({} key(s) stored, not yet validated). Click Test Key to confirm the provider accepts it.",
+                            pid.display_name(),
+                            count
+                        ),
+                        "vault": vault_json,
+                        "models": models,
                     }),
                 );
             }
@@ -520,7 +530,124 @@ fn handle_http_connection(
                 return write_json(
                     &mut stream,
                     500,
-                    &json!({ "ok": false, "error": e.to_string() }),
+                    &json!({ "ok": false, "error": redact_secrets(&e.to_string()) }),
+                );
+            }
+        }
+    }
+
+    if url_path == "/api/vault-delete" && method == "POST" {
+        let req: VaultRequest = serde_json::from_str(&body_str).unwrap_or_default();
+        let provider_raw = req
+            .provider
+            .unwrap_or_else(|| "nvidia_api_key".to_string());
+        let pid = map_provider_id(&provider_raw);
+        let pin_opt = req.pin.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let passphrase = req.passphrase.unwrap_or_default().trim().to_string();
+        let root = active_workspace_or_cwd(&state);
+        match delete_secret_from_encrypted_git_vault(&root, pin_opt, &passphrase, pid) {
+            Ok(_) => {
+                let (vault_json, _routes, models) = build_vault_and_models_json(&root);
+                return write_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "ok": true,
+                        "message": format!("Deleted {} API key from local vault.", pid.display_name()),
+                        "vault": vault_json,
+                        "models": models,
+                    }),
+                );
+            }
+            Err(e) => {
+                return write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": redact_secrets(&e.to_string()) }),
+                );
+            }
+        }
+    }
+
+    if url_path == "/api/vault-test-key" && method == "POST" {
+        let req: VaultRequest = serde_json::from_str(&body_str).unwrap_or_default();
+        let root = active_workspace_or_cwd(&state);
+        let requested_model = req.model.or(req.model_id);
+        let routes = default_model_routes();
+        let test_route = if let Some(ref mid) = requested_model {
+            let low = mid.trim().to_lowercase();
+            routes
+                .iter()
+                .find(|r| r.model_slug.to_lowercase() == low || r.id.to_lowercase() == low)
+                .cloned()
+        } else {
+            None
+        }
+        .or_else(|| {
+            let pid = map_provider_id(req.provider.as_deref().unwrap_or("nvidia_api_key"));
+            routes.into_iter().find(|r| r.provider == pid)
+        });
+
+        let Some(route) = test_route else {
+            return write_json(
+                &mut stream,
+                400,
+                &json!({ "ok": false, "error": "Unknown provider or model selected for key test." }),
+            );
+        };
+
+        if route.provider != ProviderId::OllamaUrl && resolve_secret_for_http(route.provider).is_none()
+        {
+            let (vault_json, _routes, models) = build_vault_and_models_json(&root);
+            return write_json(
+                &mut stream,
+                400,
+                &json!({
+                    "ok": false,
+                    "provider": route.provider.display_name(),
+                    "model": route.model_slug,
+                    "keyState": "no_key",
+                    "error": format!("{} has no saved or unlocked API key to test.", route.provider.display_name()),
+                    "vault": vault_json,
+                    "models": models,
+                }),
+            );
+        }
+
+        match state.tokio_handle.block_on(ping_model_route(&route)) {
+            Ok(msg) => {
+                let (vault_json, _routes, models) = build_vault_and_models_json(&root);
+                return write_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "ok": true,
+                        "provider": route.provider.display_name(),
+                        "model": route.model_slug,
+                        "keyState": "validated",
+                        "message": redact_secrets(&msg),
+                        "vault": vault_json,
+                        "models": models,
+                    }),
+                );
+            }
+            Err(e) => {
+                let (summary, details, _kind) =
+                    format_provider_error_fields(&route, &e.to_string());
+                let (vault_json, _routes, models) = build_vault_and_models_json(&root);
+                return write_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "ok": false,
+                        "provider": route.provider.display_name(),
+                        "model": route.model_slug,
+                        "keyState": "validation_failed",
+                        "error": summary,
+                        "details": details,
+                        "vault": vault_json,
+                        "models": models,
+                    }),
                 );
             }
         }
@@ -531,10 +658,17 @@ fn handle_http_connection(
         if let Ok(mut attempts) = state.failed_pin_attempts.lock() {
             *attempts = 0;
         }
+        let root = active_workspace_or_cwd(&state);
+        let (vault_json, _routes, models) = build_vault_and_models_json(&root);
         return write_json(
             &mut stream,
             200,
-            &json!({ "ok": true, "message": "Locked session vault secrets in RAM." }),
+            &json!({
+                "ok": true,
+                "message": "Locked session vault secrets in RAM.",
+                "vault": vault_json,
+                "models": models,
+            }),
         );
     }
 
@@ -2015,6 +2149,13 @@ fn handle_http_connection(
     write_response(&mut stream, 404, "text/plain; charset=utf-8", b"Not Found")
 }
 
+fn use_dev_disk_assets() -> bool {
+    match std::env::var("CASTFORGE_DEV_ASSETS") {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        Err(_) => cfg!(debug_assertions),
+    }
+}
+
 fn load_web_preview_asset(rel: &str) -> Option<(&'static str, Vec<u8>)> {
     if rel.contains("..") {
         return None;
@@ -2033,13 +2174,15 @@ fn load_web_preview_asset(rel: &str) -> Option<(&'static str, Vec<u8>)> {
         "application/octet-stream"
     };
 
-    // Try reading from disk `web-preview/<rel>` first if available
-    let disk_candidate = PathBuf::from("web-preview").join(rel);
-    if let Ok(bytes) = std::fs::read(&disk_candidate) {
-        return Some((mime, bytes));
+    // Release builds always serve deterministic compile-time embedded assets unless
+    // CASTFORGE_DEV_ASSETS=1 is explicitly set (debug builds may hot-read web-preview/).
+    if use_dev_disk_assets() {
+        let disk_candidate = PathBuf::from("web-preview").join(rel);
+        if let Ok(bytes) = std::fs::read(&disk_candidate) {
+            return Some((mime, bytes));
+        }
     }
 
-    // Fallback to compile-time embedded assets inside the Rust binary
     let embedded = match rel {
         "index.html" => Some(EMBEDDED_INDEX_HTML),
         "styles.css" => Some(EMBEDDED_STYLES_CSS),
@@ -2232,6 +2375,88 @@ fn get_or_build_cached_repo(
     (index, files_dto)
 }
 
+fn build_vault_and_models_json(root: &Path) -> (Value, Vec<Value>, Vec<Value>) {
+    let provider_statuses: Vec<Value> = inspect_vault_status()
+        .into_iter()
+        .filter(|s| s.provider != ProviderId::OllamaUrl)
+        .map(|s| {
+            json!({
+                "key": s.provider.key_name(),
+                "provider": s.label,
+                "hasKey": s.configured,
+                "keyState": s.key_state,
+                "validated": s.validated,
+                "lastError": s.last_error,
+                "lastTestedAt": s.last_tested_at,
+                "storageBackend": s.storage_backend,
+            })
+        })
+        .collect();
+
+    let vault_json = match inspect_encrypted_vault_summary(root) {
+        Some(s) if s.exists => json!({
+            "exists": true,
+            "locked": workspace_needs_pin_unlock(root),
+            "cipher": "AES-256-GCM",
+            "kdf": "PBKDF2-HMAC-SHA256-600000",
+            "has_passphrase": s.has_passphrase,
+            "providers_present": s.provider_labels,
+            "updated_at": s.updated_at,
+            "providerStatuses": provider_statuses,
+        }),
+        _ => json!({
+            "exists": false,
+            "locked": false,
+            "providerStatuses": provider_statuses,
+        }),
+    };
+
+    let mut routes_dto = Vec::new();
+    let mut models_dto = Vec::new();
+    for r in default_model_routes() {
+        let is_local = r.provider == ProviderId::OllamaUrl;
+        let (kstate, rec) = provider_key_state(r.provider);
+        let has_key = is_local || !matches!(kstate, KeyValidationState::NoKey);
+        let validated = is_local || matches!(kstate, KeyValidationState::Validated);
+        let key_state_str = if is_local {
+            "validated"
+        } else {
+            kstate.as_str()
+        };
+        let last_error = rec.as_ref().and_then(|x| x.last_error.clone());
+
+        routes_dto.push(json!({
+            "id": r.id,
+            "displayName": r.display_name,
+            "modelSlug": r.model_slug,
+            "provider": r.provider.display_name(),
+            "providerKey": r.provider.key_name(),
+            "hasKey": has_key,
+            "validated": validated,
+            "keyState": key_state_str,
+            "ready": validated,
+            "lastError": last_error,
+        }));
+        models_dto.push(json!({
+            "id": r.model_slug,
+            "routeId": r.id,
+            "label": r.display_name,
+            "displayName": r.display_name,
+            "modelSlug": r.model_slug,
+            "provider": r.provider.display_name(),
+            "providerKey": r.provider.key_name(),
+            "hasKey": has_key,
+            "validated": validated,
+            "keyState": key_state_str,
+            "ready": validated,
+            "lastError": last_error,
+            "ctx": if r.model_slug.contains("gemini") { "1M" } else if r.model_slug.contains("claude") { "200k" } else { "128k" },
+        }));
+    }
+
+    (vault_json, routes_dto, models_dto)
+}
+
 fn build_desktop_state_json(state: &EmbeddedDesktopState, picked: bool) -> Value {
     let root = active_workspace_or_cwd(state);
     let ws_name = root
@@ -2255,34 +2480,7 @@ fn build_desktop_state_json(state: &EmbeddedDesktopState, picked: bool) -> Value
         })
         .collect();
 
-    let mut routes_dto = Vec::new();
-    let mut models_dto = Vec::new();
-    for r in default_model_routes() {
-        let ready = if r.provider == ProviderId::OllamaUrl {
-            true
-        } else {
-            resolve_secret_for_http(r.provider)
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-        };
-        routes_dto.push(json!({
-            "id": r.id,
-            "displayName": r.display_name,
-            "modelSlug": r.model_slug,
-            "provider": r.provider.display_name(),
-            "ready": ready,
-        }));
-        models_dto.push(json!({
-            "id": r.model_slug,
-            "routeId": r.id,
-            "label": r.display_name,
-            "displayName": r.display_name,
-            "modelSlug": r.model_slug,
-            "provider": r.provider.display_name(),
-            "ready": ready,
-            "ctx": if r.model_slug.contains("gemini") { "1M" } else if r.model_slug.contains("claude") { "200k" } else { "128k" },
-        }));
-    }
+    let (vault_json, routes_dto, models_dto) = build_vault_and_models_json(&root);
 
     let workflows = read_castforge_json(&root, "workflows.json", json!([]));
     let mcp_servers = read_castforge_json(&root, "mcp.json", json!([]));
@@ -2313,6 +2511,14 @@ fn build_desktop_state_json(state: &EmbeddedDesktopState, picked: bool) -> Value
         "files": files_dto,
         "routes": routes_dto,
         "models": models_dto,
+        "vault": vault_json,
+        "providerStatuses": vault_json.get("providerStatuses").cloned().unwrap_or_else(|| json!([])),
+        "buildInfo": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "commit": option_env!("CASTFORGE_BUILD_COMMIT").unwrap_or("unknown"),
+            "assetSource": if use_dev_disk_assets() { "disk-dev" } else { "embedded" },
+            "runtime": "rust-webview-host",
+        },
         "worktrees": worktrees,
         "checkpoints": checkpoints,
         "workflows": workflows,
@@ -2655,67 +2861,210 @@ fn route_has_ready_credentials(route: &crate::engine::llm_router::ModelRoute) ->
         .unwrap_or(false)
 }
 
-fn select_best_model_route(
+enum RouteResolution {
+    BuiltinLocal,
+    Ready(ModelRoute),
+    MissingKey { route: ModelRoute, locked: bool },
+}
+
+fn format_provider_error_fields(route: &ModelRoute, raw_err: &str) -> (String, String, &'static str) {
+    let scrubbed = redact_secrets(raw_err);
+    let prov = route.provider.display_name();
+    let lower = scrubbed.to_ascii_lowercase();
+    if scrubbed.contains("(401)") || lower.contains("401") || lower.contains("invalid_api_key") || lower.contains("unauthorized") {
+        record_provider_validation(
+            route.provider,
+            false,
+            Some(401),
+            Some(format!("{} rejected the saved API key (401).", prov)),
+            Some(route.model_slug.clone()),
+        );
+        return (
+            format!(
+                "{} rejected the saved API key (401). Check or re-enter your {} API key in Customize -> Keys & Vault.",
+                prov, prov
+            ),
+            scrubbed,
+            "auth_rejected",
+        );
+    }
+    if scrubbed.contains("(403)") || lower.contains("403") || lower.contains("forbidden") {
+        record_provider_validation(
+            route.provider,
+            false,
+            Some(403),
+            Some(format!("{} denied access to {} (403).", prov, route.model_slug)),
+            Some(route.model_slug.clone()),
+        );
+        return (
+            format!(
+                "{} denied access for '{}' (403). Verify key permissions in Customize -> Keys & Vault.",
+                prov, route.model_slug
+            ),
+            scrubbed,
+            "auth_rejected",
+        );
+    }
+    if scrubbed.contains("(404)") || scrubbed.contains("(410)") {
+        return (
+            format!(
+                "{} reported that model '{}' was not found (404/410). Pick another {} model or click Refresh Live Cloud Models.",
+                prov, route.model_slug, prov
+            ),
+            scrubbed,
+            "model_not_found",
+        );
+    }
+    if scrubbed.contains("(429)") || lower.contains("rate limit") {
+        return (
+            format!(
+                "{} rate limit or quota reached (429). Wait briefly or explicitly switch models.",
+                prov
+            ),
+            scrubbed,
+            "rate_limited",
+        );
+    }
+    (
+        format!(
+            "{} could not complete the request for '{}'. Open Technical details below for redacted diagnostics.",
+            prov, route.model_slug
+        ),
+        scrubbed,
+        "provider_error",
+    )
+}
+
+fn resolve_explicit_model_route(
     state: &EmbeddedDesktopState,
+    root: &Path,
     requested_model_id: Option<&str>,
-) -> Option<crate::engine::llm_router::ModelRoute> {
-    let mut routes = default_model_routes();
-    let requested_low = requested_model_id
-        .map(|m| m.trim().to_lowercase())
-        .unwrap_or_default();
-    let requested_builtin_local = matches!(
-        requested_low.as_str(),
-        "castforge local engine" | "castforge-local" | "local" | "local-engine" | "offline"
-    );
-    if requested_builtin_local {
-        return None;
+) -> RouteResolution {
+    let routes = default_model_routes();
+    let requested_trimmed = requested_model_id.map(str::trim).unwrap_or("");
+    let requested_low = requested_trimmed.to_lowercase();
+
+    if requested_low.is_empty()
+        || matches!(
+            requested_low.as_str(),
+            "castforge local engine" | "castforge-local" | "local" | "local-engine" | "offline"
+        )
+    {
+        return RouteResolution::BuiltinLocal;
     }
 
-    let requested_local = requested_low.contains("ollama")
-        || requested_low.contains("local")
+    if requested_low.contains("ollama")
         || requested_low.contains("lmstudio")
-        || requested_low.contains("qwen2.5-coder");
-
-    let any_cloud_key = routes.iter().any(|r| {
-        r.provider != ProviderId::OllamaUrl && route_has_ready_credentials(r)
-    });
-    if requested_local || !any_cloud_key {
-        let local_routes = state.tokio_handle.block_on(discover_local_models());
-        routes.extend(local_routes);
-    }
-
-    if requested_local {
-        return routes
-            .into_iter()
-            .find(|r| r.provider == ProviderId::OllamaUrl);
-    }
-
-    // 1. Exact requested route IF it actually has credentials
-    if let Some(id) = requested_model_id {
-        let low = id.to_lowercase();
-        if let Some(matched) = routes.iter().find(|r| {
-            r.model_slug.to_lowercase() == low
-                || r.id.to_lowercase() == low
-                || low.contains(&r.id.to_lowercase())
+        || requested_low.contains("qwen2.5-coder")
+    {
+        let mut local_routes = state.tokio_handle.block_on(discover_local_models());
+        local_routes.extend(
+            routes
+                .into_iter()
+                .filter(|r| r.provider == ProviderId::OllamaUrl && r.id != "castforge-local"),
+        );
+        if let Some(local) = local_routes.into_iter().find(|r| {
+            r.model_slug.to_lowercase() == requested_low
+                || r.id.to_lowercase() == requested_low
+                || requested_low.contains(&r.model_slug.to_lowercase())
         }) {
-            if route_has_ready_credentials(matched) {
-                return Some(matched.clone());
-            }
+            return RouteResolution::Ready(local);
+        }
+        return RouteResolution::BuiltinLocal;
+    }
+
+    // Strict explicit match — NEVER fall through to another cloud provider!
+    if let Some(matched) = routes.iter().find(|r| {
+        r.model_slug.to_lowercase() == requested_low
+            || r.id.to_lowercase() == requested_low
+            || r.display_name.to_lowercase() == requested_low
+    }) {
+        if route_has_ready_credentials(matched) {
+            return RouteResolution::Ready(matched.clone());
+        }
+        let locked = workspace_needs_pin_unlock(root);
+        return RouteResolution::MissingKey {
+            route: matched.clone(),
+            locked,
+        };
+    }
+
+    // Unknown explicit slug: infer provider by prefix so errors remain accurately attributed
+    let inferred_provider = if requested_low.starts_with("nvidia/")
+        || requested_low.starts_with("meta/")
+        || requested_low.starts_with("deepseek-ai/")
+    {
+        ProviderId::Nvidia
+    } else if requested_low.starts_with("claude") {
+        ProviderId::Anthropic
+    } else if requested_low.starts_with("gemini") {
+        ProviderId::Gemini
+    } else if requested_low.starts_with("gpt-") || requested_low.starts_with("o1") || requested_low.starts_with("o3") {
+        ProviderId::OpenAi
+    } else if requested_low.starts_with("deepseek") {
+        ProviderId::DeepSeek
+    } else if requested_low.starts_with("qwen") {
+        ProviderId::Qwen
+    } else {
+        return RouteResolution::BuiltinLocal;
+    };
+
+    let custom_route = ModelRoute {
+        id: format!("custom-{}", requested_trimmed),
+        display_name: format!("{} ({})", inferred_provider.display_name(), requested_trimmed),
+        provider: inferred_provider,
+        model_slug: requested_trimmed.to_string(),
+        role_specialty: "Explicit user-selected model".to_string(),
+        supports_prompt_cache: false,
+        custom_endpoint: None,
+    };
+    if route_has_ready_credentials(&custom_route) {
+        RouteResolution::Ready(custom_route)
+    } else {
+        RouteResolution::MissingKey {
+            route: custom_route,
+            locked: workspace_needs_pin_unlock(root),
         }
     }
+}
 
-    // 2. Otherwise automatically fall back to ANY configured cloud provider key before offline stub!
-    if let Some(configured) = routes
-        .iter()
-        .find(|r| r.provider != ProviderId::OllamaUrl && route_has_ready_credentials(r))
-    {
-        return Some(configured.clone());
-    }
-
-    // 3. Otherwise use discovered live Ollama / local route
-    routes
-        .into_iter()
-        .find(|r| r.provider == ProviderId::OllamaUrl)
+fn build_missing_key_error_payload(route: &ModelRoute, locked: bool) -> Value {
+    let prov = route.provider.display_name();
+    let summary = if locked {
+        format!(
+            "{} API key is currently locked in the local vault. Unlock the vault with your 4-digit PIN in Customize -> Keys & Vault, or switch to Castforge Local Engine.",
+            prov
+        )
+    } else {
+        format!(
+            "No API key is saved for {}. Add a {} API key in Customize -> Keys & Vault, or explicitly switch to Castforge Local Engine (Castforge will not silently switch to another cloud provider).",
+            prov, prov
+        )
+    };
+    let kind = if locked { "vault_locked" } else { "missing_key" };
+    json!({
+        "ok": false,
+        "live": false,
+        "status": "FAILED",
+        "errorKind": kind,
+        "errorSummary": summary,
+        "errorDetails": format!("Requested provider: {}\nRequested model: {}\nReason: {}", prov, route.model_slug, kind),
+        "prose": summary,
+        "model": route.model_slug,
+        "requestedModel": route.model_slug,
+        "resolvedModel": route.model_slug,
+        "requestedProvider": prov,
+        "resolvedProvider": prov,
+        "suggestedActions": ["open_vault", "use_local_engine"],
+        "meta": format!("{} · {}", prov, if locked { "Vault locked" } else { "No API key saved" }),
+        "traces": [
+            {
+                "verb": "Blocked",
+                "arg": format!("{} ({})", prov, route.model_slug),
+                "detail": summary,
+            }
+        ],
+    })
 }
 
 fn build_prompt_with_attachments(req: &AgentChatRequest) -> String {
@@ -2811,24 +3160,37 @@ fn stream_agent_sse_turn(
 ) -> anyhow::Result<()> {
     let run_id = format!("run-{}", now_epoch_ms());
     let root = active_workspace_or_cwd(state);
-    let chosen_route = select_best_model_route(state, req.model_id.as_deref());
+    let resolution = resolve_explicit_model_route(state, &root, req.model_id.as_deref());
 
-    if chosen_route.is_none() {
-        let reply = run_live_or_local_agent_turn(state, req);
-        let mut sse = format!("event: start\ndata: {}\n\n", json!({ "runId": run_id }));
-        if let Some(traces) = reply.get("traces").and_then(|v| v.as_array()) {
-            for tr in traces {
-                sse.push_str(&format!("event: trace\ndata: {}\n\n", tr));
+    let route = match resolution {
+        RouteResolution::Ready(r) => r,
+        RouteResolution::MissingKey { route, locked } => {
+            let reply = build_missing_key_error_payload(&route, locked);
+            let mut sse = format!("event: start\ndata: {}\n\n", json!({ "runId": run_id }));
+            if let Some(traces) = reply.get("traces").and_then(|v| v.as_array()) {
+                for tr in traces {
+                    sse.push_str(&format!("event: trace\ndata: {}\n\n", tr));
+                }
             }
+            sse.push_str(&format!("event: done\ndata: {}\n\n", reply));
+            return write_response(stream, 200, "text/event-stream; charset=utf-8", sse.as_bytes());
         }
-        if let Some(prose) = reply.get("prose").and_then(|v| v.as_str()) {
-            sse.push_str(&format!("event: token\ndata: {}\n\n", json!({ "delta": prose })));
+        RouteResolution::BuiltinLocal => {
+            let reply = run_live_or_local_agent_turn(state, req);
+            let mut sse = format!("event: start\ndata: {}\n\n", json!({ "runId": run_id }));
+            if let Some(traces) = reply.get("traces").and_then(|v| v.as_array()) {
+                for tr in traces {
+                    sse.push_str(&format!("event: trace\ndata: {}\n\n", tr));
+                }
+            }
+            if let Some(prose) = reply.get("prose").and_then(|v| v.as_str()) {
+                sse.push_str(&format!("event: token\ndata: {}\n\n", json!({ "delta": prose })));
+            }
+            sse.push_str(&format!("event: done\ndata: {}\n\n", reply));
+            return write_response(stream, 200, "text/event-stream; charset=utf-8", sse.as_bytes());
         }
-        sse.push_str(&format!("event: done\ndata: {}\n\n", reply));
-        return write_response(stream, 200, "text/event-stream; charset=utf-8", sse.as_bytes());
-    }
+    };
 
-    let route = chosen_route.unwrap();
     let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
     stream.write_all(header.as_bytes())?;
     write_sse_event(stream, "start", &json!({ "runId": run_id }))?;
@@ -3002,12 +3364,25 @@ fn stream_agent_sse_turn(
                             &outcome.total_usage,
                             captured_traces.len(),
                         );
+                        if route.provider != ProviderId::OllamaUrl {
+                            record_provider_validation(
+                                route.provider,
+                                true,
+                                Some(200),
+                                None,
+                                Some(outcome.model_used.clone()),
+                            );
+                        }
                         let done_payload = json!({
                             "ok": true,
                             "live": true,
                             "status": "COMPLETED",
                             "prose": outcome.architecture_summary,
                             "model": outcome.model_used,
+                            "requestedModel": route.model_slug,
+                            "resolvedModel": outcome.model_used,
+                            "requestedProvider": route.provider.display_name(),
+                            "resolvedProvider": route.provider.display_name(),
                             "editedFiles": edited,
                             "branch": current_branch(&root),
                             "meta": format!(
@@ -3022,17 +3397,17 @@ fn stream_agent_sse_turn(
                         let _ = write_sse_event(stream, "done", &done_payload);
                     }
                     Err(err) => {
+                        let (summary, details, kind) =
+                            format_provider_error_fields(&route, &err.to_string());
                         if captured_traces.is_empty() {
                             let err_trace = json!({
-                                "verb": "Fallback",
-                                "arg": route.provider.display_name(),
-                                "detail": format!("Provider error ({})", err),
+                                "verb": "Error",
+                                "arg": format!("{} ({})", route.provider.display_name(), route.model_slug),
+                                "detail": summary,
                             });
                             captured_traces.push(err_trace.clone());
                             let _ = write_sse_event(stream, "trace", &err_trace);
                         }
-                        let err_msg = format!("Agent stopped: {}", err);
-                        let _ = write_sse_event(stream, "token", &json!({ "delta": err_msg }));
                         record_task_and_telemetry(
                             &root,
                             &req.prompt,
@@ -3046,9 +3421,17 @@ fn stream_agent_sse_turn(
                             "ok": false,
                             "live": true,
                             "status": "FAILED",
-                            "prose": err_msg,
+                            "errorKind": kind,
+                            "errorSummary": summary,
+                            "errorDetails": details,
+                            "prose": summary,
                             "model": route.model_slug,
-                            "meta": format!("Stopped via {}", route.provider.display_name()),
+                            "requestedModel": route.model_slug,
+                            "resolvedModel": route.model_slug,
+                            "requestedProvider": route.provider.display_name(),
+                            "resolvedProvider": route.provider.display_name(),
+                            "suggestedActions": ["open_vault", "use_local_engine"],
+                            "meta": format!("Error via {}", route.provider.display_name()),
                             "traces": captured_traces,
                         });
                         let _ = write_sse_event(stream, "done", &done_payload);
@@ -3074,11 +3457,14 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
         .clone()
         .filter(|b| !b.trim().is_empty())
         .unwrap_or_else(|| current_branch(&root));
-    let chosen_route = select_best_model_route(state, req.model_id.as_deref());
+    let resolution = resolve_explicit_model_route(state, &root, req.model_id.as_deref());
     let (cached_index, _) = get_or_build_cached_repo(state, &root, false);
 
-    if let Some(route) = chosen_route {
-        if route_has_ready_credentials(&route) {
+    match resolution {
+        RouteResolution::MissingKey { route, locked } => {
+            return build_missing_key_error_payload(&route, locked);
+        }
+        RouteResolution::Ready(route) => {
             let effort = req
                 .effort
                 .as_deref()
@@ -3144,6 +3530,15 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
                             "detail": format!("Completed via {}", route.provider.display_name()),
                         }));
                     }
+                    if route.provider != ProviderId::OllamaUrl {
+                        record_provider_validation(
+                            route.provider,
+                            true,
+                            Some(200),
+                            None,
+                            Some(outcome.model_used.clone()),
+                        );
+                    }
                     record_task_and_telemetry(
                         &root,
                         &req.prompt,
@@ -3156,8 +3551,13 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
                     return json!({
                         "ok": true,
                         "live": true,
+                        "status": "COMPLETED",
                         "prose": outcome.architecture_summary,
                         "model": outcome.model_used,
+                        "requestedModel": route.model_slug,
+                        "resolvedModel": outcome.model_used,
+                        "requestedProvider": route.provider.display_name(),
+                        "resolvedProvider": route.provider.display_name(),
                         "editedFiles": edited,
                         "branch": current_branch(&root),
                         "meta": format!(
@@ -3171,41 +3571,58 @@ fn run_live_or_local_agent_turn(state: &EmbeddedDesktopState, req: &AgentChatReq
                     });
                 }
                 Err(err) => {
+                    let (summary, details, kind) =
+                        format_provider_error_fields(&route, &err.to_string());
                     if captured_traces.is_empty() {
                         captured_traces.push(json!({
-                            "verb": "Fallback",
-                            "arg": route.provider.display_name(),
-                            "detail": format!("Provider error ({})", err),
+                            "verb": "Error",
+                            "arg": format!("{} ({})", route.provider.display_name(), route.model_slug),
+                            "detail": summary,
                         }));
                     }
                     return json!({
                         "ok": false,
                         "live": true,
-                        "prose": format!("Agent stopped: {}", err),
+                        "status": "FAILED",
+                        "errorKind": kind,
+                        "errorSummary": summary,
+                        "errorDetails": details,
+                        "prose": summary,
                         "model": route.model_slug,
+                        "requestedModel": route.model_slug,
+                        "resolvedModel": route.model_slug,
+                        "requestedProvider": route.provider.display_name(),
+                        "resolvedProvider": route.provider.display_name(),
+                        "suggestedActions": ["open_vault", "use_local_engine"],
                         "meta": format!("Error via {}", route.provider.display_name()),
                         "traces": captured_traces,
                     });
                 }
             }
         }
+        RouteResolution::BuiltinLocal => {}
     }
 
-    // Offline / zero-key deterministic fallback so the UI always responds cleanly
+    // Explicit Castforge Local Engine response
     let top_hits = cached_index.query_bm25(&req.prompt, 3);
     let matched_files: Vec<String> = top_hits.into_iter().map(|h| h.relative_path).collect();
     json!({
         "ok": true,
         "live": false,
+        "status": "COMPLETED",
         "prose": format!(
-            "Analyzed **`{}`** on branch `{}` across **{} indexed files** ({}ms BM25 scan). Configure an API key in **Customize -> Models & Vault** or start **Ollama / LM Studio** locally for live LLM token streaming.",
+            "Analyzed **`{}`** on branch `{}` across **{} indexed files** ({}ms BM25 scan) using the built-in **Castforge Local Engine**. To run a cloud LLM, select a provider and save/validate its API key in **Customize -> Keys & Vault**.",
             req.prompt,
             branch,
             cached_index.files.len(),
             cached_index.index_duration_ms
         ),
-        "model": req.model_id.clone().unwrap_or_else(|| "Castforge Local Engine".to_string()),
-        "meta": format!("{} files indexed · {}ms BM25 · Local Rust Engine", cached_index.files.len(), cached_index.index_duration_ms),
+        "model": "castforge-local",
+        "requestedModel": req.model_id.clone().unwrap_or_else(|| "castforge-local".to_string()),
+        "resolvedModel": "castforge-local",
+        "requestedProvider": "Castforge Local Engine",
+        "resolvedProvider": "Castforge Local Engine",
+        "meta": format!("{} files indexed · {}ms BM25 · Castforge Local Engine", cached_index.files.len(), cached_index.index_duration_ms),
         "traces": [
             { "verb": "Scanned", "arg": format!("{} workspace files", cached_index.files.len()), "detail": format!("BM25 index completed in {}ms.", cached_index.index_duration_ms) },
             { "verb": "Matched", "arg": if matched_files.is_empty() { "workspace root".to_string() } else { matched_files.join(", ") }, "detail": "Ranked top relevant files via Rust BM25." }

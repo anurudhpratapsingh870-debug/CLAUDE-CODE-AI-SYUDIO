@@ -428,6 +428,14 @@ export async function bridgeVaultLock() {
   return postJson('/api/vault-lock', {});
 }
 
+export async function bridgeVaultDelete({ provider, pin = '', passphrase = '' }) {
+  return postJson('/api/vault-delete', { provider, pin, passphrase });
+}
+
+export async function bridgeVaultTestKey({ provider, modelId = '' }) {
+  return postJson('/api/vault-test-key', { provider, modelId });
+}
+
 export async function bridgeInlineEdit({ path, instruction, model }) {
   return postJson('/api/inline-edit', { path, instruction, model });
 }

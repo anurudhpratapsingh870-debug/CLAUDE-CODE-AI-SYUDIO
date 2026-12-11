@@ -73,8 +73,9 @@ fn main() -> eframe::Result<()> {
 
     let cli = parse_cli_args();
     let cwd = std::env::current_dir().ok();
-    let exe_dir = std::env::current_exe()
-        .ok()
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path
+        .as_ref()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
     let prefs = load_app_preferences();
 
@@ -85,12 +86,17 @@ fn main() -> eframe::Result<()> {
         prefs.last_workspace.as_deref(),
     );
 
+    let build_version = env!("CARGO_PKG_VERSION");
+    let build_commit = option_env!("CASTFORGE_BUILD_COMMIT").unwrap_or("unknown");
+
     append_runtime_log(
         "INFO",
         "castforge-native",
         &format!(
-            "Startup: exe_dir={:?} initial_workspace={:?} force_wgpu={} log_file={}",
-            exe_dir,
+            "Startup: version={} commit={} exe={:?} initial_workspace={:?} force_wgpu={} log_file={}",
+            build_version,
+            build_commit,
+            exe_path,
             initial_workspace,
             cli.force_wgpu,
             runtime_log_path().display()

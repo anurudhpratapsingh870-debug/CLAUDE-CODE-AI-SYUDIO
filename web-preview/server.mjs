@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   executeSandboxedCommand,
+  redactSecrets,
   resolveConfinedPath,
   validateSameOriginRequest,
 } from './backend/security.mjs';
@@ -98,6 +99,112 @@ function readJsonBody(req, maxBytes = 1024 * 1024) {
       }
     });
     req.on('error', reject);
+  });
+}
+
+let cachedBuildInfo = null;
+function getBuildInfo(repoRoot) {
+  if (cachedBuildInfo) return cachedBuildInfo;
+  let version = '0.0.0';
+  let commit = 'unknown';
+  try {
+    const pkgPath = path.resolve(__dirname, '..', 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (pkg && pkg.version) version = String(pkg.version);
+    }
+  } catch { /* ignore */ }
+  try {
+    commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: repoRoot,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1500,
+    })
+      .toString('utf8')
+      .trim() || 'unknown';
+  } catch { /* ignore */ }
+  cachedBuildInfo = {
+    version,
+    commit,
+    runtime: 'node-preview',
+    assetSource: 'disk-web-preview',
+  };
+  return cachedBuildInfo;
+}
+
+function buildModelsPayload(vault) {
+  return MODEL_CATALOG.map((m) => {
+    if (m.protocol === 'local') {
+      return {
+        id: m.id,
+        label: m.label,
+        provider: m.provider,
+        providerKey: m.providerKey,
+        protocol: m.protocol,
+        ctx: m.ctx,
+        maxContextTokens: m.maxContextTokens,
+        supportsTools: m.supportsTools,
+        supportsVision: m.supportsVision,
+        costPer1kInput: 0,
+        costPer1kOutput: 0,
+        keyState: 'local',
+        statusLabel: 'Built-in Local (no key required)',
+        hasKey: true,
+        validated: true,
+        locked: false,
+        source: 'builtin',
+        validationReason: '',
+        ready: true,
+      };
+    }
+    if (m.protocol === 'ollama') {
+      return {
+        id: m.id,
+        label: m.label,
+        provider: m.provider,
+        providerKey: m.providerKey,
+        protocol: m.protocol,
+        ctx: m.ctx,
+        maxContextTokens: m.maxContextTokens,
+        supportsTools: m.supportsTools,
+        supportsVision: m.supportsVision,
+        costPer1kInput: 0,
+        costPer1kOutput: 0,
+        keyState: 'local',
+        statusLabel: 'Local Ollama (optional endpoint)',
+        hasKey: true,
+        validated: false,
+        locked: false,
+        source: 'local',
+        validationReason: '',
+        ready: true,
+      };
+    }
+    const pStatus = vault.getProviderStatus(m.providerKey);
+    return {
+      id: m.id,
+      label: m.label,
+      provider: m.provider,
+      providerKey: m.providerKey,
+      protocol: m.protocol,
+      ctx: m.ctx,
+      maxContextTokens: m.maxContextTokens,
+      supportsTools: m.supportsTools,
+      supportsVision: m.supportsVision,
+      costPer1kInput: m.costPer1kInput || 0,
+      costPer1kOutput: m.costPer1kOutput || 0,
+      keyState: pStatus.keyState,
+      statusLabel: pStatus.statusLabel,
+      hasKey: pStatus.hasKey,
+      validated: pStatus.keyState === 'validated',
+      locked: pStatus.locked,
+      source: pStatus.source,
+      checkedAt: pStatus.checkedAt,
+      httpStatus: pStatus.httpStatus,
+      validationReason: pStatus.validationReason,
+      // Never claim ready solely from a failed or missing key; only validated keys are "validated"
+      ready: pStatus.keyState === 'validated',
+    };
   });
 }
 
@@ -228,23 +335,13 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
           hunks: diffMap.get(f.path) || [],
         }));
         const vaultSummary = vault.readSummary();
-        const models = MODEL_CATALOG.map((m) => ({
-          id: m.id,
-          label: m.label,
-          provider: m.provider,
-          ctx: m.ctx,
-          maxContextTokens: m.maxContextTokens,
-          supportsTools: m.supportsTools,
-          supportsVision: m.supportsVision,
-          costPer1kInput: m.costPer1kInput || 0,
-          costPer1kOutput: m.costPer1kOutput || 0,
-          ready: m.protocol === 'ollama' || Boolean(vault.resolveProviderSecret(m.providerKey)),
-        }));
+        const models = buildModelsPayload(vault);
         const projectMemory = loadProjectMemory(workspaceRoot);
         return sendJson(res, 200, {
           ok: true,
           native_desktop: true,
           backend_kind: 'unified-server',
+          buildInfo: getBuildInfo(workspaceRoot),
           workspace_root: workspaceRoot,
           workspace_name: path.basename(workspaceRoot),
           cwd: currentShellCwd,
@@ -276,6 +373,7 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
             stack: projectMemory.stack,
           },
           models,
+          providerStatuses: vaultSummary.provider_statuses || [],
           vault: vaultSummary,
         });
       }
@@ -772,7 +870,11 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
 
       /* ---- VAULT (RUST cf-vault-v1 COMPATIBLE) ---- */
       if (method === 'GET' && urlPath === '/api/vault-status') {
-        return sendJson(res, 200, vault.readSummary());
+        const summary = vault.readSummary();
+        return sendJson(res, 200, {
+          ...summary,
+          models: buildModelsPayload(vault),
+        });
       }
 
       if (method === 'POST' && urlPath === '/api/vault-encrypt') {
@@ -783,7 +885,11 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
           pin: body.pin,
           passphrase: body.passphrase,
         });
-        return sendJson(res, out.status, out);
+        return sendJson(res, out.status, {
+          ...out,
+          vault: vault.readSummary(),
+          models: buildModelsPayload(vault),
+        });
       }
 
       if (method === 'POST' && urlPath === '/api/vault-verify-pin') {
@@ -792,12 +898,48 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
           pin: body.pin,
           passphrase: body.passphrase,
         });
-        return sendJson(res, out.status, out);
+        return sendJson(res, out.status, {
+          ...out,
+          vault: vault.readSummary(),
+          models: buildModelsPayload(vault),
+        });
+      }
+
+      if (method === 'POST' && urlPath === '/api/vault-delete') {
+        const body = await readJsonBody(req, 32768);
+        const out = vault.deleteSecret({
+          provider: body.provider,
+          pin: body.pin,
+          passphrase: body.passphrase,
+        });
+        return sendJson(res, out.status, {
+          ...out,
+          vault: vault.readSummary(),
+          models: buildModelsPayload(vault),
+        });
+      }
+
+      if (method === 'POST' && urlPath === '/api/vault-test-key') {
+        const body = await readJsonBody(req, 32768);
+        const out = await agent.testProviderKey({
+          provider: body.provider,
+          modelId: body.modelId || body.model,
+        });
+        return sendJson(res, out.status || 200, {
+          ...out,
+          vault: vault.readSummary(),
+          models: buildModelsPayload(vault),
+        });
       }
 
       if (method === 'POST' && urlPath === '/api/vault-lock') {
         vault.lockSecrets();
-        return sendJson(res, 200, { ok: true, message: 'Locked session vault secrets.' });
+        return sendJson(res, 200, {
+          ok: true,
+          message: 'Locked session vault secrets in RAM. Saved keys remain encrypted on disk until unlocked with your 4-digit PIN.',
+          vault: vault.readSummary(),
+          models: buildModelsPayload(vault),
+        });
       }
 
       /* ---- PROJECT MEMORY, CODE INTELLIGENCE & VERIFICATION GATE ---- */
@@ -912,9 +1054,10 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
       res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
       fs.createReadStream(safePath).pipe(res);
     } catch (err) {
+      const safeErrMsg = redactSecrets(err?.message || 'Server error.');
       if (res.headersSent) {
         if (!res.writableEnded) {
-          const msg = err?.message || 'Stream interrupted.';
+          const msg = redactSecrets(err?.message || 'Stream interrupted.');
           try {
             res.write(`event: done\ndata: ${JSON.stringify({ ok: false, status: 'FAILED', prose: msg, error: msg })}\n\n`);
           } catch { /* ignore */ }
@@ -923,7 +1066,7 @@ export function createPreviewServer({ workspaceRoot = DEFAULT_WORKSPACE, staticD
         return;
       }
       const code = err.statusCode || (err.code === 'CONFLICT' ? 409 : 400);
-      return sendJson(res, code, { ok: false, error: err.message || 'Server error.' });
+      return sendJson(res, code, { ok: false, error: safeErrMsg });
     }
   });
 

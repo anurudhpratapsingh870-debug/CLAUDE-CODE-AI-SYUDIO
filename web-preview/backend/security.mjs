@@ -214,8 +214,12 @@ export function evaluateShellPolicy(rawCommand) {
 
 export function redactSecrets(text) {
   let out = String(text || '');
-  out = out.replace(/\b(sk-[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED_SECRET]');
-  out = out.replace(/(Bearer\s+)[A-Za-z0-9._-]{16,}/gi, '$1[REDACTED_SECRET]');
+  out = out.replace(/\b(sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{12,}|nvapi-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED_SECRET]');
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED_SECRET]');
+  out = out.replace(/(Authorization\s*:\s*(?:Bearer\s+)?)[^\r\n"',}\s]+/gi, '$1[REDACTED_SECRET]');
+  out = out.replace(/(x-api-key\s*:\s*)[^\r\n"',}\s]+/gi, '$1[REDACTED_SECRET]');
+  out = out.replace(/([?&](?:key|api_key|apikey|token|access_token)=)[^&\s"'<>]+/gi, '$1[REDACTED_SECRET]');
+  out = out.replace(/("(?:api_key|apiKey|authorization|x-api-key|access_token|secret|token)"\s*:\s*")[^"]+(")/gi, '$1[REDACTED_SECRET]$2');
   out = out.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '');
   return out;
 }

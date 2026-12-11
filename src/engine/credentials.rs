@@ -92,11 +92,52 @@ impl ProviderId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyValidationState {
+    NoKey,
+    SavedUnvalidated,
+    Validated,
+    ValidationFailed,
+}
+
+impl KeyValidationState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyValidationState::NoKey => "no_key",
+            KeyValidationState::SavedUnvalidated => "saved_unvalidated",
+            KeyValidationState::Validated => "validated",
+            KeyValidationState::ValidationFailed => "validation_failed",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyValidationState::NoKey => "No key saved",
+            KeyValidationState::SavedUnvalidated => "Key saved (not yet validated)",
+            KeyValidationState::Validated => "Key validated",
+            KeyValidationState::ValidationFailed => "Validation failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderValidationRecord {
+    pub validated: bool,
+    pub http_status: Option<u16>,
+    pub last_error: Option<String>,
+    pub model_tested: Option<String>,
+    pub last_tested_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultStatus {
     pub provider: ProviderId,
     pub label: String,
     pub configured: bool,
+    pub key_state: String,
+    pub validated: bool,
+    pub last_error: Option<String>,
+    pub last_tested_at: Option<String>,
     pub storage_backend: String,
 }
 
@@ -124,9 +165,199 @@ pub struct EncryptedVaultSummary {
 }
 
 static SESSION_SECRETS: OnceLock<RwLock<HashMap<ProviderId, Zeroizing<String>>>> = OnceLock::new();
+static PROVIDER_VALIDATIONS: OnceLock<RwLock<HashMap<ProviderId, ProviderValidationRecord>>> =
+    OnceLock::new();
 
 fn session_cache() -> &'static RwLock<HashMap<ProviderId, Zeroizing<String>>> {
     SESSION_SECRETS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn validation_cache() -> &'static RwLock<HashMap<ProviderId, ProviderValidationRecord>> {
+    PROVIDER_VALIDATIONS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Scrubs API keys, bearer tokens, authorization headers, and query-string secrets
+/// from user-facing messages, traces, and diagnostic logs.
+pub fn redact_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    fn is_token_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+    }
+
+    let token_prefixes: &[(&str, &str)] = &[
+        ("nvapi-", "[REDACTED_NVIDIA_KEY]"),
+        ("sk-proj-", "[REDACTED_API_KEY]"),
+        ("sk-ant-", "[REDACTED_API_KEY]"),
+        ("sk-live-", "[REDACTED_API_KEY]"),
+        ("sk-test-", "[REDACTED_API_KEY]"),
+        ("sk-", "[REDACTED_API_KEY]"),
+        ("AIza", "[REDACTED_GOOGLE_KEY]"),
+        ("ghp_", "[REDACTED_GH_TOKEN]"),
+        ("gho_", "[REDACTED_GH_TOKEN]"),
+        ("ghu_", "[REDACTED_GH_TOKEN]"),
+        ("ghs_", "[REDACTED_GH_TOKEN]"),
+        ("ghr_", "[REDACTED_GH_TOKEN]"),
+        ("github_pat_", "[REDACTED_GH_TOKEN]"),
+        ("AKIA", "[REDACTED_AWS_KEY]"),
+    ];
+
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+
+    while i < len {
+        // 1. Bearer / Authorization / x-api-key / x-goog-api-key headers
+        let header_prefixes = [
+            "authorization:",
+            "x-api-key:",
+            "x-goog-api-key:",
+            "bearer ",
+        ];
+        let mut matched_header = None;
+        for hp in header_prefixes {
+            if lower_bytes[i..].starts_with(hp.as_bytes()) {
+                matched_header = Some(hp);
+                break;
+            }
+        }
+        if let Some(hp) = matched_header {
+            let orig_prefix = &input[i..i + hp.len()];
+            out.push_str(orig_prefix);
+            i += hp.len();
+            while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            if hp == "authorization:" && lower_bytes[i..].starts_with(b"bearer ") {
+                out.push_str(&input[i..i + 7]);
+                i += 7;
+            }
+            out.push_str("[REDACTED]");
+            while i < len
+                && !matches!(
+                    bytes[i],
+                    b'\n' | b'\r' | b'"' | b'\'' | b',' | b'}' | b']' | b' ' | b'\t'
+                )
+            {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 2. Query parameters (?key=, &key=, ?api_key=, &api_key=, &token=)
+        let query_prefixes = ["?key=", "&key=", "?api_key=", "&api_key=", "?token=", "&token="];
+        let mut matched_qp = None;
+        for qp in query_prefixes {
+            if lower_bytes[i..].starts_with(qp.as_bytes()) {
+                matched_qp = Some(qp);
+                break;
+            }
+        }
+        if let Some(qp) = matched_qp {
+            out.push_str(&input[i..i + qp.len()]);
+            i += qp.len();
+            out.push_str("[REDACTED]");
+            while i < len
+                && !matches!(
+                    bytes[i],
+                    b'&' | b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b')' | b']'
+                )
+            {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 3. Known provider key prefixes (nvapi-, sk-, AIza, ghp_, AKIA, etc.)
+        let mut matched_tok: Option<(&str, &str)> = None;
+        for &(pref, repl) in token_prefixes {
+            if bytes[i..].starts_with(pref.as_bytes()) {
+                // Ensure the token has sufficient length after prefix to avoid false positives on normal words
+                let mut end = i + pref.len();
+                while end < len && is_token_char(bytes[end]) {
+                    end += 1;
+                }
+                if end - (i + pref.len()) >= 6 {
+                    matched_tok = Some((pref, repl));
+                    out.push_str(repl);
+                    i = end;
+                    break;
+                }
+            }
+        }
+        if matched_tok.is_some() {
+            continue;
+        }
+
+        // Advance one UTF-8 char
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+pub fn record_provider_validation(
+    provider: ProviderId,
+    validated: bool,
+    http_status: Option<u16>,
+    reason: Option<String>,
+    model_tested: Option<String>,
+) {
+    let rec = ProviderValidationRecord {
+        validated,
+        http_status,
+        last_error: if validated {
+            None
+        } else {
+            reason.map(|r| redact_secrets(&r))
+        },
+        model_tested,
+        last_tested_at: Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
+    };
+    if let Ok(mut guard) = validation_cache().write() {
+        guard.insert(provider, rec);
+    }
+}
+
+pub fn get_provider_validation(provider: ProviderId) -> Option<ProviderValidationRecord> {
+    validation_cache()
+        .read()
+        .ok()
+        .and_then(|g| g.get(&provider).cloned())
+}
+
+pub fn clear_provider_validation(provider: ProviderId) {
+    if let Ok(mut guard) = validation_cache().write() {
+        guard.remove(&provider);
+    }
+}
+
+pub fn provider_key_state(provider: ProviderId) -> (KeyValidationState, Option<ProviderValidationRecord>) {
+    if provider == ProviderId::OllamaUrl {
+        return (KeyValidationState::Validated, None);
+    }
+    let has_key = resolve_secret_for_http(provider).is_some();
+    if !has_key {
+        return (KeyValidationState::NoKey, None);
+    }
+    if let Some(rec) = get_provider_validation(provider) {
+        if rec.validated {
+            return (KeyValidationState::Validated, Some(rec));
+        }
+        return (KeyValidationState::ValidationFailed, Some(rec));
+    }
+    (KeyValidationState::SavedUnvalidated, None)
 }
 
 /// Stores a provider API key inside Windows Credential Manager (DPAPI) via `keyring`
@@ -140,6 +371,8 @@ pub fn store_secret(provider: ProviderId, secret_value: &str) -> Result<()> {
     if let Ok(mut guard) = session_cache().write() {
         guard.insert(provider, Zeroizing::new(trimmed.to_string()));
     }
+    // Saving a new secret resets prior validation state until live-tested or accepted
+    clear_provider_validation(provider);
     if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, provider.key_name()) {
         if let Err(err) = entry.set_password(trimmed) {
             if cfg!(target_os = "windows") {
@@ -155,6 +388,7 @@ pub fn clear_secret(provider: ProviderId) -> Result<()> {
     if let Ok(mut guard) = session_cache().write() {
         guard.remove(&provider);
     }
+    clear_provider_validation(provider);
     if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, provider.key_name()) {
         let _ = entry.delete_credential();
     }
@@ -211,7 +445,7 @@ pub fn resolve_secret_for_http(provider: ProviderId) -> Option<String> {
         .filter(|v| !is_placeholder_env_secret(v))
 }
 
-/// Returns only boolean presence flags for UI display — never raw secret strings.
+/// Returns only non-secret key state flags for UI display — never raw secret strings.
 pub fn inspect_vault_status() -> Vec<VaultStatus> {
     let backend = if cfg!(target_os = "windows") {
         "Windows Credential Manager (DPAPI)".to_string()
@@ -223,11 +457,20 @@ pub fn inspect_vault_status() -> Vec<VaultStatus> {
 
     ProviderId::all()
         .iter()
-        .map(|&provider| VaultStatus {
-            provider,
-            label: provider.display_name().to_string(),
-            configured: resolve_secret_for_http(provider).is_some(),
-            storage_backend: backend.clone(),
+        .map(|&provider| {
+            let (state, rec) = provider_key_state(provider);
+            let configured = !matches!(state, KeyValidationState::NoKey);
+            let validated = matches!(state, KeyValidationState::Validated);
+            VaultStatus {
+                provider,
+                label: provider.display_name().to_string(),
+                configured,
+                key_state: state.as_str().to_string(),
+                validated,
+                last_error: rec.as_ref().and_then(|r| r.last_error.clone()),
+                last_tested_at: rec.as_ref().map(|r| r.last_tested_at.clone()),
+                storage_backend: backend.clone(),
+            }
         })
         .collect()
 }
@@ -459,6 +702,120 @@ pub fn unlock_encrypted_git_vault_with_pin(
     Ok(unlocked)
 }
 
+/// Removes a provider key from local RAM/OS keyring and, when `.castforge-vault.enc.json`
+/// exists, verifies the 4-digit PIN before re-encrypting the remaining secrets (or removing the file if empty).
+pub fn delete_secret_from_encrypted_git_vault(
+    workspace_root: &Path,
+    pin: Option<&str>,
+    optional_passphrase: &str,
+    provider: ProviderId,
+) -> Result<bool> {
+    let target = git_sync_vault_path(workspace_root);
+    let mut removed_from_vault = false;
+
+    if target.is_file() {
+        let raw = fs::read_to_string(&target)
+            .context("Failed reading encrypted vault (.castforge-vault.enc.json).")?;
+        let vault: EncryptedGitVault = serde_json::from_str(&raw)
+            .context("Encrypted vault file is malformed.")?;
+
+        if vault.providers_present.iter().any(|k| k == provider.key_name()) {
+            let pin_val = pin
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+                .context("Enter your 4-digit vault PIN to delete a saved key from the encrypted vault.")?;
+            validate_pin_format(pin_val)?;
+
+            let salt = B64
+                .decode(vault.salt_b64.trim())
+                .context("Invalid vault salt encoding")?;
+            let nonce_vec = B64
+                .decode(vault.nonce_b64.trim())
+                .context("Invalid vault nonce encoding")?;
+            if nonce_vec.len() != NONCE_LEN {
+                bail!("Invalid AES-GCM nonce length in vault.");
+            }
+            let mut ciphertext = Zeroizing::new(
+                B64.decode(vault.ciphertext_b64.trim())
+                    .context("Invalid vault ciphertext encoding")?,
+            );
+
+            let derived_key =
+                derive_vault_key(pin_val, optional_passphrase, &salt, vault.iterations)?;
+            let unbound = UnboundKey::new(&AES_256_GCM, derived_key.as_ref())
+                .map_err(|_| anyhow::anyhow!("Failed initializing AES-256-GCM key"))?;
+            let opening_key = LessSafeKey::new(unbound);
+            let nonce_arr: [u8; NONCE_LEN] = nonce_vec
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("Invalid nonce bytes"))?;
+            let nonce = Nonce::assume_unique_for_key(nonce_arr);
+
+            let plaintext = opening_key
+                .open_in_place(nonce, Aad::from(VAULT_AAD), ciphertext.as_mut_slice())
+                .map_err(|_| {
+                    anyhow::anyhow!("Incorrect 4-digit PIN (or sync passphrase) — deletion cancelled.")
+                })?;
+
+            let mut map: HashMap<String, String> =
+                serde_json::from_slice(plaintext).context("Corrupted decrypted vault payload")?;
+            removed_from_vault = map.remove(provider.key_name()).is_some();
+
+            if map.is_empty() {
+                let _ = fs::remove_file(&target);
+            } else {
+                let mut providers_present: Vec<String> = map.keys().cloned().collect();
+                providers_present.sort();
+                let plaintext_json = Zeroizing::new(serde_json::to_vec(&map)?);
+                let mut in_out = Zeroizing::new(plaintext_json.to_vec());
+
+                let rng = SystemRandom::new();
+                let mut new_salt = [0u8; 32];
+                rng.fill(&mut new_salt)
+                    .map_err(|_| anyhow::anyhow!("CSPRNG salt generation failed"))?;
+                let mut new_nonce = [0u8; NONCE_LEN];
+                rng.fill(&mut new_nonce)
+                    .map_err(|_| anyhow::anyhow!("CSPRNG nonce generation failed"))?;
+
+                let new_key =
+                    derive_vault_key(pin_val, optional_passphrase, &new_salt, vault.iterations)?;
+                let new_unbound = UnboundKey::new(&AES_256_GCM, new_key.as_ref())
+                    .map_err(|_| anyhow::anyhow!("Failed initializing AES-256-GCM key"))?;
+                let sealing_key = LessSafeKey::new(new_unbound);
+                sealing_key
+                    .seal_in_place_append_tag(
+                        Nonce::assume_unique_for_key(new_nonce),
+                        Aad::from(VAULT_AAD),
+                        &mut *in_out,
+                    )
+                    .map_err(|_| anyhow::anyhow!("AES-256-GCM encryption failed"))?;
+
+                let updated = EncryptedGitVault {
+                    version: 1,
+                    kdf: format!("PBKDF2-HMAC-SHA256-{}", vault.iterations),
+                    cipher: "AES-256-GCM".to_string(),
+                    iterations: vault.iterations,
+                    has_passphrase: !optional_passphrase.trim().is_empty(),
+                    salt_b64: B64.encode(new_salt),
+                    nonce_b64: B64.encode(new_nonce),
+                    ciphertext_b64: B64.encode(in_out.as_slice()),
+                    providers_present,
+                    updated_at: Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
+                };
+                let tmp = target.with_extension("json.tmp");
+                fs::write(&tmp, serde_json::to_string_pretty(&updated)?)?;
+                if fs::rename(&tmp, &target).is_err() {
+                    let _ = fs::remove_file(&target);
+                    fs::rename(&tmp, &target)?;
+                }
+            }
+        }
+    }
+
+    let had_local = resolve_secret_for_http(provider).is_some();
+    clear_secret(provider)?;
+    Ok(removed_from_vault || had_local)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,5 +879,16 @@ mod tests {
         assert!(is_placeholder_env_secret("placeholder"));
         assert!(!is_placeholder_env_secret("AIzaSyRealTokenValueExample987654"));
         assert!(!is_placeholder_env_secret("nvapi-real-token-12345"));
+    }
+
+    #[test]
+    fn redacts_secrets_and_headers_cleanly() {
+        let raw = "Authorization: Bearer nvapi-SecretToken1234567890 failed with x-api-key: sk-proj-AbCdEf1234567890 and https://api.example.com?key=AIzaSySuperSecretKey12345&foo=bar";
+        let scrubbed = redact_secrets(raw);
+        assert!(!scrubbed.contains("SecretToken1234567890"));
+        assert!(!scrubbed.contains("AbCdEf1234567890"));
+        assert!(!scrubbed.contains("AIzaSySuperSecretKey12345"));
+        assert!(scrubbed.contains("[REDACTED]"));
+        assert!(scrubbed.contains("&foo=bar"));
     }
 }

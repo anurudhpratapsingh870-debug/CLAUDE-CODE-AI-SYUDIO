@@ -1,5 +1,7 @@
 use crate::engine::audit::{estimate_cost_usd, TokenUsage};
-use crate::engine::credentials::{resolve_secret_for_http, ProviderId};
+use crate::engine::credentials::{
+    record_provider_validation, redact_secrets, resolve_secret_for_http, ProviderId,
+};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -141,29 +143,29 @@ pub fn default_model_routes() -> Vec<ModelRoute> {
             custom_endpoint: None,
         },
         ModelRoute {
+            id: "nvidia-nemotron-3-super-120b".to_string(),
+            display_name: "NVIDIA NIM (Nemotron 3 Super 120B)".to_string(),
+            provider: ProviderId::Nvidia,
+            model_slug: "nvidia/nemotron-3-super-120b-a12b".to_string(),
+            role_specialty: "NVIDIA NIM Flagship Coding & Reasoning".to_string(),
+            supports_prompt_cache: false,
+            custom_endpoint: None,
+        },
+        ModelRoute {
+            id: "nvidia-nemotron-super-49b".to_string(),
+            display_name: "NVIDIA NIM (Llama 3.3 Nemotron Super 49B)".to_string(),
+            provider: ProviderId::Nvidia,
+            model_slug: "nvidia/llama-3.3-nemotron-super-49b-v1.5".to_string(),
+            role_specialty: "NVIDIA NIM High-Precision Code Reasoning".to_string(),
+            supports_prompt_cache: false,
+            custom_endpoint: None,
+        },
+        ModelRoute {
             id: "nvidia-llama-3.3-70b".to_string(),
             display_name: "NVIDIA NIM (Llama 3.3 70B Instruct)".to_string(),
             provider: ProviderId::Nvidia,
             model_slug: "meta/llama-3.3-70b-instruct".to_string(),
             role_specialty: "NVIDIA NIM Fast Tool-Calling Agent".to_string(),
-            supports_prompt_cache: false,
-            custom_endpoint: None,
-        },
-        ModelRoute {
-            id: "nvidia-qwen3-coder-480b".to_string(),
-            display_name: "NVIDIA NIM (Qwen3 Coder 480B)".to_string(),
-            provider: ProviderId::Nvidia,
-            model_slug: "qwen/qwen3-coder-480b-a35b-instruct".to_string(),
-            role_specialty: "NVIDIA NIM Flagship Coding & Patch Synthesis".to_string(),
-            supports_prompt_cache: false,
-            custom_endpoint: None,
-        },
-        ModelRoute {
-            id: "nvidia-deepseek-v3.2".to_string(),
-            display_name: "NVIDIA NIM (DeepSeek V3.2)".to_string(),
-            provider: ProviderId::Nvidia,
-            model_slug: "deepseek-ai/deepseek-v3.2".to_string(),
-            role_specialty: "NVIDIA NIM High-Precision Code Reasoning".to_string(),
             supports_prompt_cache: false,
             custom_endpoint: None,
         },
@@ -177,12 +179,12 @@ pub fn default_model_routes() -> Vec<ModelRoute> {
             custom_endpoint: None,
         },
         ModelRoute {
-            id: "nvidia-llama-3-3-70b".to_string(),
-            display_name: "NVIDIA NIM (Llama 3.3 70B Instruct)".to_string(),
-            provider: ProviderId::Nvidia,
-            model_slug: "meta/llama-3.3-70b-instruct".to_string(),
-            role_specialty: "NVIDIA NIM Fast Reasoning & Code Generation".to_string(),
-            supports_prompt_cache: false,
+            id: "gemini-3.5-flash-lite".to_string(),
+            display_name: "Gemini 3.5 Flash Lite".to_string(),
+            provider: ProviderId::Gemini,
+            model_slug: "gemini-3.5-flash-lite".to_string(),
+            role_specialty: "High-Intelligence Agentic Reasoning & Code Generation".to_string(),
+            supports_prompt_cache: true,
             custom_endpoint: None,
         },
         ModelRoute {
@@ -191,15 +193,6 @@ pub fn default_model_routes() -> Vec<ModelRoute> {
             provider: ProviderId::Gemini,
             model_slug: "gemini-3.8-flash".to_string(),
             role_specialty: "High-Intelligence Agentic Reasoning & Software Engineering".to_string(),
-            supports_prompt_cache: true,
-            custom_endpoint: None,
-        },
-        ModelRoute {
-            id: "gemini-2.5-flash-latest".to_string(),
-            display_name: "Gemini 2.5 Flash Latest".to_string(),
-            provider: ProviderId::Gemini,
-            model_slug: "gemini-2.5-flash-latest".to_string(),
-            role_specialty: "Cutting-edge Fast Multimodal Agent & Code Generation".to_string(),
             supports_prompt_cache: true,
             custom_endpoint: None,
         },
@@ -541,52 +534,85 @@ pub async fn discover_live_cloud_models() -> Vec<ModelRoute> {
     found
 }
 
-/// Picks the preferred route if its API key is present; otherwise falls back to any configured cloud key.
+/// Returns the exact requested route (applying only same-provider retired-slug migration).
+/// NEVER silently falls back across cloud providers when the selected provider lacks a key.
 pub fn resolve_route_with_fallback(preferred: &ModelRoute) -> ModelRoute {
-    if preferred.provider == ProviderId::OllamaUrl
-        || resolve_secret_for_http(preferred.provider).is_some()
+    // Guard against legacy persisted EOL NVIDIA slugs from older workbench_state.json
+    // while strictly staying on ProviderId::Nvidia.
+    if preferred.provider == ProviderId::Nvidia
+        && matches!(
+            preferred.model_slug.as_str(),
+            "qwen/qwen2.5-coder-32b-instruct" | "qwen/qwen3-coder-480b-a35b-instruct"
+        )
     {
-        // Guard against legacy persisted EOL NVIDIA Qwen 2.5 32B ID from older workbench_state.json
-        if preferred.provider == ProviderId::Nvidia
-            && preferred.model_slug == "qwen/qwen2.5-coder-32b-instruct"
-        {
-            return default_model_routes()
-                .into_iter()
-                .find(|r| r.id == "nvidia-llama-3.3-70b")
-                .unwrap_or_else(|| preferred.clone());
-        }
-        return preferred.clone();
-    }
-    for candidate in default_model_routes() {
-        if candidate.provider != ProviderId::OllamaUrl
-            && resolve_secret_for_http(candidate.provider).is_some()
-        {
-            return candidate;
-        }
+        return default_model_routes()
+            .into_iter()
+            .find(|r| r.id == "nvidia-llama-3.3-70b")
+            .unwrap_or_else(|| preferred.clone());
     }
     preferred.clone()
 }
 
-/// Sends a lightweight live verification ping to validate that the selected provider key & model work.
+/// Sends a lightweight live verification ping to validate ONLY the selected provider key & model.
 pub async fn ping_model_route(route: &ModelRoute) -> Result<String> {
+    if route.provider != ProviderId::OllamaUrl && resolve_secret_for_http(route.provider).is_none() {
+        let msg = format!(
+            "{} has no saved or unlocked API key. Save a provider API key (not an account password) in Customize -> Keys & Vault before testing.",
+            route.provider.display_name()
+        );
+        bail!("{}", msg);
+    }
     let conv = vec![ConversationTurn::UserText(
         "Reply with the single word READY.".to_string(),
     )];
-    let resp = call_provider_with_tools(
+    match call_provider_with_tools(
         route,
         "You are a connectivity verification probe. Reply briefly.",
         &conv,
         &[],
     )
-    .await?;
-    Ok(format!(
-        "{} ({}) responded: {} [{} in / {} out tok]",
-        route.provider.display_name(),
-        resp.model_used,
-        resp.text.trim(),
-        resp.usage.input_tokens,
-        resp.usage.output_tokens
-    ))
+    .await
+    {
+        Ok(resp) => {
+            record_provider_validation(
+                route.provider,
+                true,
+                Some(200),
+                None,
+                Some(resp.model_used.clone()),
+            );
+            Ok(format!(
+                "{} ({}) validated: {} [{} in / {} out tok]",
+                route.provider.display_name(),
+                resp.model_used,
+                resp.text.trim(),
+                resp.usage.input_tokens,
+                resp.usage.output_tokens
+            ))
+        }
+        Err(err) => {
+            let clean = redact_secrets(&err.to_string());
+            let status_code = if clean.contains("(401)") {
+                Some(401)
+            } else if clean.contains("(403)") {
+                Some(403)
+            } else if clean.contains("(404)") {
+                Some(404)
+            } else if clean.contains("(429)") {
+                Some(429)
+            } else {
+                None
+            };
+            record_provider_validation(
+                route.provider,
+                false,
+                status_code,
+                Some(clean.clone()),
+                Some(route.model_slug.clone()),
+            );
+            bail!("{}", clean);
+        }
+    }
 }
 
 pub async fn call_provider_with_tools(
@@ -1111,7 +1137,8 @@ pub fn classify_provider_error(status: u16, provider: &str, model: &str, body: &
         500 | 502 | 503 | 504 => "Upstream gateway transient error — please retry.",
         _ => "Request rejected by provider.",
     };
-    let snippet: String = body.trim().chars().take(280).collect();
+    let scrubbed = redact_secrets(body.trim());
+    let snippet: String = scrubbed.chars().take(280).collect();
     format!(
         "{} API error ({}) on '{}': {} [{}]",
         provider, status, model, hint, snippet

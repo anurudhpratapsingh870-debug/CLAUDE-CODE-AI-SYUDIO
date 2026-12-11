@@ -58,9 +58,11 @@ import {
   bridgeShellExec,
   bridgeShellKill,
   bridgeShellStream,
+  bridgeVaultDelete,
   bridgeVaultEncrypt,
   bridgeVaultLock,
   bridgeVaultStatus,
+  bridgeVaultTestKey,
   bridgeVaultVerifyPin,
   bridgeVerifyWorkspace,
   isTauriDesktop,
@@ -84,16 +86,40 @@ const SLASH_COMMANDS = [
 ];
 
 const MODELS = [
-  { id: 'gemini-2.5-flash-latest', label: 'Gemini 2.5 Flash Latest', provider: 'Google AI', ready: true, ctx: '1M' },
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', provider: 'Google AI', ready: true, ctx: '1M' },
-  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', provider: 'Google AI', ready: true, ctx: '1M' },
-  { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4', provider: 'Anthropic', ready: false, ctx: '200k' },
-  { id: 'gpt-4.1', label: 'GPT-4.1', provider: 'OpenAI', ready: false, ctx: '256k' },
-  { id: 'meta/llama-3.3-70b-instruct', label: 'Llama 3.3 70B (NIM)', provider: 'NVIDIA NIM', ready: false, ctx: '128k' },
-  { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner', provider: 'DeepSeek', ready: false, ctx: '128k' },
-  { id: 'castforge-local', label: 'Castforge Local Engine', provider: 'Offline Rust', ready: true, ctx: '32k' },
-  { id: 'qwen2.5-coder:14b', label: 'Qwen 2.5 Coder (Local)', provider: 'Local Ollama', ready: true, ctx: '64k' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', provider: 'Google Gemini', providerKey: 'gemini_api_key', keyState: 'no_key', statusLabel: 'No key saved', ready: false, ctx: '1M' },
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', provider: 'Google Gemini', providerKey: 'gemini_api_key', keyState: 'no_key', statusLabel: 'No key saved', ready: false, ctx: '1M' },
+  { id: 'nvidia/nemotron-3-super-120b-a12b', label: 'NVIDIA NIM (Nemotron 3 Super 120B)', provider: 'NVIDIA NIM', providerKey: 'nvidia_api_key', keyState: 'no_key', statusLabel: 'No key saved', ready: false, ctx: '128k' },
+  { id: 'nvidia/llama-3.3-nemotron-super-49b-v1.5', label: 'NVIDIA NIM (Nemotron Super 49B v1.5)', provider: 'NVIDIA NIM', providerKey: 'nvidia_api_key', keyState: 'no_key', statusLabel: 'No key saved', ready: false, ctx: '128k' },
+  { id: 'meta/llama-3.3-70b-instruct', label: 'NVIDIA NIM (Llama 3.3 70B Instruct)', provider: 'NVIDIA NIM', providerKey: 'nvidia_api_key', keyState: 'no_key', statusLabel: 'No key saved', ready: false, ctx: '128k' },
+  { id: 'deepseek-ai/deepseek-r1', label: 'NVIDIA NIM (DeepSeek R1)', provider: 'NVIDIA NIM', providerKey: 'nvidia_api_key', keyState: 'no_key', statusLabel: 'No key saved', ready: false, ctx: '128k' },
+  { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4', provider: 'Anthropic Claude', providerKey: 'anthropic_api_key', keyState: 'no_key', statusLabel: 'No key saved', ready: false, ctx: '200k' },
+  { id: 'gpt-4.1', label: 'OpenAI GPT-4.1', provider: 'OpenAI GPT', providerKey: 'openai_api_key', keyState: 'no_key', statusLabel: 'No key saved', ready: false, ctx: '256k' },
+  { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner', provider: 'DeepSeek', providerKey: 'deepseek_api_key', keyState: 'no_key', statusLabel: 'No key saved', ready: false, ctx: '128k' },
+  { id: 'qwen-2.5-coder-32b-instruct', label: 'Alibaba Qwen 2.5 Coder 32B', provider: 'Alibaba Qwen', providerKey: 'qwen_api_key', keyState: 'no_key', statusLabel: 'No key saved', ready: false, ctx: '128k' },
+  { id: 'castforge-local', label: 'Castforge Local Engine', provider: 'Built-in Local', providerKey: 'local_builtin', keyState: 'local', statusLabel: 'Built-in Local (no key required)', ready: true, ctx: '32k' },
+  { id: 'qwen2.5-coder:14b', label: 'Qwen 2.5 Coder (Local Ollama)', provider: 'Local Ollama', providerKey: 'ollama_url', keyState: 'local', statusLabel: 'Local Ollama (optional endpoint)', ready: true, ctx: '64k' },
 ];
+
+function keyStatePresentation(item) {
+  const st = item?.keyState || (item?.ready ? 'local' : 'no_key');
+  if (st === 'local') {
+    return { label: item?.id === 'castforge-local' ? 'Built-in Local' : 'Local', tone: 'var(--teal)', kind: 'local' };
+  }
+  if (st === 'validated') {
+    return { label: 'Validated', tone: 'var(--green)', kind: 'validated' };
+  }
+  if (st === 'validation_failed') {
+    return { label: 'Validation failed', tone: 'var(--red)', kind: 'validation_failed' };
+  }
+  if (st === 'saved_unvalidated') {
+    return {
+      label: item?.locked ? 'Locked in vault' : 'Saved (unvalidated)',
+      tone: 'var(--amber)',
+      kind: 'saved_unvalidated',
+    };
+  }
+  return { label: 'No key saved', tone: 'var(--ink-muted)', kind: 'no_key' };
+}
 
 const MODES = ['Local', 'Ask edits', 'Plan', 'Auto Swarm'];
 const EFFORTS = ['Low', 'Medium', 'High', 'Extra High'];
@@ -290,6 +316,10 @@ const state = {
   files: [],
   threads: structuredClone(THREAD_SEEDS),
   selectedModelIdx: 0,
+  buildInfo: null,
+  providerStatuses: [],
+  vaultSelectedProvider: 'nvidia_api_key',
+  vaultTestingProvider: null,
   modeIdx: 0,
   effortIdx: 1,
   branchIdx: 0,
@@ -631,7 +661,48 @@ function renderThread() {
       col.appendChild(stack);
     }
 
-    if (msg.prose) {
+    if (msg.errorSummary || msg.errorKind) {
+      const errCard = document.createElement('div');
+      errCard.className = 'provider-error-card';
+      const provLabel = msg.provider || msg.resolvedProvider || msg.requestedProvider || 'Provider';
+      const modelLabel = msg.resolvedModel || msg.model || '';
+      errCard.innerHTML = `
+        <div class="provider-error-head">
+          <span class="provider-error-title">${escapeHtml(provLabel)}</span>
+          ${modelLabel ? `<span class="provider-error-model">${escapeHtml(modelLabel)}</span>` : ''}
+        </div>
+        <div class="provider-error-summary">${escapeHtml(msg.errorSummary || msg.prose || 'Request failed.')}</div>
+        <div class="provider-error-actions">
+          <button class="secondary-btn sm-btn" data-err-act="vault" type="button">Open Keys &amp; Vault</button>
+          <button class="secondary-btn sm-btn" data-err-act="local" type="button">Use Castforge Local Engine</button>
+        </div>
+        ${
+          msg.errorDetails
+            ? `<details class="error-details-disclosure">
+                <summary>Technical diagnostics (redacted)</summary>
+                <pre class="error-details-pre">${escapeHtml(msg.errorDetails)}</pre>
+              </details>`
+            : ''
+        }
+      `;
+      errCard.querySelector('[data-err-act="vault"]')?.addEventListener('click', () => {
+        const matchModel = MODELS.find((m) => m.id === modelLabel || m.provider === provLabel);
+        if (matchModel?.providerKey && matchModel.providerKey !== 'local_builtin' && matchModel.providerKey !== 'ollama_url') {
+          state.vaultSelectedProvider = matchModel.providerKey;
+        }
+        openCustomizeTab('vault');
+      });
+      errCard.querySelector('[data-err-act="local"]')?.addEventListener('click', () => {
+        const localIdx = MODELS.findIndex((m) => m.id === 'castforge-local');
+        if (localIdx >= 0) {
+          state.selectedModelIdx = localIdx;
+          state.hasUserModelChoice = true;
+          renderComposer();
+          showToast('Switched model picker to Castforge Local Engine.');
+        }
+      });
+      col.appendChild(errCard);
+    } else if (msg.prose) {
       const proseDiv = document.createElement('div');
       proseDiv.className = 'assistant-prose';
       proseDiv.innerHTML = renderMarkdownProse(msg.prose);
@@ -828,41 +899,59 @@ function renderComposer() {
 
   const menu = $('modelPickerMenu');
   menu.innerHTML = '';
-  const readyHeader = document.createElement('div');
-  readyHeader.className = 'popover-group-label';
-  readyHeader.textContent = 'Ready (Configured / Local)';
-  menu.appendChild(readyHeader);
+
+  const renderGroup = (title, indices) => {
+    if (!indices.length) return;
+    const hdr = document.createElement('div');
+    hdr.className = 'popover-group-label';
+    hdr.textContent = title;
+    menu.appendChild(hdr);
+    for (const idx of indices) {
+      const m = MODELS[idx];
+      const ks = keyStatePresentation(m);
+      const item = document.createElement('button');
+      item.className = `popover-item${idx === state.selectedModelIdx ? ' active' : ''}`;
+      item.type = 'button';
+      item.dataset.modelId = m.id;
+      item.innerHTML = `
+        <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(m.label)}</span>
+        <span style="font-size:11px;color:${ks.tone};flex-shrink:0">${escapeHtml(ks.label)}</span>
+      `;
+      item.addEventListener('click', () => {
+        state.selectedModelIdx = idx;
+        state.hasUserModelChoice = true;
+        menu.classList.add('hidden');
+        renderComposer();
+      });
+      menu.appendChild(item);
+    }
+  };
+
+  const validatedOrLocal = [];
+  const savedUnvalidated = [];
+  const missingOrFailed = [];
   MODELS.forEach((m, idx) => {
-    if (!m.ready) return;
-    const item = document.createElement('button');
-    item.className = `popover-item${idx === state.selectedModelIdx ? ' active' : ''}`;
-    item.type = 'button';
-    item.innerHTML = `<span>${escapeHtml(m.label)}</span><span style="font-size:11.5px;color:var(--ink-muted)">${escapeHtml(m.provider)}</span>`;
-    item.addEventListener('click', () => {
-      state.selectedModelIdx = idx;
-      state.hasUserModelChoice = true;
-      menu.classList.add('hidden');
-      renderComposer();
-    });
-    menu.appendChild(item);
+    const st = m.keyState || (m.ready ? 'local' : 'no_key');
+    if (st === 'validated' || st === 'local') validatedOrLocal.push(idx);
+    else if (st === 'saved_unvalidated') savedUnvalidated.push(idx);
+    else missingOrFailed.push(idx);
   });
 
-  const missingHeader = document.createElement('div');
-  missingHeader.className = 'popover-group-label';
-  missingHeader.textContent = 'Needs API Key in Vault';
-  menu.appendChild(missingHeader);
-  MODELS.forEach((m) => {
-    if (m.ready) return;
-    const item = document.createElement('button');
-    item.className = 'popover-item';
-    item.type = 'button';
-    item.innerHTML = `<span style="color:var(--ink-muted)">${escapeHtml(m.label)}</span><span style="font-size:11px;color:var(--ink-muted)">Add key</span>`;
-    item.addEventListener('click', () => {
-      menu.classList.add('hidden');
-      openCustomizeTab('vault');
-    });
-    menu.appendChild(item);
+  renderGroup('Validated & Local', validatedOrLocal);
+  renderGroup('Key Saved (Not Yet Validated)', savedUnvalidated);
+  renderGroup('Needs API Key / Validation Failed', missingOrFailed);
+
+  const manageBtn = document.createElement('button');
+  manageBtn.className = 'popover-item';
+  manageBtn.type = 'button';
+  manageBtn.style.borderTop = '1px solid var(--border)';
+  manageBtn.style.marginTop = '4px';
+  manageBtn.innerHTML = `<span style="color:var(--accent);font-weight:500">Manage Keys &amp; Test Providers →</span><span></span>`;
+  manageBtn.addEventListener('click', () => {
+    menu.classList.add('hidden');
+    openCustomizeTab('vault');
   });
+  menu.appendChild(manageBtn);
 
   renderComposerPalette();
 }
@@ -1996,20 +2085,106 @@ function renderVaultTab(body) {
   });
   body.appendChild(budgetCard);
 
-  // Configured Models List
+  // Build & Runtime Identification Strip
+  if (state.buildInfo) {
+    const bi = state.buildInfo;
+    const buildBar = document.createElement('div');
+    buildBar.className = 'build-meta-strip';
+    buildBar.innerHTML = `
+      <span><strong>Castforge</strong> v${escapeHtml(bi.version || '0.0.0')} · commit <code class="tabular-nums">${escapeHtml(bi.commit || 'unknown')}</code></span>
+      <span>Runtime: ${escapeHtml(bi.runtime || 'web')} · Assets: ${escapeHtml(bi.assetSource || 'embedded')}</span>
+    `;
+    body.appendChild(buildBar);
+  }
+
+  // Provider Key Readiness (Explicit 4-State Statuses + Inline Test/Delete)
+  const providerStatuses =
+    (state.vaultStatus && Array.isArray(state.vaultStatus.provider_statuses) && state.vaultStatus.provider_statuses) ||
+    state.providerStatuses ||
+    [];
+
+  const providersCard = document.createElement('div');
+  providersCard.className = 'section-card';
+  providersCard.innerHTML = `
+    <div class="section-card-head">
+      <div>
+        <h2 class="section-card-title">Provider API Key Status</h2>
+        <div class="section-card-meta">Each provider reports its true state separately: No key saved, Saved (not yet validated), Validated, or Validation failed. Saving a key never implies live validation.</div>
+      </div>
+    </div>
+    <div id="providerStatusList" class="stack-md"></div>
+  `;
+  const pList = providersCard.querySelector('#providerStatusList');
+  providerStatuses.forEach((ps) => {
+    const ks = keyStatePresentation(ps);
+    const isTesting = state.vaultTestingProvider === ps.providerKey;
+    const sourceText =
+      ps.source === 'vault_unlocked'
+        ? 'Unlocked from vault'
+        : ps.source === 'vault_locked'
+          ? 'Encrypted in vault (locked)'
+          : ps.source === 'env'
+            ? `Host env (${ps.envVar})`
+            : 'No credential present';
+    const row = document.createElement('div');
+    row.className = 'data-row';
+    row.dataset.providerKey = ps.providerKey;
+    row.innerHTML = `
+      <div class="data-row-main">
+        <div class="data-row-title">
+          <span>${escapeHtml(ps.label)}</span>
+          <span class="key-state-badge" style="color:${ks.tone}">${escapeHtml(ps.statusLabel || ks.label)}</span>
+        </div>
+        <div class="data-row-sub">
+          ${escapeHtml(sourceText)}${ps.modelTested ? ` · Last tested: ${escapeHtml(ps.modelTested)}` : ''}${ps.validationReason ? ` · ${escapeHtml(ps.validationReason)}` : ''}
+        </div>
+      </div>
+      <div class="data-row-actions">
+        <button class="secondary-btn sm-btn" data-act="test" type="button" ${isTesting || !ps.hasKey ? 'disabled' : ''}>${isTesting ? 'Testing…' : 'Test Key'}</button>
+        <button class="secondary-btn sm-btn" data-act="select" type="button">Edit</button>
+        ${
+          ps.hasKey || ps.inVaultFile
+            ? `<button class="secondary-btn sm-btn" data-act="delete" type="button" style="color:var(--red)">Delete</button>`
+            : ''
+        }
+      </div>
+    `;
+    row.querySelector('[data-act="test"]')?.addEventListener('click', async () => {
+      await runProviderKeyTest(ps.providerKey);
+    });
+    row.querySelector('[data-act="select"]')?.addEventListener('click', () => {
+      state.vaultSelectedProvider = ps.providerKey;
+      renderCustomizeView();
+      $('vaultApiKey')?.focus();
+    });
+    row.querySelector('[data-act="delete"]')?.addEventListener('click', async () => {
+      state.vaultSelectedProvider = ps.providerKey;
+      const pin = $('vaultPin')?.value?.trim() || '';
+      const passphrase = $('vaultPassphrase')?.value || '';
+      const res = await bridgeVaultDelete({ provider: ps.providerKey, pin, passphrase });
+      applyModelsAndVaultPayload(res);
+      state.vaultMsg = { ok: Boolean(res?.ok), text: res?.message || res?.error || 'Updated vault.' };
+      renderCustomizeView();
+    });
+    pList.appendChild(row);
+  });
+  body.appendChild(providersCard);
+
+  // Configured Models List (Authoritative Backend Registry)
   const modelsCard = document.createElement('div');
   modelsCard.className = 'section-card';
   modelsCard.innerHTML = `
     <div class="section-card-head">
       <div>
         <h2 class="section-card-title">Model Routes</h2>
-        <div class="section-card-meta">Transparent per-1k token pricing across cloud providers and $0.00 local Ollama models</div>
+        <div class="section-card-meta">Strict provider routing: requests always target the exact selected model/provider and never silently switch cloud providers.</div>
       </div>
     </div>
     <div id="modelsRouteList" class="stack-md"></div>
   `;
   const mList = modelsCard.querySelector('#modelsRouteList');
   MODELS.forEach((m, idx) => {
+    const ks = keyStatePresentation(m);
     const costLabel = (m.costPer1kInput || m.costPer1kOutput)
       ? `$${Number(m.costPer1kInput || 0).toFixed(4)} in / $${Number(m.costPer1kOutput || 0).toFixed(4)} out per 1k`
       : '$0.00 local';
@@ -2019,12 +2194,12 @@ function renderVaultTab(body) {
       <div class="data-row-main">
         <div class="data-row-title">
           <span>${escapeHtml(m.label)}</span>
-          <span style="font-size:12px;color:var(--ink-muted);font-weight:400">${escapeHtml(m.provider)} · ${m.ctx} context · <span class="tabular-nums">${escapeHtml(costLabel)}</span></span>
+          <span style="font-size:12px;color:var(--ink-muted);font-weight:400">${escapeHtml(m.provider)} · ${escapeHtml(m.ctx || '')} context · <span class="tabular-nums">${escapeHtml(costLabel)}</span></span>
         </div>
         <div class="data-row-sub" style="font-family:var(--mono-font)">${escapeHtml(m.id)}</div>
       </div>
       <div class="data-row-actions">
-        <span style="font-size:12px;color:${m.ready ? 'var(--green)' : 'var(--amber)'}">${m.ready ? 'Ready' : 'Needs Key'}</span>
+        <span class="key-state-badge" style="color:${ks.tone}">${escapeHtml(ks.label)}</span>
         <button class="${idx === state.selectedModelIdx ? 'primary-btn' : 'secondary-btn'} sm-btn" type="button">${idx === state.selectedModelIdx ? 'Active' : 'Use'}</button>
       </div>
     `;
@@ -2033,59 +2208,82 @@ function renderVaultTab(body) {
       state.hasUserModelChoice = true;
       renderCustomizeView();
       renderComposer();
-      showToast(`Default route set to ${m.label}.`);
+      showToast(`Selected model set to ${m.label} (${m.provider}).`);
     });
     mList.appendChild(row);
   });
   body.appendChild(modelsCard);
 
-  // Encrypted AES-256-GCM Key Vault
+  // Encrypted AES-256-GCM Key Vault (Clearly Separated API Key vs 4-Digit PIN)
   const statusText = state.vaultStatus
     ? state.vaultStatus.exists
-      ? `${state.vaultStatus.cipher} · ${(state.vaultStatus.providers_present || []).join(', ') || 'No providers'} · Updated ${state.vaultStatus.updated_at}`
-      : 'No .castforge-vault.enc.json found yet. Enter a provider key and 4-digit PIN below.'
+      ? `${state.vaultStatus.cipher} · Saved in file: ${(state.vaultStatus.providers_present || []).join(', ') || 'None'} · Unlocked in session: ${(state.vaultStatus.unlocked_providers || []).length} · Updated ${state.vaultStatus.updated_at}`
+      : 'No .castforge-vault.enc.json found yet. Enter a provider API key and choose a 4-digit vault PIN below.'
     : 'Checking .castforge-vault.enc.json...';
 
+  const selectedProvKey = state.vaultSelectedProvider || 'nvidia_api_key';
   const vaultCard = document.createElement('div');
   vaultCard.className = 'vault-card';
   vaultCard.innerHTML = `
-    <div class="vault-title">Local Encrypted Key Vault (AES-256-GCM · 600,000 PBKDF2 rounds)</div>
+    <div class="vault-title">Keys &amp; Local Encrypted Vault (AES-256-GCM · 600,000 PBKDF2 rounds)</div>
     <div id="vaultStatusLine" class="vault-meta">${escapeHtml(statusText)}</div>
 
     <form id="vaultForm" class="vault-form">
-      <div class="form-row-2">
-        <label class="field-label">
-          <span>Provider</span>
-          <select id="vaultProvider" class="field-input">
-            <option value="gemini_api_key">Google Gemini</option>
-            <option value="anthropic_api_key">Anthropic Claude</option>
-            <option value="openai_api_key">OpenAI</option>
-            <option value="deepseek_api_key">DeepSeek</option>
-            <option value="qwen_api_key">Qwen Cloud</option>
-            <option value="nvidia_api_key">NVIDIA NIM (nvapi-...)</option>
-          </select>
-        </label>
-        <label class="field-label">
-          <span>4-Digit PIN</span>
-          <input id="vaultPin" class="field-input tabular-nums" type="password" inputmode="numeric" maxlength="4" placeholder="1234" />
-        </label>
+      <div class="vault-section-group">
+        <div class="vault-section-heading">1. Provider API Key</div>
+        <div class="vault-section-hint">Paste the API key issued by your AI provider (for example <code>nvapi-...</code> or <code>sk-...</code>). Do not enter your website account password here.</div>
+        <div class="form-row-2" style="margin-top:8px">
+          <label class="field-label">
+            <span>AI Provider</span>
+            <select id="vaultProvider" class="field-input">
+              <option value="nvidia_api_key">NVIDIA NIM (nvapi-...)</option>
+              <option value="gemini_api_key">Google Gemini (AIza...)</option>
+              <option value="anthropic_api_key">Anthropic Claude (sk-ant-...)</option>
+              <option value="openai_api_key">OpenAI GPT (sk-...)</option>
+              <option value="deepseek_api_key">DeepSeek (sk-...)</option>
+              <option value="qwen_api_key">Alibaba Qwen (sk-...)</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>Provider API Key</span>
+            <input id="vaultApiKey" class="field-input" type="password" autocomplete="off" placeholder="nvapi-... or sk-..." />
+          </label>
+        </div>
       </div>
-      <label class="field-label">
-        <span>API Key (leave blank if only verifying PIN)</span>
-        <input id="vaultApiKey" class="field-input" type="password" placeholder="nvapi-... or sk-..." />
-      </label>
-      <label class="field-label">
-        <span>Optional Passphrase</span>
-        <input id="vaultPassphrase" class="field-input" type="password" placeholder="Optional extra secret" />
-      </label>
+
+      <div class="vault-section-group">
+        <div class="vault-section-heading">2. Local Vault 4-Digit PIN &amp; Optional Passphrase</div>
+        <div class="vault-section-hint">Protects <code>.castforge-vault.enc.json</code> on disk. <strong>Unlock Vault with PIN</strong> only decrypts already-saved keys into memory — it does not save or validate a provider API key.</div>
+        <div class="form-row-2" style="margin-top:8px">
+          <label class="field-label">
+            <span>4-Digit Local Vault PIN</span>
+            <input id="vaultPin" class="field-input tabular-nums" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="4 digits (e.g. 4829)" />
+          </label>
+          <label class="field-label">
+            <span>Optional Extra Passphrase</span>
+            <input id="vaultPassphrase" class="field-input" type="password" autocomplete="off" placeholder="Optional extra vault passphrase" />
+          </label>
+        </div>
+      </div>
+
       <div class="form-actions">
-        <button id="btnVaultSave" class="primary-btn" type="submit">Encrypt &amp; Save to Vault</button>
-        <button id="btnVaultVerify" class="secondary-btn" type="button">Verify 4-Digit PIN</button>
+        <button id="btnVaultSave" class="primary-btn" type="submit">Save &amp; Encrypt API Key</button>
+        <button id="btnVaultTest" class="secondary-btn" type="button">Test Selected Key</button>
+        <button id="btnVaultVerify" class="secondary-btn" type="button">Unlock Vault with PIN</button>
+        <button id="btnVaultDelete" class="secondary-btn" type="button" style="color:var(--red)">Delete Selected Key</button>
         <button id="btnVaultLock" class="secondary-btn" type="button">Lock Session Keys</button>
       </div>
       <div id="vaultResultMsg" class="vault-msg ${state.vaultMsg ? (state.vaultMsg.ok ? 'ok' : 'err') : 'hidden'}">${state.vaultMsg ? escapeHtml(state.vaultMsg.text) : ''}</div>
     </form>
   `;
+
+  const provSelect = vaultCard.querySelector('#vaultProvider');
+  if (provSelect) {
+    provSelect.value = selectedProvKey;
+    provSelect.addEventListener('change', () => {
+      state.vaultSelectedProvider = provSelect.value;
+    });
+  }
 
   vaultCard.querySelector('#vaultForm').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -2093,18 +2291,26 @@ function renderVaultTab(body) {
     const pin = vaultCard.querySelector('#vaultPin').value.trim();
     const api_key = vaultCard.querySelector('#vaultApiKey').value.trim();
     const passphrase = vaultCard.querySelector('#vaultPassphrase').value;
+    state.vaultSelectedProvider = provider;
     try {
       const data = await bridgeVaultEncrypt({ provider, api_key, pin, passphrase });
-      state.vaultMsg = { ok: Boolean(data.ok), text: data.message || data.error || 'Done' };
-      if (data.ok) {
+      applyModelsAndVaultPayload(data);
+      state.vaultMsg = { ok: Boolean(data?.ok), text: data?.message || data?.error || 'Done' };
+      if (data?.ok) {
         vaultCard.querySelector('#vaultApiKey').value = '';
-        await refreshVaultStatus();
       }
       renderCustomizeView();
+      renderComposer();
     } catch {
       state.vaultMsg = { ok: false, text: 'Could not reach local vault API.' };
       renderCustomizeView();
     }
+  });
+
+  vaultCard.querySelector('#btnVaultTest').addEventListener('click', async () => {
+    const provider = vaultCard.querySelector('#vaultProvider').value;
+    state.vaultSelectedProvider = provider;
+    await runProviderKeyTest(provider);
   });
 
   vaultCard.querySelector('#btnVaultVerify').addEventListener('click', async () => {
@@ -2112,8 +2318,27 @@ function renderVaultTab(body) {
     const passphrase = vaultCard.querySelector('#vaultPassphrase').value;
     try {
       const data = await bridgeVaultVerifyPin({ pin, passphrase });
-      state.vaultMsg = { ok: Boolean(data.ok), text: data.message || data.error || 'Verified' };
+      applyModelsAndVaultPayload(data);
+      state.vaultMsg = { ok: Boolean(data?.ok), text: data?.message || data?.error || 'Vault PIN verified.' };
       renderCustomizeView();
+      renderComposer();
+    } catch {
+      state.vaultMsg = { ok: false, text: 'Could not reach local vault API.' };
+      renderCustomizeView();
+    }
+  });
+
+  vaultCard.querySelector('#btnVaultDelete').addEventListener('click', async () => {
+    const provider = vaultCard.querySelector('#vaultProvider').value;
+    const pin = vaultCard.querySelector('#vaultPin').value.trim();
+    const passphrase = vaultCard.querySelector('#vaultPassphrase').value;
+    state.vaultSelectedProvider = provider;
+    try {
+      const data = await bridgeVaultDelete({ provider, pin, passphrase });
+      applyModelsAndVaultPayload(data);
+      state.vaultMsg = { ok: Boolean(data?.ok), text: data?.message || data?.error || 'Updated vault.' };
+      renderCustomizeView();
+      renderComposer();
     } catch {
       state.vaultMsg = { ok: false, text: 'Could not reach local vault API.' };
       renderCustomizeView();
@@ -2123,9 +2348,10 @@ function renderVaultTab(body) {
   vaultCard.querySelector('#btnVaultLock').addEventListener('click', async () => {
     try {
       const data = await bridgeVaultLock();
+      applyModelsAndVaultPayload(data);
       state.vaultMsg = { ok: Boolean(data?.ok), text: data?.message || 'Locked session vault keys.' };
-      await refreshVaultStatus();
       renderCustomizeView();
+      renderComposer();
     } catch {
       state.vaultMsg = { ok: false, text: 'Could not lock session vault.' };
       renderCustomizeView();
@@ -2557,16 +2783,57 @@ function renderSafetyTab(body) {
   body.appendChild(catCard);
 }
 
+function applyModelsAndVaultPayload(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  const vaultObj = payload.vault || (typeof payload.exists === 'boolean' ? payload : null);
+  if (vaultObj) {
+    state.vaultStatus = vaultObj;
+    if (Array.isArray(vaultObj.provider_statuses)) {
+      state.providerStatuses = vaultObj.provider_statuses;
+    }
+  }
+  if (Array.isArray(payload.providerStatuses)) {
+    state.providerStatuses = payload.providerStatuses;
+  }
+  if (Array.isArray(payload.models) && payload.models.length > 0) {
+    const prevModelId = MODELS[state.selectedModelIdx]?.id || null;
+    MODELS.length = 0;
+    for (const m of payload.models) MODELS.push(m);
+    const preservedIdx = prevModelId ? MODELS.findIndex((m) => m.id === prevModelId) : -1;
+    if (preservedIdx >= 0) {
+      state.selectedModelIdx = preservedIdx;
+    } else if (state.selectedModelIdx >= MODELS.length) {
+      state.selectedModelIdx = 0;
+    }
+  }
+}
+
+async function runProviderKeyTest(providerKey) {
+  state.vaultTestingProvider = providerKey;
+  renderCustomizeView();
+  try {
+    const data = await bridgeVaultTestKey({ provider: providerKey });
+    applyModelsAndVaultPayload(data);
+    state.vaultMsg = {
+      ok: Boolean(data?.ok),
+      text: data?.message || data?.error || (data?.ok ? 'Provider accepted the key.' : 'Key validation failed.'),
+    };
+  } catch {
+    state.vaultMsg = { ok: false, text: 'Could not reach local vault test endpoint.' };
+  } finally {
+    state.vaultTestingProvider = null;
+    renderCustomizeView();
+    renderComposer();
+  }
+}
+
 async function refreshVaultStatus() {
   try {
-    state.vaultStatus = await bridgeVaultStatus();
+    const data = await bridgeVaultStatus();
+    applyModelsAndVaultPayload(data);
+    renderComposer();
     if (state.view === 'customize' && state.customizeTab === 'vault') {
-      const el = $('vaultStatusLine');
-      if (el) {
-        el.textContent = state.vaultStatus.exists
-          ? `${state.vaultStatus.cipher} · ${(state.vaultStatus.providers_present || []).join(', ') || 'No providers'} · Updated ${state.vaultStatus.updated_at}`
-          : 'No .castforge-vault.enc.json found yet. Enter a provider key and 4-digit PIN below.';
-      }
+      renderCustomizeView();
     }
   } catch {
     state.vaultStatus = { exists: false };
@@ -3925,8 +4192,15 @@ async function submitComposer() {
           }
           if (Array.isArray(done.traces) && done.traces.length > 0) assistantMsg.traces = done.traces;
           assistantMsg.editedFiles = Array.isArray(done.editedFiles) ? done.editedFiles : [];
-          assistantMsg.model = done.model || activeModel.id;
+          assistantMsg.model = done.resolvedModel || done.model || activeModel.id;
+          assistantMsg.provider = done.resolvedProvider || done.provider || activeModel.provider;
+          assistantMsg.requestedModel = done.requestedModel || activeModel.id;
+          assistantMsg.resolvedModel = done.resolvedModel || done.model || activeModel.id;
+          assistantMsg.errorKind = done.errorKind || null;
+          assistantMsg.errorSummary = done.errorSummary || (done.status === 'FAILED' ? done.prose : null);
+          assistantMsg.errorDetails = done.errorDetails || '';
           assistantMsg.meta = done.meta || (done.status === 'FAILED' ? 'Failed' : done.status === 'CANCELLED' ? 'Cancelled' : 'Completed');
+          refreshVaultStatus().catch(() => {});
         },
       }
     );
@@ -4496,6 +4770,9 @@ async function syncDesktopEngineState({ preserveShell = false } = {}) {
         state.appearance = normalizeAppearance(ds.settings.appearance);
       }
     }
+    if (ds.buildInfo) state.buildInfo = ds.buildInfo;
+    if (ds.vault) state.vaultStatus = ds.vault;
+    if (Array.isArray(ds.providerStatuses)) state.providerStatuses = ds.providerStatuses;
     if (Array.isArray(ds.models) && ds.models.length > 0) {
       const prevModelId = state.hasUserModelChoice ? MODELS[state.selectedModelIdx]?.id : null;
       MODELS.length = 0;
@@ -4504,8 +4781,12 @@ async function syncDesktopEngineState({ preserveShell = false } = {}) {
       if (preservedIdx >= 0) {
         state.selectedModelIdx = preservedIdx;
       } else {
-        const firstReady = MODELS.findIndex((m) => m.ready);
-        if (firstReady >= 0) state.selectedModelIdx = firstReady;
+        const firstValidated = MODELS.findIndex((m) => m.keyState === 'validated');
+        const firstWithKey = MODELS.findIndex((m) => m.keyState === 'saved_unvalidated' && m.hasKey);
+        const firstLocal = MODELS.findIndex((m) => m.id === 'castforge-local');
+        if (firstValidated >= 0) state.selectedModelIdx = firstValidated;
+        else if (firstWithKey >= 0) state.selectedModelIdx = firstWithKey;
+        else if (firstLocal >= 0) state.selectedModelIdx = firstLocal;
       }
     }
     if (ds.sessions && ds.sessions.threads && Object.keys(ds.sessions.threads).length > 0) {

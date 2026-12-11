@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nexus Studio — Digital Agency & Engineering Excellence</title>
+  <meta name="description" content="Nexus Studio crafts high-performance web applications, immersive UI/UX design, and scalable cloud architectures." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Header & Navigation -->
+  <header class="site-header" id="siteHeader">
+    <div class="container header-container">
+      <a href="#home" class="brand-logo" aria-label="Nexus Studio Home">
+        <span class="logo-icon"></span>
+        <span class="logo-text">Nexus<span class="accent-dot">.</span>Studio</span>
+      </a>
+
+      <nav class="nav-menu" id="navMenu" aria-label="Main Navigation">
+        <a href="#home" class="nav-link active">Home</a>
+        <a href="#services" class="nav-link">Services</a>
+        <a href="#portfolio" class="nav-link">Portfolio</a>
+        <a href="#about" class="nav-link">About</a>
+        <a href="#metrics" class="nav-link">Impact</a>
+        <a href="#contact" class="nav-link nav-cta-mobile">Contact Us</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="themeToggle" class="theme-toggle-btn" aria-label="Toggle Dark/Light Theme" title="Switch theme">
+          <svg class="sun-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="5"></circle>
+            <line x1="12" y1="1" x2="12" y2="3"></line>
+            <line x1="12" y1="21" x2="12" y2="23"></line>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+            <line x1="1" y1="12" x2="3" y2="12"></line>
+            <line x1="21" y1="12" x2="23" y2="12"></line>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+          </svg>
+          <svg class="moon-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+
+        <a href="#contact" class="btn btn-primary nav-cta-desktop">Get in Touch</a>
+
+        <button id="hamburgerBtn" class="hamburger-btn" aria-label="Toggle navigation menu" aria-expanded="false">
+          <span></span>
+          <span></span>
+          <span></span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero Section -->
+    <section id="home" class="hero-section">
+      <div class="hero-glow-bg" aria-hidden="true"></div>
+      <div class="container hero-container">
+        <div class="hero-content">
+          <div class="hero-badge">
+            <span class="badge-pulse"></span>
+            <span>Next-Gen Digital Agency</span>
+          </div>
+          <h1 class="hero-title">
+            Crafting Digital Excellence & <span class="gradient-text">Immersive Experiences</span>
+          </h1>
+          <p class="hero-subtitle">
+            Nexus Studio is a premier creative engineering team building high-performance web applications, bespoke UI/UX designs, and scalable cloud architectures that accelerate growth.
+          </p>
+          <div class="hero-buttons">
+            <a href="#portfolio" class="btn btn-primary btn-lg">
+              Explore Portfolio
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
+            </a>
+            <a href="#contact" class="btn btn-outline btn-lg">Start a Project</a>
+          </div>
+          <div class="hero-trust">
+            <span class="trust-label">Trusted by visionary founders & global brands</span>
+            <div class="trust-logos">
+              <span class="trust-logo-item">VeloPay</span>
+              <span class="trust-logo-item">AetherAI</span>
+              <span class="trust-logo-item">OmniScale</span>
+              <span class="trust-logo-item">PulseCloud</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-visual">
+          <div class="hero-card-glow"></div>
+          <div class="hero-mockup-card">
+            <div class="mockup-header">
+              <span class="dot red"></span>
+              <span class="dot yellow"></span>
+              <span class="dot green"></span>
+              <span class="mockup-title">nexus-dashboard.ts</span>
+            </div>
+            <div class="mockup-body">
+              <div class="code-line"><span class="keyword">import</span> { <span class="variable">NexusEngine</span> } <span class="keyword">from</span> <span class="string">'@nexus/core'</span>;</div>
+              <div class="code-line">&nbsp;</div>
+              <div class="code-line"><span class="keyword">const</span> <span class="variable">studio</span> = <span class="keyword">new</span> <span class="function">NexusEngine</span>({</div>
+              <div class="code-line">&nbsp;&nbsp;performance: <span class="boolean">true</span>,</div>
+              <div class="code-line">&nbsp;&nbsp;security: <span class="string">'enterprise'</span>,</div>
+              <div class="code-line">&nbsp;&nbsp;scalability: <span class="number">10_000</span></div>
+              <div class="code-line">});</div>
+              <div class="code-line">&nbsp;</div>
+              <div class="code-line"><span class="keyword">await</span> <span class="variable">studio</span>.<span class="function">deployExperience</span>();</div>
+            </div>
+            <div class="mockup-footer">
+              <div class="status-indicator">
+                <span class="status-dot"></span>
+                <span>All systems operational (99.99%)</span>
+              </div>
+              <span class="latency-badge">12ms latency</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Services Section -->
+    <section id="services" class="services-section section-padding">
+      <div class="container">
+        <div class="section-header text-center">
+          <span class="section-tag">What We Do</span>
+          <h2 class="section-title">Engineered for Peak Performance</h2>
+          <p class="section-subtitle">We blend meticulous design with robust engineering to deliver world-class digital products.</p>
+        </div>
+
+        <div class="services-grid">
+          <div class="service-card">
+            <div class="service-icon-wrap">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
+            </div>
+            <h3 class="service-title">Web Development</h3>
+            <p class="service-desc">Lightning-fast, accessible, and responsive web applications built with modern frameworks like React, Next.js, and Vite.</p>
+            <ul class="service-list">
+              <li>Full-Stack Engineering</li>
+              <li>Progressive Web Apps (PWA)</li>
+              <li>High-Concurrency APIs</li>
+            </ul>
+          </div>
+
+          <div class="service-card">
+            <div class="service-icon-wrap">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19l7-7 3 3-7 7-3-3z"></path><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"></path><path d="M2 2l7.586 7.586"></path><circle cx="11" cy="11" r="2"></circle></svg>
+            </div>
+            <h3 class="service-title">UI/UX Design</h3>
+            <p class="service-desc">Immersive visual identities, intuitive user flows, and design systems crafted to captivate audiences and drive conversions.</p>
+            <ul class="service-list">
+              <li>Design Systems & UI Kits</li>
+              <li>Interactive Prototyping</li>
+              <li>User Research & Testing</li>
+            </ul>
+          </div>
+
+          <div class="service-card">
+            <div class="service-icon-wrap">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect><line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line></svg>
+            </div>
+            <h3 class="service-title">Cloud Architecture</h3>
+            <p class="service-desc">Resilient, automated cloud infrastructures built on AWS, GCP, and Kubernetes with zero-downtime deployments.</p>
+            <ul class="service-list">
+              <li>Microservices & Containers</li>
+              <li>CI/CD Automation Pipelines</li>
+              <li>Enterprise Security & Audits</li>
+            </ul>
+          </div>
+
+          <div class="service-card">
+            <div class="service-icon-wrap">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg>
+            </div>
+            <h3 class="service-title">AI & LLM Integration</h3>
+            <p class="service-desc">Integrate cutting-edge generative AI models, vector search, and custom multi-agent workflows into your software products.</p>
+            <ul class="service-list">
+              <li>Custom LLM Fine-Tuning</li>
+              <li>Retrieval-Augmented Generation</li>
+              <li>Autonomous Agent Workflows</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Animated Metrics Counter Section -->
+    <section id="metrics" class="metrics-section">
+      <div class="container">
+        <div class="metrics-grid" id="metricsGrid">
+          <div class="metric-item">
+            <div class="metric-number" data-target="250" data-suffix="+">0</div>
+            <div class="metric-label">Projects Completed</div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-number" data-target="99" data-suffix="%">0</div>
+            <div class="metric-label">Client Satisfaction</div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-number" data-target="18" data-suffix="">0</div>
+            <div class="metric-label">Global Design Awards</div>
+          </div>
+          <div class="metric-item">
+            <div class="metric-number" data-target="15" data-suffix="M+">0</div>
+            <div class="metric-label">End Users Served</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Portfolio Section with Interactive Filters -->
+    <section id="portfolio" class="portfolio-section section-padding">
+      <div class="container">
+        <div class="section-header text-center">
+          <span class="section-tag">Our Work</span>
+          <h2 class="section-title">Featured Portfolio Projects</h2>
+          <p class="section-subtitle">Explore a curated selection of our recent digital masterpieces.</p>
+        </div>
+
+        <!-- Filter Buttons -->
+        <div class="portfolio-filters" id="portfolioFilters" role="tablist" aria-label="Portfolio filters">
+          <button class="filter-btn active" data-filter="all" role="tab" aria-selected="true">All Projects</button>
+          <button class="filter-btn" data-filter="web" role="tab" aria-selected="false">Web Apps</button>
+          <button class="filter-btn" data-filter="mobile" role="tab" aria-selected="false">Mobile</button>
+          <button class="filter-btn" data-filter="uiux" role="tab" aria-selected="false">UI/UX Design</button>
+          <button class="filter-btn" data-filter="cloud" role="tab" aria-selected="false">Cloud & AI</button>
+        </div>
+
+        <!-- Project Grid -->
+        <div class="portfolio-grid" id="portfolioGrid">
+          <!-- Project 1 -->
+          <div class="portfolio-card" data-category="web">
+            <div class="portfolio-image-wrap">
+              <div class="portfolio-placeholder-img p-img-1">
+                <span class="project-tag-badge">Web App</span>
+              </div>
+              <div class="portfolio-overlay">
+                <a href="#contact" class="btn btn-sm btn-primary">View Case Study</a>
+              </div>
+            </div>
+            <div class="portfolio-body">
+              <div class="portfolio-meta">
+                <span class="portfolio-cat">Fintech &bull; React & Node</span>
+              </div>
+              <h3 class="portfolio-title">VeloPay Global Dashboard</h3>
+              <p class="portfolio-desc">Real-time multi-currency settlement platform processing over $40M daily transactions with sub-second latency.</p>
+            </div>
+          </div>
+
+          <!-- Project 2 -->
+          <div class="portfolio-card" data-category="cloud">
+            <div class="portfolio-image-wrap">
+              <div class="portfolio-placeholder-img p-img-2">
+                <span class="project-tag-badge">Cloud & AI</span>
+              </div>
+              <div class="portfolio-overlay">
+                <a href="#contact" class="btn btn-sm btn-primary">View Case Study</a>
+              </div>
+            </div>
+            <div class="portfolio-body">
+              <div class="portfolio-meta">
+                <span class="portfolio-cat">AI &bull; Python & AWS</span>
+              </div>
+              <h3 class="portfolio-title">AetherAI Autonomous Copilot</h3>
+              <p class="portfolio-desc">Enterprise-grade multi-agent code generation and automated testing pipeline serving 5,000+ developers.</p>
+            </div>
+          </div>
+
+          <!-- Project 3 -->
+          <div class="portfolio-card" data-category="uiux">
+            <div class="portfolio-image-wrap">
+              <div class="portfolio-placeholder-img p-img-3">
+                <span class="project-tag-badge">UI/UX Design</span>
+              </div>
+              <div class="portfolio-overlay">
+                <a href="#contact" class="btn btn-sm btn-primary">View Case Study</a>
+              </div>
+            </div>
+            <div class="portfolio-body">
+              <div class="portfolio-meta">
+                <span class="portfolio-cat">Design System &bull; Figma</span>
+              </div>
+              <h3 class="portfolio-title">OmniScale Design System</h3>
+              <p class="portfolio-desc">Comprehensive tokenized component library and documentation portal for a Fortune 500 SaaS ecosystem.</p>
+            </div>
+          </div>
+
+          <!-- Project 4 -->
+          <div class="portfolio-card" data-category="mobile">
+            <div class="portfolio-image-wrap">
+              <div class="portfolio-placeholder-img p-img-4">
+                <span class="project-tag-badge">Mobile</span>
+              </div>
+              <div class="portfolio-overlay">
+                <a href="#contact" class="btn btn-sm btn-primary">View Case Study</a>
+              </div>
+            </div>
+            <div class="portfolio-body">
+              <div class="portfolio-meta">
+                <span class="portfolio-cat">Mobile &bull; React Native</span>
+              </div>
+              <h3 class="portfolio-title">PulseHealth Tracker App</h3>
+              <p class="portfolio-desc">Bio-metric telemetry mobile application with offline-first synchronization and real-time health anomaly alerts.</p>
+            </div>
+          </div>
+
+          <!-- Project 5 -->
+          <div class="portfolio-card" data-category="web">
+            <div class="portfolio-image-wrap">
+              <div class="portfolio-placeholder-img p-img-5">
+                <span class="project-tag-badge">Web App</span>
+              </div>
+              <div class="portfolio-overlay">
+                <a href="#contact" class="btn btn-sm btn-primary">View Case Study</a>
+              </div>
+            </div>
+            <div class="portfolio-body">
+              <div class="portfolio-meta">
+                <span class="portfolio-cat">E-Commerce &bull; Next.js</span>
+              </div>
+              <h3 class="portfolio-title">Lumina Luxury Marketplace</h3>
+              <p class="portfolio-desc">Headless commerce storefront featuring immersive 3D product previews and ultra-fast edge caching.</p>
+            </div>
+          </div>
+
+          <!-- Project 6 -->
+          <div class="portfolio-card" data-category="cloud">
+            <div class="portfolio-image-wrap">
+              <div class="portfolio-placeholder-img p-img-6">
+                <span class="project-tag-badge">Cloud & AI</span>
+              </div>
+              <div class="portfolio-overlay">
+                <a href="#contact" class="btn btn-sm btn-primary">View Case Study</a>
+              </div>
+            </div>
+            <div class="portfolio-body">
+              <div class="portfolio-meta">
+                <span class="portfolio-cat">DevOps &bull; Kubernetes</span>
+              </div>
+              <h3 class="portfolio-title">NexusCloud Observability Suite</h3>
+              <p class="portfolio-desc">Distributed tracing and zero-trust telemetry dashboard for high-throughput microservice clusters.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- About & Process Section -->
+    <section id="about" class="about-section section-padding bg-alt">
+      <div class="container">
+        <div class="about-grid">
+          <div class="about-text-col">
+            <span class="section-tag">About Nexus Studio</span>
+            <h2 class="section-title">Driven by Curiosity & Engineering Rigor</h2>
+            <p class="section-desc">
+              Founded in 2020, Nexus Studio brings together top-tier product designers, software architects, and AI researchers. We partner with ambitious startups and global enterprises to turn complex visions into elegant, lightning-fast realities.
+            </p>
+            <div class="about-highlights">
+              <div class="highlight-item">
+                <div class="highlight-icon">✓</div>
+                <div>
+                  <h4>Senior-Led Teams</h4>
+                  <p>Every project is executed by seasoned senior engineers and designers.</p>
+                </div>
+              </div>
+              <div class="highlight-item">
+                <div class="highlight-icon">✓</div>
+                <div>
+                  <h4>Agile & Transparent</h4>
+                  <p>Daily async updates, live staging previews, and zero hidden technical debt.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="process-col">
+            <h3 class="process-heading">Our 4-Step Process</h3>
+            <div class="process-steps">
+              <div class="process-step">
+                <div class="step-number">01</div>
+                <div class="step-content">
+                  <h4>Discovery & Strategy</h4>
+                  <p>Deep dive into your business goals, user personas, and technical requirements.</p>
+                </div>
+              </div>
+              <div class="process-step">
+                <div class="step-number">02</div>
+                <div class="step-content">
+                  <h4>Design & Prototyping</h4>
+                  <p>Crafting high-fidelity interactive prototypes and comprehensive UI systems.</p>
+                </div>
+              </div>
+              <div class="process-step">
+                <div class="step-number">03</div>
+                <div class="step-content">
+                  <h4>Agile Engineering</h4>
+                  <p>Rigorous test-driven development with continuous integration and deployment.</p>
+                </div>
+              </div>
+              <div class="process-step">
+                <div class="step-number">04</div>
+                <div class="step-content">
+                  <h4>Launch & Scaling</h4>
+                  <p>Zero-downtime release, performance tuning, and ongoing post-launch support.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Contact Section with Form Validation -->
+    <section id="contact" class="contact-section section-padding">
+      <div class="container">
+        <div class="section-header text-center">
+          <span class="section-tag">Get in Touch</span>
+          <h2 class="section-title">Let’s Build Something Amazing Together</h2>
+          <p class="section-subtitle">Have a project in mind or want to explore a partnership? Drop us a message below.</p>
+        </div>
+
+        <div class="contact-grid">
+          <div class="contact-info-card">
+            <h3>Contact Information</h3>
+            <p>Fill out the form or reach out directly through our channels. We respond within 24 hours.</p>
+            
+            <div class="info-item">
+              <div class="info-icon">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>
+              </div>
+              <div>
+                <span>Email Us</span>
+                <strong>hello@nexusstudio.io</strong>
+              </div>
+            </div>
+
+            <div class="info-item">
+              <div class="info-icon">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"></path></svg>
+              </div>
+              <div>
+                <span>Call Us</span>
+                <strong>+1 (555) 849-2831</strong>
+              </div>
+            </div>
+
+            <div class="info-item">
+              <div class="info-icon">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle cx="12" cy="10" r="3"></circle></svg>
+              </div>
+              <div>
+                <span>Studio Headquarters</span>
+                <strong>100 Innovation Way, Suite 400<br>San Francisco, CA 94105</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="contact-form-wrap">
+            <form id="contactForm" class="contact-form" novalidate>
+              <div class="form-group">
+                <label for="name">Your Name <span class="required">*</span></label>
+                <input type="text" id="name" name="name" class="form-input" placeholder="Anurudh Pratap" required />
+                <span class="error-msg" id="nameError">Please enter your name.</span>
+              </div>
+
+              <div class="form-group">
+                <label for="email">Email Address <span class="required">*</span></label>
+                <input type="email" id="email" name="email" class="form-input" placeholder="anurudh@example.com" required />
+                <span class="error-msg" id="emailError">Please enter a valid email address.</span>
+              </div>
+
+              <div class="form-group">
+                <label for="service">Service Interest</label>
+                <select id="service" name="service" class="form-select">
+                  <option value="web">Web Development</option>
+                  <option value="uiux">UI/UX Design</option>
+                  <option value="cloud">Cloud Architecture</option>
+                  <option value="ai">AI & LLM Integration</option>
+                  <option value="other">Other / General Inquiry</option>
+                </select>
+              </div>
+
+              <div class="form-group">
+                <label for="message">Project Details <span class="required">*</span></label>
+                <textarea id="message" name="message" rows="5" class="form-textarea" placeholder="Tell us about your project timeline, goals, and budget..." required></textarea>
+                <span class="error-msg" id="messageError">Please enter a message (at least 10 characters).</span>
+              </div>
+
+              <button type="submit" id="submitBtn" class="btn btn-primary btn-full">
+                <span>Send Message</span>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
+              </button>
+
+              <div id="formSuccessAlert" class="form-success-alert hidden">
+                <div class="success-icon">✓</div>
+                <div>
+                  <strong>Message sent successfully!</strong>
+                  <p>Thank you for reaching out. A Nexus Studio partner will get back to you within 24 hours.</p>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <div class="container footer-container">
+      <div class="footer-col brand-col">
+        <a href="#home" class="brand-logo">
+          <span class="logo-icon"></span>
+          <span class="logo-text">Nexus<span class="accent-dot">.</span>Studio</span>
+        </a>
+        <p class="footer-desc">
+          Crafting exceptional digital products, high-performance web applications, and immersive cloud architectures.
+        </p>
+        <div class="social-links">
+          <a href="#" aria-label="GitHub" class="social-link">GitHub</a>
+          <a href="#" aria-label="Twitter" class="social-link">Twitter</a>
+          <a href="#" aria-label="LinkedIn" class="social-link">LinkedIn</a>
+          <a href="#" aria-label="Dribbble" class="social-link">Dribbble</a>
+        </div>
+      </div>
+
+      <div class="footer-col">
+        <h4>Navigation</h4>
+        <ul class="footer-links">
+          <li><a href="#home">Home</a></li>
+          <li><a href="#services">Services</a></li>
+          <li><a href="#portfolio">Portfolio</a></li>
+          <li><a href="#about">About</a></li>
+          <li><a href="#contact">Contact</a></li>
+        </ul>
+      </div>
+
+      <div class="footer-col">
+        <h4>Services</h4>
+        <ul class="footer-links">
+          <li><a href="#services">Web Development</a></li>
+          <li><a href="#services">UI/UX Design</a></li>
+          <li><a href="#services">Cloud Engineering</a></li>
+          <li><a href="#services">AI Integration</a></li>
+        </ul>
+      </div>
+
+      <div class="footer-col">
+        <h4>Newsletter</h4>
+        <p class="newsletter-desc">Subscribe to our engineering & design insights.</p>
+        <form class="newsletter-form" id="newsletterForm">
+          <input type="email" placeholder="Your email..." class="newsletter-input" required />
+          <button type="submit" class="btn btn-sm btn-primary">Join</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="container footer-bottom">
+      <p>&copy; <span id="currentYear"></span> Nexus Studio, LLC. All rights reserved.</p>
+      <div class="footer-legal">
+        <a href="#">Privacy Policy</a>
+        <a href="#">Terms of Service</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

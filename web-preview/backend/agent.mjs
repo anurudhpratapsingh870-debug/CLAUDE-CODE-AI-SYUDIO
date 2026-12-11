@@ -27,27 +27,19 @@ import { searchSymbolsBM25 } from '../logic.mjs';
 
 export const MODEL_CATALOG = [
   {
-    id: 'gemini-2.5-flash-latest',
-    aliases: ['google/gemini-2.5-flash-latest', 'gemini-2.5-flash'],
-    label: 'Gemini 2.5 Flash Latest',
-    provider: 'Google AI',
+    id: 'gemini-3.5-flash-lite',
+    aliases: [
+      'google/gemini-3.5-flash-lite',
+      'gemini-3.5-flash-lite',
+      'gemini-3.5-flash',
+      'gemini-2.5-flash-latest',
+      'gemini-2.5-flash',
+      'gemini-flash-latest',
+    ],
+    label: 'Gemini 3.5 Flash Lite',
+    provider: 'Google Gemini',
     providerKey: 'gemini_api_key',
-    endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-latest:generateContent',
-    protocol: 'gemini',
-    ctx: '1M',
-    maxContextTokens: 1000000,
-    supportsTools: true,
-    supportsVision: true,
-    costPer1kInput: 0.00015,
-    costPer1kOutput: 0.0006,
-  },
-  {
-    id: 'gemini-2.5-flash',
-    aliases: ['google/gemini-2.5-flash', 'gemini-3.1-flash-lite'],
-    label: 'Gemini 2.5 Flash',
-    provider: 'Google AI',
-    providerKey: 'gemini_api_key',
-    endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
     protocol: 'gemini',
     ctx: '1M',
     maxContextTokens: 1000000,
@@ -60,7 +52,7 @@ export const MODEL_CATALOG = [
     id: 'gemini-3.8-flash',
     aliases: ['google/gemini-3.8-flash', 'gemini-2.5-pro'],
     label: 'Gemini 3.8 Flash',
-    provider: 'Google AI',
+    provider: 'Google Gemini',
     providerKey: 'gemini_api_key',
     endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',
     protocol: 'gemini',
@@ -72,10 +64,79 @@ export const MODEL_CATALOG = [
     costPer1kOutput: 0.01,
   },
   {
+    id: 'nvidia/nemotron-3-super-120b-a12b',
+    aliases: [
+      'nvidia-nemotron-3-super-120b',
+      'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      'nemotron-3.5-super-120b',
+    ],
+    label: 'NVIDIA NIM (Nemotron 3 Super 120B)',
+    provider: 'NVIDIA NIM',
+    providerKey: 'nvidia_api_key',
+    endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
+    protocol: 'openai',
+    ctx: '128k',
+    maxContextTokens: 128000,
+    supportsTools: true,
+    supportsVision: false,
+    costPer1kInput: 0.0006,
+    costPer1kOutput: 0.0012,
+  },
+  {
+    id: 'nvidia/llama-3.3-nemotron-super-49b-v1.5',
+    aliases: ['nvidia-nemotron-super-49b', 'nvidia/llama-3.3-nemotron-super-49b-v1'],
+    label: 'NVIDIA NIM (Nemotron Super 49B v1.5)',
+    provider: 'NVIDIA NIM',
+    providerKey: 'nvidia_api_key',
+    endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
+    protocol: 'openai',
+    ctx: '128k',
+    maxContextTokens: 128000,
+    supportsTools: true,
+    supportsVision: false,
+    costPer1kInput: 0.0004,
+    costPer1kOutput: 0.0008,
+  },
+  {
+    id: 'meta/llama-3.3-70b-instruct',
+    aliases: [
+      'nvidia-llama-3.3-70b',
+      'nvidia-llama-3-3-70b',
+      'qwen/qwen3-coder-480b-a35b-instruct',
+      'nvidia-qwen3-coder-480b',
+    ],
+    label: 'NVIDIA NIM (Llama 3.3 70B Instruct)',
+    provider: 'NVIDIA NIM',
+    providerKey: 'nvidia_api_key',
+    endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
+    protocol: 'openai',
+    ctx: '128k',
+    maxContextTokens: 128000,
+    supportsTools: true,
+    supportsVision: false,
+    costPer1kInput: 0.0005,
+    costPer1kOutput: 0.001,
+  },
+  {
+    id: 'deepseek-ai/deepseek-r1',
+    aliases: ['nvidia-deepseek-r1'],
+    label: 'NVIDIA NIM (DeepSeek R1)',
+    provider: 'NVIDIA NIM',
+    providerKey: 'nvidia_api_key',
+    endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
+    protocol: 'openai',
+    ctx: '128k',
+    maxContextTokens: 128000,
+    supportsTools: true,
+    supportsVision: false,
+    costPer1kInput: 0.0006,
+    costPer1kOutput: 0.0015,
+  },
+  {
     id: 'claude-sonnet-4-20250514',
     aliases: ['claude-sonnet-4', 'anthropic/claude-sonnet-4-5'],
     label: 'Claude Sonnet 4',
-    provider: 'Anthropic',
+    provider: 'Anthropic Claude',
     providerKey: 'anthropic_api_key',
     endpoint: 'https://api.anthropic.com/v1/messages',
     protocol: 'anthropic',
@@ -89,8 +150,8 @@ export const MODEL_CATALOG = [
   {
     id: 'gpt-4.1',
     aliases: ['openai/gpt-5-codex', 'openai/gpt-4.1'],
-    label: 'GPT-4.1',
-    provider: 'OpenAI',
+    label: 'OpenAI GPT-4.1',
+    provider: 'OpenAI GPT',
     providerKey: 'openai_api_key',
     endpoint: 'https://api.openai.com/v1/chat/completions',
     protocol: 'openai',
@@ -100,21 +161,6 @@ export const MODEL_CATALOG = [
     supportsVision: true,
     costPer1kInput: 0.002,
     costPer1kOutput: 0.008,
-  },
-  {
-    id: 'meta/llama-3.3-70b-instruct',
-    aliases: ['nvidia/llama-3.3-nemotron-super-49b-v1.5', 'nvidia-nemotron-super-49b', 'nvidia/nemotron-3.5-super-vl-120b-a12b'],
-    label: 'Llama 3.3 70B (NIM)',
-    provider: 'NVIDIA NIM',
-    providerKey: 'nvidia_api_key',
-    endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
-    protocol: 'openai',
-    ctx: '128k',
-    maxContextTokens: 128000,
-    supportsTools: true,
-    supportsVision: false,
-    costPer1kInput: 0.0005,
-    costPer1kOutput: 0.001,
   },
   {
     id: 'deepseek-reasoner',
@@ -133,9 +179,9 @@ export const MODEL_CATALOG = [
   },
   {
     id: 'qwen-2.5-coder-32b-instruct',
-    aliases: ['qwen/qwen-2.5-coder-32b-instruct', 'qwen-coder-cloud'],
-    label: 'Qwen 2.5 Coder 32B',
-    provider: 'Qwen Cloud',
+    aliases: ['qwen/qwen-2.5-coder-32b-instruct', 'qwen-coder-cloud', 'qwen-coder-plus'],
+    label: 'Alibaba Qwen 2.5 Coder 32B',
+    provider: 'Alibaba Qwen',
     providerKey: 'qwen_api_key',
     endpoint: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions',
     protocol: 'openai',
@@ -147,9 +193,24 @@ export const MODEL_CATALOG = [
     costPer1kOutput: 0.0009,
   },
   {
+    id: 'castforge-local',
+    aliases: ['local-engine', 'castforge-offline', 'builtin::local'],
+    label: 'Castforge Local Engine',
+    provider: 'Built-in Local',
+    providerKey: 'local_builtin',
+    endpoint: 'builtin://local',
+    protocol: 'local',
+    ctx: '32k',
+    maxContextTokens: 32000,
+    supportsTools: true,
+    supportsVision: false,
+    costPer1kInput: 0,
+    costPer1kOutput: 0,
+  },
+  {
     id: 'qwen2.5-coder:14b',
     aliases: ['ollama-qwen-coder', 'ollama/qwen2.5-coder:32b'],
-    label: 'Qwen 2.5 Coder (Local)',
+    label: 'Qwen 2.5 Coder (Local Ollama)',
     provider: 'Local Ollama',
     providerKey: 'ollama_url',
     endpoint: 'http://127.0.0.1:11434/v1/chat/completions',
@@ -163,16 +224,84 @@ export const MODEL_CATALOG = [
   },
 ];
 
-export function selectFallbackModelSpec(failedModelId, vaultManager) {
-  const skipId = String(failedModelId || '').toLowerCase();
+/**
+ * Silent cross-provider cloud fallback is intentionally disabled.
+ * Retained as a safe no-op export so callers never silently swap from one cloud provider to another.
+ */
+export function selectFallbackModelSpec(_failedModelId, _vaultManager) {
+  return null;
+}
+
+export function listAlternativeModelSpecs(excludedModelId, vaultManager) {
+  const skipId = String(excludedModelId || '').toLowerCase();
+  const results = [];
   for (const m of MODEL_CATALOG) {
-    if (m.id.toLowerCase() === skipId || m.protocol === 'ollama') continue;
-    const secret = vaultManager.resolveProviderSecret(m.providerKey);
-    if (secret) {
-      return { spec: { ...m }, secret };
+    if (m.id.toLowerCase() === skipId) continue;
+    const isLocal = m.protocol === 'local' || m.protocol === 'ollama';
+    const hasKey = isLocal || Boolean(vaultManager?.resolveProviderSecret?.(m.providerKey));
+    if (hasKey) {
+      results.push({ id: m.id, label: m.label, provider: m.provider, protocol: m.protocol });
     }
   }
-  return null;
+  return results;
+}
+
+export function formatProviderError(spec, err) {
+  const rawMessage = redactSecrets(String(err && err.message ? err.message : err || 'Unknown provider error'));
+  const statusMatch = rawMessage.match(/\((\d{3})\)/);
+  const httpStatus = statusMatch ? Number(statusMatch[1]) : (Number(err?.httpStatus) || null);
+  const provider = spec?.provider || 'Provider';
+  const modelId = spec?.id || '';
+
+  let summary = '';
+  let errorKind = 'provider_error';
+  if (httpStatus === 401 || httpStatus === 403) {
+    errorKind = 'auth_rejected';
+    summary = `${provider} rejected the saved API key (${httpStatus}). Check or replace your ${provider} key in Customize → Keys & Vault.`;
+  } else if (httpStatus === 404 || httpStatus === 410) {
+    errorKind = 'model_unavailable';
+    summary = `${provider} reported model "${modelId}" as unavailable (${httpStatus}). Choose another model or verify access in Customize → Keys & Vault.`;
+  } else if (httpStatus === 429) {
+    errorKind = 'rate_limited';
+    summary = `${provider} rate-limited this request (429). Wait a moment and retry, or switch to another model.`;
+  } else if (httpStatus && httpStatus >= 500) {
+    errorKind = 'provider_outage';
+    summary = `${provider} returned a server error (${httpStatus}). Retry shortly or switch explicitly to another model.`;
+  } else if (/malformed json/i.test(rawMessage)) {
+    errorKind = 'malformed_response';
+    summary = `${provider} returned malformed JSON for "${modelId}". Check endpoint connectivity or try again.`;
+  } else if (/blocked prompt/i.test(rawMessage)) {
+    errorKind = 'content_blocked';
+    summary = rawMessage;
+  } else if (/timed out/i.test(rawMessage)) {
+    errorKind = 'timeout';
+    summary = `Request to ${provider} (${modelId}) timed out. Check your connection and retry.`;
+  } else if (/circuit breaker/i.test(rawMessage)) {
+    errorKind = 'circuit_breaker';
+    summary = rawMessage;
+  } else {
+    summary = `${provider} (${modelId}) request failed. Expand technical diagnostics below for details.`;
+  }
+
+  const details = redactSecrets(
+    [
+      `Provider: ${provider}`,
+      `Model ID: ${modelId}`,
+      httpStatus ? `HTTP Status: ${httpStatus}` : null,
+      `Diagnostic: ${rawMessage}`,
+    ]
+      .filter(Boolean)
+      .join('\n')
+  );
+
+  return {
+    errorKind,
+    httpStatus,
+    summary,
+    details,
+    provider,
+    modelId,
+  };
 }
 
 export function safeParseToolArgs(raw) {
@@ -337,28 +466,56 @@ export function normalizeConversationTurns(history, currentUserText) {
 
 export function resolveModelSpec(requestedId, vaultManager) {
   const norm = String(requestedId || '').trim().toLowerCase();
+  if (!norm) {
+    const localSpec = MODEL_CATALOG.find((m) => m.id === 'castforge-local') || MODEL_CATALOG[MODEL_CATALOG.length - 1];
+    return {
+      spec: { ...localSpec },
+      secret: null,
+      missingKey: false,
+      downgraded: false,
+      requestedModel: localSpec.id,
+      requestedProvider: localSpec.provider,
+    };
+  }
+
   const matched = MODEL_CATALOG.find(
     (m) => m.id.toLowerCase() === norm || m.aliases.some((a) => a.toLowerCase() === norm)
   );
-  if (matched) {
-    const secret = vaultManager.resolveProviderSecret(matched.providerKey);
-    if (secret || matched.protocol === 'ollama') {
-      return { spec: matched, secret, downgraded: false };
-    }
+  if (!matched) {
+    const localSpec = MODEL_CATALOG.find((m) => m.id === 'castforge-local') || MODEL_CATALOG[0];
+    return {
+      spec: { ...localSpec },
+      secret: null,
+      missingKey: false,
+      unknownModel: true,
+      downgraded: false,
+      requestedModel: String(requestedId),
+      requestedProvider: 'Unknown',
+    };
   }
-  for (const m of MODEL_CATALOG) {
-    if (m.protocol === 'ollama') continue;
-    const secret = vaultManager.resolveProviderSecret(m.providerKey);
-    if (secret) {
-      return {
-        spec: m,
-        secret,
-        downgraded: Boolean(matched && matched.id !== m.id),
-        requestedLabel: matched?.label || requestedId || '',
-      };
-    }
+
+  if (matched.protocol === 'local' || matched.protocol === 'ollama') {
+    const secret = matched.protocol === 'ollama' ? vaultManager.resolveProviderSecret(matched.providerKey) : null;
+    return {
+      spec: { ...matched },
+      secret,
+      missingKey: false,
+      downgraded: false,
+      requestedModel: matched.id,
+      requestedProvider: matched.provider,
+    };
   }
-  return { spec: matched || MODEL_CATALOG[0], secret: null, downgraded: false };
+
+  // Strict provider routing: NEVER silently switch to another cloud provider when key is missing.
+  const secret = vaultManager.resolveProviderSecret(matched.providerKey);
+  return {
+    spec: { ...matched },
+    secret: secret || null,
+    missingKey: !secret,
+    downgraded: false,
+    requestedModel: matched.id,
+    requestedProvider: matched.provider,
+  };
 }
 
 export function normalizeEffort(raw) {
@@ -1627,6 +1784,7 @@ if (themeBtn) {
       mode = 'Local',
       effort = 'Medium',
       model,
+      modelId,
       branch,
       attachments = [],
       depth = 0,
@@ -1639,7 +1797,7 @@ if (themeBtn) {
     const runId = `run-${crypto.randomBytes(4).toString('hex')}`;
     const normMode = normalizeMode(mode);
     const normEffort = normalizeEffort(effort);
-    const resolved = resolveModelSpec(model, vaultManager);
+    const resolved = resolveModelSpec(model || modelId, vaultManager);
     const spec = { ...resolved.spec };
     const secret = resolved.secret;
     const settings = loadSettings(workspaceRoot);
@@ -1712,17 +1870,12 @@ if (themeBtn) {
       mode: normMode,
       effort: normEffort.label,
       model: spec.id,
+      provider: spec.provider,
+      requestedModel: resolved.requestedModel || spec.id,
+      requestedProvider: resolved.requestedProvider || spec.provider,
       branch: branch || getCurrentBranch(workspaceRoot),
-      downgraded: resolved.downgraded,
+      downgraded: false,
     });
-
-    if (resolved.downgraded) {
-      emit('trace', {
-        verb: 'Routed',
-        arg: spec.label,
-        detail: `No credential configured for ${resolved.requestedLabel}; transparently routed to configured provider ${spec.label}.`,
-      });
-    }
 
     try {
       if (!run.prompt && (!Array.isArray(attachments) || attachments.length === 0)) {
@@ -1734,6 +1887,11 @@ if (themeBtn) {
           status: 'FAILED',
           prose: 'Enter a prompt or attach a file before starting an agent mission.',
           model: spec.id,
+          provider: spec.provider,
+          requestedModel: resolved.requestedModel || spec.id,
+          requestedProvider: resolved.requestedProvider || spec.provider,
+          resolvedModel: spec.id,
+          resolvedProvider: spec.provider,
           editedFiles: [],
           meta: 'Validation Error',
           traces: [],
@@ -1743,8 +1901,68 @@ if (themeBtn) {
         return emptyPayload;
       }
 
-      let canCallRemote = Boolean(secret) && spec.protocol !== 'ollama';
-      let ollamaReason = '';
+      // Strict routing: if a cloud provider was selected without a saved/unlocked key,
+      // report clearly attributed to THAT provider and NEVER silently route to another cloud provider.
+      if (resolved.missingKey) {
+        const provStatus = vaultManager?.getProviderStatus?.(spec.providerKey) || null;
+        const isLocked = Boolean(provStatus?.locked);
+        const summary = isLocked
+          ? `${spec.provider} (${spec.label}) has a key saved in the encrypted vault, but the vault is locked. Enter your 4-digit PIN in Customize → Keys & Vault to unlock it, or switch to Castforge Local Engine.`
+          : `No API key is saved for ${spec.provider} (${spec.label}). Add your ${spec.provider} API key in Customize → Keys & Vault, or switch explicitly to Castforge Local Engine or another configured provider.`;
+        const alternatives = listAlternativeModelSpecs(spec.id, vaultManager);
+        const details = redactSecrets(
+          [
+            `Selected Provider: ${spec.provider}`,
+            `Selected Model ID: ${spec.id}`,
+            `Credential Key: ${spec.providerKey}`,
+            `Key Status: ${provStatus?.statusLabel || 'No key saved'}`,
+            `Cross-Provider Fallback: Disabled (explicit user selection required)`,
+          ].join('\n')
+        );
+        emit('trace', {
+          verb: 'Blocked',
+          arg: `${spec.provider} (${spec.id})`,
+          detail: isLocked
+            ? 'Vault is locked — enter 4-digit PIN in Customize → Keys & Vault.'
+            : 'No API key configured for the selected provider.',
+        });
+        const missingPayload = {
+          ok: false,
+          live: false,
+          runId,
+          seq: run.seq,
+          status: 'FAILED',
+          errorKind: isLocked ? 'vault_locked' : 'missing_key',
+          errorSummary: summary,
+          errorDetails: details,
+          suggestedActions: ['open_vault', 'use_local_engine'],
+          alternatives,
+          prose: summary,
+          model: spec.id,
+          provider: spec.provider,
+          requestedModel: resolved.requestedModel || spec.id,
+          requestedProvider: resolved.requestedProvider || spec.provider,
+          resolvedModel: spec.id,
+          resolvedProvider: spec.provider,
+          editedFiles: [],
+          meta: isLocked ? `Vault Locked · ${spec.provider}` : `No API Key · ${spec.provider}`,
+          traces: run.traces,
+        };
+        upsertTask(workspaceRoot, {
+          id: runId,
+          status: 'FAILED',
+          model: spec.id,
+          provider: spec.provider,
+          error: summary,
+          endedAt: new Date().toISOString(),
+        });
+        recordUsageTelemetry(workspaceRoot, { failed: true, toolCalls: 0 });
+        emit('done', missingPayload);
+        return missingPayload;
+      }
+
+      let canCallRemote = Boolean(secret) && spec.protocol !== 'ollama' && spec.protocol !== 'local';
+      let localReason = '';
       if (spec.protocol === 'ollama') {
         const ollamaBase = secret || process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434';
         const online = await probeOllamaReachable(ollamaBase, run.abortController.signal);
@@ -1752,13 +1970,17 @@ if (themeBtn) {
           canCallRemote = true;
           spec.endpoint = `${ollamaBase.replace(/\/+$/, '')}/v1/chat/completions`;
         } else {
-          ollamaReason = `Local Ollama daemon not reachable at ${ollamaBase}; completed with Castforge local workspace indexer.`;
+          localReason = `Local Ollama daemon not reachable at ${ollamaBase}; completed with Castforge local workspace indexer.`;
         }
       }
 
       if (!canCallRemote) {
-        const localResult = await runLocalWorkspaceAnalysis(run, emit, ollamaReason);
+        const localResult = await runLocalWorkspaceAnalysis(run, emit, localReason);
         localResult.checkpointId = run.checkpointId;
+        localResult.requestedModel = resolved.requestedModel || spec.id;
+        localResult.requestedProvider = resolved.requestedProvider || spec.provider;
+        localResult.resolvedModel = spec.id;
+        localResult.resolvedProvider = spec.provider;
         upsertTask(workspaceRoot, {
           id: runId,
           status: localResult.status,
@@ -1832,7 +2054,7 @@ if (themeBtn) {
       }
 
       const systemPrompt = [
-        `You are Castforge, an autonomous coding engineer operating inside a real workspace on branch "${getCurrentBranch(workspaceRoot)}".`,
+        `You are Castforge, an autonomous coding engineer operating inside a real workspace on branch "${getCurrentBranch(workspaceRoot)}". Always identify yourself as Castforge in greetings and responses.`,
         `Execution mode: ${normMode}. ${normMode === 'Plan' ? 'You are in READ-ONLY Plan mode; inspect files and produce a concrete plan without modifying files.' : 'You may inspect files, apply minimal surgical edits via edit_file/write_file, delete/rename files safely, and verify via run_command.'}`,
         run.ownedFiles.length ? `File ownership lock: You may ONLY modify these files: ${run.ownedFiles.join(', ')}.` : '',
         `Relevant workspace files: ${topFiles.join(', ') || 'use list_files to inspect'}.`,
@@ -1996,32 +2218,17 @@ if (themeBtn) {
         }
       };
 
-      let activeSpec = spec;
-      let activeSecret = secret;
-      try {
-        await executeProtocolLoop(activeSpec, activeSecret);
-      } catch (primaryErr) {
-        const primaryMsg = String(primaryErr?.message || primaryErr);
-        const canFailover =
-          !run.cancelled &&
-          run.editedFiles.length === 0 &&
-          !run.circuitTripped &&
-          activeSpec.protocol !== 'ollama' &&
-          /\((401|403|404|410|429|500|502|503|504)\)|timed out|fetch failed/i.test(primaryMsg);
-        const alt = canFailover ? selectFallbackModelSpec(activeSpec.id, vaultManager) : null;
-        if (alt) {
-          emit('trace', {
-            verb: 'Fallback',
-            arg: alt.spec.label,
-            detail: `${activeSpec.provider} (${activeSpec.id}) failed; automatically failing over to ${alt.spec.label}.`,
-          });
-          activeSpec = alt.spec;
-          activeSecret = alt.secret;
-          run.modelSpec = activeSpec;
-          await executeProtocolLoop(activeSpec, activeSecret);
-        } else {
-          throw primaryErr;
-        }
+      const activeSpec = spec;
+      const activeSecret = secret;
+      await executeProtocolLoop(activeSpec, activeSecret);
+
+      // Live request succeeded — mark this provider key as validated
+      if (activeSpec.protocol !== 'ollama' && activeSpec.protocol !== 'local') {
+        vaultManager?.recordValidationResult?.(activeSpec.providerKey, {
+          ok: true,
+          httpStatus: 200,
+          modelTested: activeSpec.id,
+        });
       }
 
       let verification = null;
@@ -2057,6 +2264,11 @@ if (themeBtn) {
         checkpointId: run.checkpointId,
         prose: finalProse || 'Mission completed.',
         model: activeSpec.id,
+        provider: activeSpec.provider,
+        requestedModel: resolved.requestedModel || activeSpec.id,
+        requestedProvider: resolved.requestedProvider || activeSpec.provider,
+        resolvedModel: activeSpec.id,
+        resolvedProvider: activeSpec.provider,
         editedFiles: run.editedFiles,
         verification,
         usage: { input: totalInput, output: totalOutput, costUsd: Number(totalCostUsd.toFixed(6)) },
@@ -2066,6 +2278,8 @@ if (themeBtn) {
       upsertTask(workspaceRoot, {
         id: runId,
         status: finalStatus,
+        model: activeSpec.id,
+        provider: activeSpec.provider,
         checkpointId: run.checkpointId,
         editedFiles: run.editedFiles,
         usage: donePayload.usage,
@@ -2082,32 +2296,17 @@ if (themeBtn) {
       emit('done', donePayload);
       return donePayload;
     } catch (err) {
-      const errText = String(err && err.message ? err.message : err);
-      const isAuthFailure = /\((401|403)\)/.test(errText);
-      const isModelGone = /\((404|410)\)/.test(errText);
-      if (!run.cancelled && isModelGone && run.editedFiles.length === 0) {
-        emit('trace', {
-          verb: 'Fallback',
-          arg: 'Local Workspace Agent',
-          detail: `${spec.provider} reported ${spec.id} unavailable; falling back transparently to local workspace analysis.`,
-        });
-        const fallbackResult = await runLocalWorkspaceAnalysis(
-          run,
-          emit,
-          `${spec.provider} (${spec.id}) endpoint returned 404/410; completed using Castforge local workspace analysis.`
-        );
-        fallbackResult.checkpointId = run.checkpointId;
-        upsertTask(workspaceRoot, { id: runId, status: 'COMPLETED', checkpointId: run.checkpointId, editedFiles: run.editedFiles, endedAt: new Date().toISOString() });
-        recordUsageTelemetry(workspaceRoot, { completed: true, toolCalls: run.toolCallCount });
-        emit('done', fallbackResult);
-        return fallbackResult;
-      }
+      const formatted = formatProviderError(run.modelSpec, err);
       const status = run.cancelled ? 'CANCELLED' : 'FAILED';
-      const msg = run.cancelled
-        ? 'Agent run cancelled by operator.'
-        : isAuthFailure
-          ? `Provider authentication failed (HTTP 401/403). Verify or replace your API key in Customize -> Models & Vault.\n\nDetails: ${errText}`
-          : `Agent stopped: ${errText}`;
+      if (!run.cancelled && (formatted.httpStatus === 401 || formatted.httpStatus === 403) && run.modelSpec.protocol !== 'ollama' && run.modelSpec.protocol !== 'local') {
+        vaultManager?.recordValidationResult?.(run.modelSpec.providerKey, {
+          ok: false,
+          httpStatus: formatted.httpStatus,
+          reason: formatted.summary,
+          modelTested: run.modelSpec.id,
+        });
+      }
+      const msg = run.cancelled ? 'Agent run cancelled by operator.' : formatted.summary;
       const errPayload = {
         ok: false,
         live: Boolean(secret),
@@ -2115,17 +2314,31 @@ if (themeBtn) {
         runId,
         seq: run.seq,
         status,
+        errorKind: run.cancelled ? 'cancelled' : formatted.errorKind,
+        httpStatus: formatted.httpStatus,
+        errorSummary: msg,
+        errorDetails: run.cancelled ? '' : formatted.details,
+        suggestedActions: run.cancelled ? [] : ['open_vault', 'use_local_engine'],
         checkpointId: run.checkpointId,
         prose: msg,
         model: run.modelSpec.id,
+        provider: run.modelSpec.provider,
+        requestedModel: resolved.requestedModel || run.modelSpec.id,
+        requestedProvider: resolved.requestedProvider || run.modelSpec.provider,
+        resolvedModel: run.modelSpec.id,
+        resolvedProvider: run.modelSpec.provider,
         editedFiles: run.editedFiles,
-        meta: run.cancelled ? 'Cancelled' : `Failed · ${run.modelSpec.provider}`,
+        meta: run.cancelled
+          ? 'Cancelled'
+          : `Failed${formatted.httpStatus ? ` (${formatted.httpStatus})` : ''} · ${run.modelSpec.provider}`,
         traces: run.traces,
       };
       upsertTask(workspaceRoot, {
         id: runId,
         status,
-        error: errText,
+        model: run.modelSpec.id,
+        provider: run.modelSpec.provider,
+        error: redactSecrets(formatted.summary),
         checkpointId: run.checkpointId,
         editedFiles: run.editedFiles,
         endedAt: new Date().toISOString(),
@@ -2142,8 +2355,160 @@ if (themeBtn) {
     }
   }
 
+  async function testProviderKey({ provider, modelId } = {}) {
+    let targetSpec = null;
+    if (modelId) {
+      const norm = String(modelId).trim().toLowerCase();
+      targetSpec = MODEL_CATALOG.find(
+        (m) => m.id.toLowerCase() === norm || m.aliases.some((a) => a.toLowerCase() === norm)
+      );
+    }
+    if (!targetSpec && provider) {
+      const low = String(provider).trim().toLowerCase();
+      targetSpec = MODEL_CATALOG.find(
+        (m) =>
+          m.providerKey.toLowerCase() === low ||
+          m.provider.toLowerCase().includes(low) ||
+          (low.includes('nvidia') && m.providerKey === 'nvidia_api_key') ||
+          (low.includes('gemini') && m.providerKey === 'gemini_api_key') ||
+          (low.includes('anthropic') && m.providerKey === 'anthropic_api_key') ||
+          (low.includes('openai') && m.providerKey === 'openai_api_key') ||
+          (low.includes('deepseek') && m.providerKey === 'deepseek_api_key') ||
+          (low.includes('qwen') && m.providerKey === 'qwen_api_key')
+      );
+    }
+    if (!targetSpec) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Unknown provider or model selected for key validation.',
+      };
+    }
+
+    if (targetSpec.protocol === 'local') {
+      return {
+        ok: true,
+        status: 200,
+        providerKey: targetSpec.providerKey,
+        providerLabel: targetSpec.provider,
+        modelId: targetSpec.id,
+        message: 'Castforge Local Engine runs offline and does not require a cloud API key.',
+      };
+    }
+
+    if (targetSpec.protocol === 'ollama') {
+      const ollamaBase = vaultManager.resolveProviderSecret(targetSpec.providerKey) || process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434';
+      const reachable = await probeOllamaReachable(ollamaBase);
+      return {
+        ok: reachable,
+        status: 200,
+        providerKey: targetSpec.providerKey,
+        providerLabel: targetSpec.provider,
+        modelId: targetSpec.id,
+        message: reachable
+          ? `Connected to Local Ollama at ${ollamaBase}.`
+          : `Local Ollama daemon was not reachable at ${ollamaBase}.`,
+      };
+    }
+
+    const secret = vaultManager.resolveProviderSecret(targetSpec.providerKey);
+    const currentStatus = vaultManager.getProviderStatus(targetSpec.providerKey);
+    if (!secret) {
+      const msg = currentStatus.locked
+        ? `${targetSpec.provider} key is locked in .castforge-vault.enc.json. Enter your 4-digit PIN to unlock it before testing.`
+        : `No API key saved for ${targetSpec.provider}. Save your ${targetSpec.provider} API key first.`;
+      return {
+        ok: false,
+        status: 400,
+        providerKey: targetSpec.providerKey,
+        providerLabel: targetSpec.provider,
+        modelId: targetSpec.id,
+        keyState: currentStatus.keyState || 'no_key',
+        providerStatus: currentStatus,
+        error: msg,
+      };
+    }
+
+    const ac = new AbortController();
+    const probeOpts = { timeoutMs: 12000, maxRetries: 0 };
+    try {
+      if (targetSpec.protocol === 'gemini') {
+        await callGemini(
+          targetSpec,
+          secret,
+          'Connectivity test.',
+          [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }],
+          [],
+          ac.signal,
+          probeOpts
+        );
+      } else if (targetSpec.protocol === 'anthropic') {
+        await callAnthropic(
+          targetSpec,
+          secret,
+          'Connectivity test.',
+          [{ role: 'user', content: 'Reply with OK.' }],
+          [],
+          ac.signal,
+          probeOpts
+        );
+      } else {
+        await callOpenAiCompatible(
+          targetSpec,
+          secret,
+          [
+            { role: 'system', content: 'Connectivity test.' },
+            { role: 'user', content: 'Reply with OK.' },
+          ],
+          [],
+          ac.signal,
+          probeOpts
+        );
+      }
+      const updated = vaultManager.recordValidationResult(targetSpec.providerKey, {
+        ok: true,
+        httpStatus: 200,
+        modelTested: targetSpec.id,
+      });
+      return {
+        ok: true,
+        status: 200,
+        providerKey: targetSpec.providerKey,
+        providerLabel: targetSpec.provider,
+        modelId: targetSpec.id,
+        keyState: updated.keyState || 'validated',
+        httpStatus: 200,
+        providerStatus: updated,
+        summary: vaultManager.readSummary(),
+        message: `${targetSpec.provider} accepted the saved API key (tested with ${targetSpec.id}).`,
+      };
+    } catch (err) {
+      const formatted = formatProviderError(targetSpec, err);
+      const updated = vaultManager.recordValidationResult(targetSpec.providerKey, {
+        ok: false,
+        httpStatus: formatted.httpStatus,
+        reason: formatted.summary,
+        modelTested: targetSpec.id,
+      });
+      return {
+        ok: false,
+        status: 200,
+        providerKey: targetSpec.providerKey,
+        providerLabel: targetSpec.provider,
+        modelId: targetSpec.id,
+        keyState: updated.keyState || 'validation_failed',
+        httpStatus: formatted.httpStatus,
+        providerStatus: updated,
+        summary: vaultManager.readSummary(),
+        error: formatted.summary,
+        details: formatted.details,
+      };
+    }
+  }
+
   return {
     runAgentMission,
+    testProviderKey,
     cancelRun,
     resolveApproval,
     executeTool,

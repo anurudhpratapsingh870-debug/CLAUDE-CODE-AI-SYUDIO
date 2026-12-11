@@ -2008,6 +2008,103 @@ html.dark .dotted-v.has-dot-mid::after, html.dark .dotted-v.has-dot-bot::after {
   gap: 6px;
 }
 
+.provider-error-card {
+  border: 1px solid color-mix(in srgb, var(--red) 32%, var(--card-border));
+  background: var(--surface-bg);
+  border-radius: 11px;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin: 6px 0 10px;
+}
+.provider-error-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.provider-error-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--red);
+}
+.provider-error-model {
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+.provider-error-summary {
+  font-size: 13.5px;
+  color: var(--ink);
+  line-height: 1.5;
+}
+.provider-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.error-details-disclosure {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.error-details-disclosure summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+}
+.error-details-pre {
+  margin: 8px 0 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--rail-bg);
+  border: 1px solid var(--border);
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.key-state-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.vault-section-group {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--rail-bg);
+}
+.vault-section-heading {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.vault-section-hint {
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+  line-height: 1.45;
+}
+.build-meta-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--rail-bg);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
 @media (max-width: 960px) {
   .sidebar { position: fixed; z-index: 45; box-shadow: var(--shadow-float); }
   .right-drawer { position: fixed; right: 0; top: 48px; bottom: 0; width: 92vw; z-index: 44; }

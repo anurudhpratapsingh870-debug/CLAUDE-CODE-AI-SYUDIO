@@ -1051,7 +1051,7 @@ test('Phase 9: Multi-Agent Orchestrator, Workspace Health / Circular Imports, In
   assert.equal(cleanReview.verdict, 'APPROVE');
   assert.equal(cleanReview.highCount, 0);
 
-  // 4. Role Model Routing & Provider Fallback Chain
+  // 4. Role Model Routing & Explicit No-Silent-Fallback Contract
   const fakeVault = {
     resolveProviderSecret(key) {
       if (key === 'openai_api_key') return 'sk-fake-openai-key';
@@ -1060,8 +1060,7 @@ test('Phase 9: Multi-Agent Orchestrator, Workspace Health / Circular Imports, In
     },
   };
   const fallback = selectFallbackModelSpec('gpt-4.1', fakeVault);
-  assert.equal(Boolean(fallback), true);
-  assert.notEqual(fallback.spec.id, 'gpt-4.1');
+  assert.equal(fallback, null, 'Silent cross-provider cloud fallback must be disabled');
 
   const route = resolveRoleModelChain(
     'architect',
@@ -1069,8 +1068,10 @@ test('Phase 9: Multi-Agent Orchestrator, Workspace Health / Circular Imports, In
     fakeVault
   );
   assert.equal(route.role, 'architect');
-  assert.equal(route.downgraded, true);
-  assert.equal(route.fallbackChain.some((m) => m.ready === true), true);
+  assert.equal(route.downgraded, false, 'Role routing must not silently switch cloud providers');
+  assert.equal(route.missingKey, true);
+  assert.equal(route.selectedModel, 'claude-sonnet-4-20250514');
+  assert.equal(route.fallbackChain.some((m) => m.hasKey === true), true);
 
   // 5. Live HTTP GET /api/project-health, POST /api/orchestrate, and roleModels settings persistence
   const dir = makeTempWorkspace();
@@ -1655,6 +1656,226 @@ process.stdin.on('data', (chunk) => {
       await new Promise((r) => previewSrv.close(r));
     }
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 12: Audit invariants — no silent cross-provider fallback, 4-state vault/key validation, clean redacted errors, Rust parity', async () => {
+  const dir = makeTempWorkspace();
+  const prevEnv = {
+    NVIDIA_API_KEY: process.env.NVIDIA_API_KEY,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+  };
+  delete process.env.NVIDIA_API_KEY;
+  delete process.env.OPENAI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.ANTHROPIC_API_KEY;
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Secret redaction scrubs provider keys, Bearer headers, query params, and JSON fields
+    const dirty =
+      'Authorization: Bearer nvapi-SecretNvidiaToken987654321 x-api-key: sk-proj-OpenAiSecret1234567890 https://generativelanguage.googleapis.com/v1beta?key=AIzaSySuperSecretGeminiKey99999&alt=sse {"api_key":"ghp_GitHubSecretToken1234567890","token":"AKIAIOSFODNN7EXAMPLE"}';
+    const clean = redactSecrets(dirty);
+    for (const leaked of [
+      'SecretNvidiaToken987654321',
+      'OpenAiSecret1234567890',
+      'AIzaSySuperSecretGeminiKey99999',
+      'GitHubSecretToken1234567890',
+      'AKIAIOSFODNN7EXAMPLE',
+    ]) {
+      assert.equal(clean.includes(leaked), false, `redactSecrets leaked ${leaked}`);
+    }
+    assert.equal(clean.includes('&alt=sse'), true);
+
+    // 2. Selected provider with NO key does NOT silently fall back to another configured cloud provider
+    const vault = createVaultManager(dir);
+    vault.encryptSecret({ provider: 'openai_api_key', apiKey: 'sk-test-openai-configured-1234567890', pin: '4829' });
+    const agent = createAgentRuntime(dir, vault);
+
+    const fetchedUrls = [];
+    globalThis.fetch = async (url, opts) => {
+      fetchedUrls.push(String(url));
+      return origFetch(url, opts);
+    };
+
+    const missingKeyRes = await agent.runAgentMission({
+      prompt: 'Inspect README.md',
+      modelId: 'nvidia/nemotron-3-super-120b-a12b',
+      mode: 'Local',
+    });
+    assert.equal(missingKeyRes.ok, false);
+    assert.equal(missingKeyRes.status, 'FAILED');
+    assert.equal(missingKeyRes.errorKind, 'missing_key');
+    assert.equal(missingKeyRes.requestedProvider, 'NVIDIA NIM');
+    assert.equal(missingKeyRes.resolvedProvider, 'NVIDIA NIM');
+    assert.equal(missingKeyRes.requestedModel, 'nvidia/nemotron-3-super-120b-a12b');
+    assert.equal(missingKeyRes.resolvedModel, 'nvidia/nemotron-3-super-120b-a12b');
+    assert.equal(fetchedUrls.length, 0, 'Must NOT call OpenAI or any other cloud provider when NVIDIA NIM has no key');
+
+    // 3. Selected provider with a saved key uses that exact provider & model, and records validated state on 200
+    vault.encryptSecret({ provider: 'nvidia_api_key', apiKey: 'nvapi-valid-test-token-1234567890', pin: '4829' });
+    assert.equal(
+      vault.getProviderStatus('nvidia_api_key').keyState,
+      'saved_unvalidated',
+      'Saving a key must mark it saved_unvalidated, never validated/ready'
+    );
+
+    const callLog = [];
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.startsWith('http://127.0.0.1:')) return origFetch(url, opts);
+      callLog.push({ url: u, body: opts?.body ? JSON.parse(opts.body) : null });
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'Verified NVIDIA response.' } }],
+          usage: { prompt_tokens: 12, completion_tokens: 5 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const okRes = await agent.runAgentMission({
+      prompt: 'Say hello',
+      modelId: 'nvidia/nemotron-3-super-120b-a12b',
+      mode: 'Local',
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.status, 'COMPLETED');
+    assert.equal(okRes.requestedProvider, 'NVIDIA NIM');
+    assert.equal(okRes.resolvedProvider, 'NVIDIA NIM');
+    assert.equal(okRes.resolvedModel, 'nvidia/nemotron-3-super-120b-a12b');
+    assert.equal(callLog.length, 1);
+    assert.equal(callLog[0].url.includes('integrate.api.nvidia.com'), true);
+    assert.equal(callLog[0].body.model, 'nvidia/nemotron-3-super-120b-a12b');
+    assert.equal(vault.getProviderStatus('nvidia_api_key').keyState, 'validated');
+
+    // 4. 401 from selected provider stays attributed to THAT provider (no silent OpenAI fallback), redacts secrets, and updates state to validation_failed
+    const errCallLog = [];
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.startsWith('http://127.0.0.1:')) return origFetch(url, opts);
+      errCallLog.push(u);
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 'invalid_api_key',
+            message: 'Incorrect API key provided: nvapi-valid-test-token-1234567890',
+          },
+        }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const errRes = await agent.runAgentMission({
+      prompt: 'Build homepage',
+      modelId: 'nvidia/nemotron-3-super-120b-a12b',
+      mode: 'Local',
+    });
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.status, 'FAILED');
+    assert.equal(errRes.errorKind, 'auth_rejected');
+    assert.equal(errRes.requestedProvider, 'NVIDIA NIM');
+    assert.equal(errRes.resolvedProvider, 'NVIDIA NIM');
+    assert.equal(errCallLog.length, 1, 'Must NOT silently retry another cloud provider on 401');
+    assert.equal(errCallLog[0].includes('integrate.api.nvidia.com'), true);
+    assert.equal(errRes.errorSummary.includes('NVIDIA NIM'), true);
+    assert.equal(errRes.errorSummary.includes('{'), false, 'Chat error summary must not dump raw provider JSON');
+    assert.equal(errRes.errorDetails.includes('nvapi-valid-test-token-1234567890'), false, 'Error details must redact API key');
+    assert.equal(vault.getProviderStatus('nvidia_api_key').keyState, 'validation_failed');
+
+    // 5. Full HTTP Vault lifecycle: save -> saved_unvalidated -> lock -> PIN unlock (still saved_unvalidated) -> Test Key (200 validated / 401 failed) -> Delete -> no_key; never return raw keys
+    const httpDir = makeTempWorkspace();
+    const srv = createPreviewServer({ workspaceRoot: httpDir });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    const base = `http://127.0.0.1:${port}`;
+    const hdr = { 'Content-Type': 'application/json', 'X-Castforge-Client': 'studio' };
+    const secretVal = 'nvapi-live-lifecycle-secret-99887766';
+
+    try {
+      // Save key
+      const saveRes = await (await origFetch(`${base}/api/vault-encrypt`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({ provider: 'nvidia_api_key', api_key: secretVal, pin: '4829' }),
+      })).json();
+      assert.equal(saveRes.ok, true);
+      assert.equal(JSON.stringify(saveRes).includes(secretVal), false, 'Vault save must never return key material');
+      const nvAfterSave = saveRes.vault.providerStatuses.find((p) => p.key === 'nvidia_api_key');
+      assert.equal(nvAfterSave.keyState, 'saved_unvalidated');
+      const nvModelAfterSave = saveRes.models.find((m) => m.id === 'nvidia/nemotron-3-super-120b-a12b');
+      assert.equal(nvModelAfterSave.keyState, 'saved_unvalidated');
+      assert.equal(nvModelAfterSave.validated, false);
+
+      // Lock then verify PIN (PIN verification is separate from saving & validating)
+      await origFetch(`${base}/api/vault-lock`, { method: 'POST', headers: hdr, body: '{}' });
+      const unlockRes = await (await origFetch(`${base}/api/vault-verify-pin`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({ pin: '4829' }),
+      })).json();
+      assert.equal(unlockRes.ok, true);
+      assert.equal(JSON.stringify(unlockRes).includes(secretVal), false, 'PIN unlock must never return key material');
+      const nvAfterUnlock = unlockRes.vault.providerStatuses.find((p) => p.key === 'nvidia_api_key');
+      assert.equal(nvAfterUnlock.keyState, 'saved_unvalidated');
+
+      // Explicit Test Key -> 200 OK updates state to validated immediately
+      globalThis.fetch = async (url, opts) => {
+        if (String(url).startsWith('http://127.0.0.1:')) return origFetch(url, opts);
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'READY' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+      const testOk = await (await origFetch(`${base}/api/vault-test-key`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({ provider: 'nvidia_api_key', model: 'nvidia/nemotron-3-super-120b-a12b' }),
+      })).json();
+      assert.equal(testOk.ok, true);
+      assert.equal(testOk.keyState, 'validated');
+      assert.equal(JSON.stringify(testOk).includes(secretVal), false);
+
+      // Desktop state immediately reflects validated status and buildInfo without restart
+      const stateJson = await (await origFetch(`${base}/api/desktop-state`)).json();
+      assert.equal(Boolean(stateJson.buildInfo?.version), true);
+      assert.equal(
+        stateJson.models.find((m) => m.id === 'nvidia/nemotron-3-super-120b-a12b').keyState,
+        'validated'
+      );
+
+      // Delete key with PIN immediately returns provider to no_key
+      const delRes = await (await origFetch(`${base}/api/vault-delete`, {
+        method: 'POST',
+        headers: hdr,
+        body: JSON.stringify({ provider: 'nvidia_api_key', pin: '4829' }),
+      })).json();
+      assert.equal(delRes.ok, true);
+      const nvAfterDel = delRes.vault.providerStatuses.find((p) => p.key === 'nvidia_api_key');
+      assert.equal(nvAfterDel.keyState, 'no_key');
+      assert.equal(nvAfterDel.hasKey, false);
+    } finally {
+      await new Promise((r) => srv.close(r));
+      fs.rmSync(httpDir, { recursive: true, force: true });
+    }
+
+    // 6. Rust source contract checks: no silent cross-provider fallback, deterministic asset gating, no "Fallback" trace verb
+    const webviewRs = fs.readFileSync(path.resolve(process.cwd(), 'src', 'ui', 'webview_host.rs'), 'utf8');
+    const routerRs = fs.readFileSync(path.resolve(process.cwd(), 'src', 'engine', 'llm_router.rs'), 'utf8');
+    assert.equal(webviewRs.includes('"verb": "Fallback"'), false, 'webview_host.rs must not emit misleading Fallback trace verb');
+    assert.equal(webviewRs.includes('CASTFORGE_DEV_ASSETS'), true, 'webview_host.rs must gate disk asset overrides behind CASTFORGE_DEV_ASSETS');
+    assert.equal(webviewRs.includes('/api/vault-delete'), true, 'webview_host.rs must implement /api/vault-delete');
+    assert.equal(webviewRs.includes('/api/vault-test-key'), true, 'webview_host.rs must implement /api/vault-test-key');
+    assert.equal(routerRs.includes('for candidate in default_model_routes()'), false, 'llm_router.rs must not silently loop other cloud providers');
+  } finally {
+    globalThis.fetch = origFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

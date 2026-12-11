@@ -714,6 +714,19 @@ impl CastforgeNativeApp {
             ui.add_space(4.0);
         }
 
+        let build_ver = env!("CARGO_PKG_VERSION");
+        let build_commit = option_env!("CASTFORGE_BUILD_COMMIT").unwrap_or("unknown");
+        ui.label(
+            egui::RichText::new(format!(
+                "Native Desktop Build v{} · commit {} · UI: Egui (separate from web-preview)",
+                build_ver, build_commit
+            ))
+            .small()
+            .monospace()
+            .color(p.ink_muted),
+        );
+        ui.add_space(6.0);
+
         // Active Model Route Override & Live Connection Test
         let active_route = self.effective_active_route();
         egui::Frame::new()
@@ -891,14 +904,14 @@ impl CastforgeNativeApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(
-                            "GitHub Encrypted Key Sync (.castforge-vault.enc.json · 4-Digit PIN)",
+                            "Local Vault PIN & Encrypted Sync (.castforge-vault.enc.json)",
                         )
                         .strong()
                         .color(p.ink),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if vault_summary.is_some() {
-                            if ui.button("Prompt 4-Digit PIN").clicked() {
+                            if ui.button("Unlock Vault with 4-Digit PIN").clicked() {
                                 if !needs_unlock {
                                     lock_session_memory_secrets();
                                     self.vault_statuses = inspect_vault_status();
@@ -914,7 +927,7 @@ impl CastforgeNativeApp {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "Encrypts your NVIDIA NIM and provider API keys with PBKDF2-HMAC-SHA256 (600,000 rounds) + AES-256-GCM so .castforge-vault.enc.json can be pushed to GitHub safely. When you git pull on any PC, Castforge asks for your 4-digit PIN.",
+                        "The 4-digit PIN only unlocks or encrypts your local vault file — it is NOT a provider API key and verifying the PIN does not save or validate any provider key. Enter provider API keys (such as nvapi-... for NVIDIA NIM, not an account password) below and click Test Key to verify live access.",
                     )
                     .small()
                     .color(p.ink_muted),
@@ -1035,19 +1048,17 @@ impl CastforgeNativeApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(&status.label).strong().color(p.ink));
+                        let (state_label, state_color) = match status.key_state.as_str() {
+                            "validated" => ("Key validated", p.green_fg),
+                            "saved_unvalidated" => ("Key saved (not yet validated)", p.amber_fg),
+                            "validation_failed" => ("Validation failed", p.red_fg),
+                            _ => ("No key saved", p.ink_muted),
+                        };
                         ui.label(
-                            egui::RichText::new(if status.configured {
-                                "Configured"
-                            } else {
-                                "Not configured"
-                            })
-                            .small()
-                            .strong()
-                            .color(if status.configured {
-                                p.green_fg
-                            } else {
-                                p.ink_muted
-                            }),
+                            egui::RichText::new(state_label)
+                                .small()
+                                .strong()
+                                .color(state_color),
                         );
                         ui.label(
                             egui::RichText::new(format!("· {}", status.storage_backend))
@@ -1055,29 +1066,38 @@ impl CastforgeNativeApp {
                                 .color(p.ink_muted),
                         );
                     });
+                    if let Some(ref err_reason) = status.last_error {
+                        ui.label(
+                            egui::RichText::new(err_reason)
+                                .small()
+                                .color(p.red_fg),
+                        );
+                    }
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         let entry = self.vault_inputs.entry(status.provider).or_default();
                         let is_secret = status.provider != ProviderId::OllamaUrl;
                         let hint = match status.provider {
-                            ProviderId::Nvidia => "Enter NVIDIA NIM API key (nvapi-...)...",
+                            ProviderId::Nvidia => "Provider API key (nvapi-..., NOT account password)",
                             ProviderId::OllamaUrl => "http://127.0.0.1:11434",
-                            _ => "Enter API key (stored in OS Credential Vault)...",
+                            _ => "Provider API key (NOT account password)...",
                         };
-                        let key_w = (ui.available_width() - 160.0).clamp(180.0, 380.0);
+                        let key_w = (ui.available_width() - 230.0).clamp(160.0, 340.0);
                         ui.add(
                             egui::TextEdit::singleline(entry)
                                 .password(is_secret)
                                 .desired_width(key_w)
                                 .hint_text(hint),
                         );
-                        if ui.button("Store").clicked() {
+                        if ui.button("Save Key").clicked() {
                             let val = entry.clone();
                             match store_secret(status.provider, &val) {
                                 Ok(_) => {
                                     entry.clear();
-                                    let mut sync_msg =
-                                        format!("Encrypted {} in OS Vault.", status.label);
+                                    let mut sync_msg = format!(
+                                        "Saved {} key (not yet validated — click Test Key to verify).",
+                                        status.label
+                                    );
                                     if let Some(root) = &self.workspace_root {
                                         if self.vault_sync_to_git
                                             && self.vault_pin_input.len() == 4
@@ -1090,13 +1110,13 @@ impl CastforgeNativeApp {
                                             ) {
                                                 Ok(n) => {
                                                     sync_msg = format!(
-                                                        "Stored {} locally & encrypted {} key(s) into .castforge-vault.enc.json.",
+                                                        "Saved {} locally & encrypted {} key(s) into .castforge-vault.enc.json (not yet validated).",
                                                         status.label, n
                                                     );
                                                 }
                                                 Err(e) => {
                                                     sync_msg = format!(
-                                                        "Stored {} locally (Git sync skipped: {}).",
+                                                        "Saved {} locally (Git sync skipped: {}).",
                                                         status.label, e
                                                     );
                                                 }
@@ -1110,9 +1130,29 @@ impl CastforgeNativeApp {
                                 Err(e) => self.vault_notice = Some(e.to_string()),
                             }
                         }
-                        if status.configured && ui.button("Clear").clicked() {
+                        if status.configured
+                            && status.provider != ProviderId::OllamaUrl
+                            && ui
+                                .add_enabled(!self.is_pinging_model, egui::Button::new("Test Key"))
+                                .clicked()
+                        {
+                            if let Some(idx) = self
+                                .routes
+                                .iter()
+                                .position(|r| r.provider == status.provider)
+                            {
+                                self.selected_route_idx = idx;
+                                self.custom_model_slug.clear();
+                                self.trigger_model_ping();
+                            }
+                        }
+                        if status.configured && ui.button("Delete").clicked() {
                             let _ = clear_secret(status.provider);
                             self.vault_statuses = inspect_vault_status();
+                            self.vault_notice = Some(format!(
+                                "Deleted {} API key from local vault.",
+                                status.label
+                            ));
                         }
                     });
                 });

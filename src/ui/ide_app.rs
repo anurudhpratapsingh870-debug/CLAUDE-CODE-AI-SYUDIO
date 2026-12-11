@@ -1686,13 +1686,17 @@ impl CastforgeNativeApp {
         };
 
         if !self.active_route_has_key() {
-            if let Some(ready_idx) = self
-                .routes
-                .iter()
-                .position(|r| r.provider != ProviderId::OllamaUrl && route_has_credentials(r))
-                .or_else(|| self.routes.iter().position(|r| r.id == "castforge-local" || r.id.starts_with("local-")))
-            {
-                self.selected_route_idx = ready_idx;
+            let selected = self.effective_active_route();
+            if selected.provider != ProviderId::OllamaUrl {
+                self.app_notice = Some((
+                    format!(
+                        "{} ({}) has no saved or unlocked API key. Add or unlock its key in Customize -> Models & Vault, or switch explicitly to Castforge Local Engine.",
+                        selected.provider.display_name(),
+                        selected.model_slug
+                    ),
+                    true,
+                ));
+                return;
             }
         }
 

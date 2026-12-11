@@ -35,22 +35,26 @@ export function resolveRoleModelChain(role, settings, vaultManager) {
 
   const candidates = [];
   const seen = new Set();
-  const pushUnique = (spec, ready) => {
+  const pushUnique = (spec, hasKey) => {
     if (!spec || seen.has(spec.id)) return;
     seen.add(spec.id);
     candidates.push({
       id: spec.id,
       label: spec.label,
       provider: spec.provider,
-      ready: Boolean(ready),
+      hasKey: Boolean(hasKey),
+      ready: Boolean(hasKey),
       costPer1kInput: spec.costPer1kInput || 0,
       costPer1kOutput: spec.costPer1kOutput || 0,
     });
   };
 
-  pushUnique(primaryResolved.spec, Boolean(primaryResolved.secret) || primaryResolved.spec.protocol === 'ollama');
+  pushUnique(
+    primaryResolved.spec,
+    Boolean(primaryResolved.secret) || primaryResolved.spec.protocol === 'ollama' || primaryResolved.spec.protocol === 'local'
+  );
   for (const m of MODEL_CATALOG) {
-    const hasKey = m.protocol === 'ollama' || Boolean(vaultManager.resolveProviderSecret(m.providerKey));
+    const hasKey = m.protocol === 'ollama' || m.protocol === 'local' || Boolean(vaultManager.resolveProviderSecret(m.providerKey));
     if (hasKey) pushUnique(m, true);
   }
   return {
@@ -58,7 +62,8 @@ export function resolveRoleModelChain(role, settings, vaultManager) {
     requestedModel: primaryId,
     selectedModel: primaryResolved.spec.id,
     selectedLabel: primaryResolved.spec.label,
-    downgraded: primaryResolved.downgraded,
+    missingKey: Boolean(primaryResolved.missingKey),
+    downgraded: false,
     fallbackChain: candidates,
   };
 }
